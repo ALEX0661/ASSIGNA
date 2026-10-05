@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react'
 import { overrideSession } from '../../services/api'
-import { parsePeriodRange, minutesToTimeLabel, getEventId, timeOverlaps, buildConflictMap, areMergePartners, isOnlineRoom } from './svHelpers'
+import { parsePeriodRange, minutesToTimeLabel, getEventId, timeOverlaps, buildConflictMap, areMergePartners, isOnlineRoom, svIsOtherDept } from './svHelpers'
 
 // ── Hover store ───────────────────────────────────────────────────────────────
 // The hovered drop cell used to live in useDragDrop's React state. That state
@@ -226,7 +226,7 @@ export function useFilters(events, masterFacultyList, masterRooms, activeDay) {
         if (filterRooms.size    > 0 && !filterRooms.has(e.room))       return false
         if (filterBlocks.size   > 0 && !filterBlocks.has(e.block))     return false
         if (filterSessions.size > 0 && !filterSessions.has(e.session)) return false
-        if (filterUnassigned && (e.faculty && e.faculty !== 'TBA'))    return false
+        if (filterUnassigned && !((!e.faculty || e.faculty === 'TBA') && !svIsOtherDept(e.courseCode))) return false
         if (filterConflicts && conflictIds && !conflictIds.has(
           e.schedule_id ?? `${e.courseCode}-${e.block}-${e.session}-${e.day}`
         )) return false

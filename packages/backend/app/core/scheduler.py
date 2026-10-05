@@ -566,32 +566,7 @@ class HierarchicalScheduler:
         self._pe_objective_terms = []
         self._pe_objective_expr_terms = []
         
-        # Add "Blockages" for slots already taken by previous phases
-        for (r_type, r_idx), slots in self.occupied_slots.items():
-            if not slots: continue
-            
-            room_name = None
-            try:
-                room_name = self.normalized_rooms[r_type][r_idx]
-            except IndexError:
-                continue
-                
-            sorted_slots = sorted(list(slots))
-            s_start = sorted_slots[0]
-            curr = sorted_slots[0]
-            
-            def add_blockage(start, length):
-                blk = model.NewFixedSizeIntervalVar(start, length, f"blk_{r_type}_{r_idx}_{start}")
-                room_intervals[room_name].append(blk)
-
-            for slot in sorted_slots[1:]:
-                if slot == curr + 1: 
-                    curr = slot
-                else:
-                    add_blockage(s_start, curr - s_start + 1)
-                    s_start = slot
-                    curr = slot
-            add_blockage(s_start, curr - s_start + 1)
+        self._add_room_blockages(model, room_intervals)
 
         for course in phase_courses:
             sessions = self.create_course_sessions(model, course, section_intervals, room_intervals)
@@ -647,6 +622,80 @@ class HierarchicalScheduler:
             return sched, status
         else:
             return None, status
+
+    def _add_room_blockages(self, model, room_intervals):
+        """Fixed intervals for every room slot already taken (earlier phases,
+        approved schedules). Shared by the phase builder and the section repair."""
+        # Add "Blockages" for slots already taken by previous phases
+        for (r_type, r_idx), slots in self.occupied_slots.items():
+            if not slots: continue
+            
+            room_name = None
+            try:
+                room_name = self.normalized_rooms[r_type][r_idx]
+            except IndexError:
+                continue
+                
+            sorted_slots = sorted(list(slots))
+            s_start = sorted_slots[0]
+            curr = sorted_slots[0]
+            
+            def add_blockage(start, length):
+                blk = model.NewFixedSizeIntervalVar(start, length, f"blk_{r_type}_{r_idx}_{start}")
+                room_intervals[room_name].append(blk)
+
+            for slot in sorted_slots[1:]:
+                if slot == curr + 1: 
+                    curr = slot
+                else:
+                    add_blockage(s_start, curr - s_start + 1)
+                    s_start = slot
+                    curr = slot
+            add_blockage(s_start, curr - s_start + 1)
+
+    def solve_single_section(self, course, blk, hook=None, timeout=4.0, tier=0):
+        """Re-place ONE block of a course through the normal session builders, so
+        mirrored-day templates, room consistency, daily limits and section /
+        room no-overlap all apply exactly as in the main solve.
+
+        The block's old slots must already be freed from section_occupied /
+        occupied_slots by the caller. `hook(model, sessions)` may add extra
+        constraints (used by schedule_repair to tie the times to one faculty).
+        Returns the new events (same shape as a phase solution) or None.
+        """
+        import os
+        model = cp_model.CpModel()
+        solver = cp_model.CpSolver()
+        section_intervals = defaultdict(list)
+        room_intervals = defaultdict(list)
+        self._pe_objective_terms = []
+        self._pe_objective_expr_terms = []
+        snapshot = (self.practicum_load_early_week, self.practicum_load_late_week)
+        prev_tier = getattr(self, "_relax_tier", 0)
+        self._relax_tier = tier
+        self._only_blocks = {blk}
+        try:
+            self._add_room_blockages(model, room_intervals)
+            sessions = self.create_course_sessions(model, course, section_intervals, room_intervals)
+        finally:
+            self._only_blocks = None
+            self._relax_tier = prev_tier
+            self.practicum_load_early_week, self.practicum_load_late_week = snapshot
+        if not sessions:
+            return None
+        for ints in section_intervals.values():
+            model.AddNoOverlap(ints)
+        for ints in room_intervals.values():
+            model.AddNoOverlap(ints)
+        self.add_room_consistency(model, sessions)
+        if hook is not None:
+            hook(model, sessions)
+        solver.parameters.max_time_in_seconds = float(timeout)
+        solver.parameters.num_search_workers = max(1, min(os.cpu_count() or 2, 4))
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return None
+        return self.extract_phase_solution(solver, sessions)
 
     def get_valid_domain(self, course, sess_type, duration_slots, occupied_slots, 
                         is_gec, is_nstp, is_pe, is_practicum, practicum_window=None):
@@ -834,6 +883,10 @@ class HierarchicalScheduler:
         
         num_blocks = int(course.get("blocks", 1))
         block_letters = [chr(ord('A') + b) for b in range(num_blocks)]
+        only_blocks = getattr(self, "_only_blocks", None)     # set by solve_single_section()
+        if only_blocks is not None:
+            block_letters = [b for b in block_letters if b in only_blocks]
+            num_blocks = len(block_letters)
         all_sess = []
         
         is_nstp = "NSTP" in code
@@ -1525,6 +1578,25 @@ class HierarchicalScheduler:
             if "NSTP" in e.get('courseCode', ''):
                 self.nstp_section_slots[sk].update(slots)
 
+# Section repair: after faculty assignment, try to re-place sections that stayed TBA
+# (or went past the inside allowance) at times a qualified faculty can actually take.
+# Uses the same templates / rooms / section rules, so mirroring is never broken.
+ENABLE_SECTION_REPAIR = True
+
+
+def _run_section_repair(s, assigner, res):
+    if not ENABLE_SECTION_REPAIR:
+        return res
+    try:
+        from app.core.schedule_repair import repair_unassigned
+        s.update_progress(98)
+        report = repair_unassigned(s, assigner, res)
+        logger.info("Section repair: %s", report.summary())
+    except Exception:
+        logger.exception("Section repair failed; keeping the assigned schedule")
+    return res
+
+
 def generate_schedule(process_id=None, semester=None, phase_order=None):
     if process_id:
         running_processes.add(process_id)
@@ -1620,6 +1692,7 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
         assigner.load_faculty()
         assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
         res = assigner.assign(res)
+        res = _run_section_repair(s, assigner, res)
 
         # Log a quick load summary at DEBUG level
         for row in assigner.load_summary():
@@ -1776,6 +1849,60 @@ def events_to_pre_bookings(events, rooms_config, days, time_settings):
     return occupied_slots, section_occupied, nstp_section_slots, faculty_bookings
 
 
+def events_to_pre_booked_load(events):
+    """Per faculty LOAD already carried by approved schedules.
+
+    events_to_pre_bookings() only returns time intervals, so a faculty member's
+    units were invisible to the next program's assigner run and part-timers
+    stacked far past their strict cap (23/15, 28/15). This returns what the
+    assigner needs to keep caps correct across programs:
+        {faculty: {"units", "inside", "outside", "preps": set[str]}}
+    Merged classes (same faculty, day, room, period, code) count once.
+    """
+    from app.core.unit_balancing import (
+        prep_key, build_title_map, REGULAR_START, REGULAR_END,
+    )
+    title_map = build_title_map()
+    out = {}
+    seen = set()
+    eps = 1e-6
+
+    for ev in events or []:
+        name = ev.get('faculty') or ev.get('assigned_faculty')
+        if not name or name == 'TBA':
+            continue
+        code = (ev.get('courseCode') or ev.get('baseCourseCode') or '').strip()
+        entry = out.setdefault(name, {"units": 0.0, "inside": 0.0, "outside": 0.0, "preps": set()})
+        if code:
+            entry["preps"].add(prep_key(code, title_map))
+
+        room   = (ev.get('room') or '').strip()
+        day    = ev.get('day', '')
+        period = ev.get('period', '') or ev.get('timeSlot', '') or ev.get('time', '')
+        if room and room.upper() != 'TBA':
+            key = (name, day, room, period, code)
+            if key in seen:
+                continue
+            seen.add(key)
+
+        try:
+            units = float(ev.get('units', 0) or 0)
+        except (TypeError, ValueError):
+            units = 0.0
+
+        inside = True
+        parts = str(period).split(' - ')
+        if len(parts) == 2:
+            start_h, end_h = _parse_time_str(parts[0]), _parse_time_str(parts[1])
+            if end_h <= REGULAR_START + eps or start_h >= REGULAR_END - eps:
+                inside = False
+
+        entry["units"] += units
+        entry["inside" if inside else "outside"] += units
+
+    return out
+
+
 def generate_coordinator_schedule(
     process_id, program, semester, selected_rooms, pre_booked_events, phase_order=None
 ):
@@ -1888,8 +2015,11 @@ def generate_coordinator_schedule(
         # cross-program double-booking
         if pre_booked_events and 'fac_bookings' in locals():
             assigner.inject_pre_booked_faculty(fac_bookings)
+            # ...and the LOAD they carry, so caps hold across programs
+            assigner.inject_pre_booked_load(events_to_pre_booked_load(pre_booked_events))
 
         res = assigner.assign(res)
+        res = _run_section_repair(s, assigner, res)
 
         # Log summary
         for row in assigner.load_summary():

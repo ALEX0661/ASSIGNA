@@ -15,7 +15,7 @@ import { coordGetSettings } from '../../services/api'
 // there's no single schedule doc behind it, just the merged events from
 // whichever programs ahead in the queue have already been approved.
 const MASTER_VIEW_ID = 'master'
-import { buildConflictMap, DAYS, getEventId, getMergedIds } from '../../components/ScheduleView/svHelpers'
+import { buildConflictMap, DAYS, getEventId, getMergedIds, svIsOtherDept } from '../../components/ScheduleView/svHelpers'
 import { TV, ConflictSummaryBar, Toast, FilterButton, FilterRow, PendingChangesBar, PendingChangesModal, ProgramLegend, ModalOverlay, ModalHeader } from '../../components/ScheduleView/svPrimitives'
 import { useFilters, useDragDrop } from '../../components/ScheduleView/svHooks'
 import { FilterModal, FacultyFilterModal, RoomFilterModal, OverrideConfirmModal, DeleteScheduleModal } from '../../components/ScheduleView/FilterModals'
@@ -663,14 +663,6 @@ function ExportMenuButton({ onExportSchedule, onExportRooms, onExportSchedulePdf
   )
 }
 
-/* ── Other-dept course filter ───────────────────────────────────────────────────────────────────────────── */
-// GEC, MAT, NSTP, PATHFIT, PE sessions are managed by other departments and
-// will always be TBA — exclude them from unassigned counts to avoid false alarms.
-const _SV_OTHER_PREFIXES = ["GEC", "MAT", "MATH", "NSTP", "PATHFIT", "PE"]
-function svIsOtherDept(courseCode = "") {
-  const upper = courseCode.toUpperCase().trim()
-  return _SV_OTHER_PREFIXES.some(p => upper.startsWith(p))
-}
 // True when a session has no instructor yet (blank or TBA)
 const svIsTBA = ev => !ev.faculty || ev.faculty === 'TBA'
 

@@ -3,12 +3,12 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import { addFaculty, updateFaculty, deleteFaculty, archiveFaculty, unarchiveFaculty, updateCredentials } from '../../services/api'
 
 import {
-  dedupeSpecs, getEffectiveMaxUnits, getTierLabel, getAvatarParts,
+  dedupeSpecs, getEffectiveMaxUnits, getTierLabel, getAvatarParts, getMaxTotal, sumDeload, cleanDeloading,
   useToast, useFacultyLoader,
   ToastContainer, DeleteConfirmModal, PageSkeleton,
 } from '../../components/FacultyDetail/fdShared'
 
-import { ProfileCard, UnitLoadCard, BasicInfoCard, SchedulePrefsCard, CredentialsCard } from '../../components/FacultyDetail/FacultyCards'
+import { ProfileCard, UnitLoadCard, DeloadingCard, BasicInfoCard, SchedulePrefsCard, CredentialsCard } from '../../components/FacultyDetail/FacultyCards'
 import SpecializationModal from '../../components/FacultyDetail/SpecializationModal'
 import ScheduleSection     from '../../components/FacultyDetail/ScheduleSection'
 import { useTour } from '../../hooks/useTour.jsx'
@@ -117,8 +117,19 @@ export default function FacultyDetailPage() {
   const [credActivated, setCredActivated] = useState(null)
   const [pwCopied,      setPwCopied]      = useState(false)
 
+  const [savedDeloading, setSavedDeloading] = useState(null)
+  const [deloadSaving,   setDeloadSaving]   = useState(false)
+  const [deloadSaved,    setDeloadSaved]    = useState(false)
+  const [deloadError,    setDeloadError]    = useState('')
+
   const [scheduleUnits,       setScheduleUnits]       = useState(null)
   const [scheduleAssignments, setScheduleAssignments] = useState(null)
+  const [excessSplit,         setExcessSplit]         = useState({ excess: 0, inside: 0, outside: 0 })
+
+  // Baseline for the deloading card's unsaved-changes check
+  useEffect(() => {
+    if (!pageLoading) setSavedDeloading(JSON.stringify(cleanDeloading(form.deloading)))
+  }, [pageLoading])
 
   // ── Derived ───────────────────────────────────────────────────────────────────
   const uniqueSpecs   = useMemo(() => dedupeSpecs(form.specializations), [form.specializations])
@@ -126,8 +137,12 @@ export default function FacultyDetailPage() {
   const assignedCount = scheduleAssignments ?? 0
   const effectiveCap  = getEffectiveMaxUnits(form.status, assignedCount)
   const tierLabel     = getTierLabel(form.status, assignedCount)
-  const displayUnits  = scheduleUnits ?? (form.units || 0)
-  const isOverloaded  = displayUnits > effectiveCap
+  const teachingUnits = scheduleUnits ?? (form.units || 0)
+  const deloadUnits   = sumDeload(form.deloading)
+  const displayUnits  = teachingUnits + deloadUnits            // teaching + deloading
+  const maxTotal      = getMaxTotal(form.status, assignedCount) // regular cap + allowed excess
+  const excessUnits   = Math.max(0, displayUnits - effectiveCap)
+  const isOverloaded  = displayUnits > maxTotal
   const loadPct       = Math.min(100, (displayUnits / effectiveCap) * 100)
   const barBg         = isOverloaded ? 'linear-gradient(90deg,#E74C3C,#C0392B)' : loadPct > 80 ? 'linear-gradient(90deg,#D97706,#F59E0B)' : 'linear-gradient(90deg,var(--mint),var(--meadow))'
   const statusBg      = form.status === 'full-time' ? 'var(--meadow-soft)' : 'var(--hover)'
@@ -139,7 +154,8 @@ export default function FacultyDetailPage() {
     form.preferredTimeEnd   !== savedPrefs.preferredTimeEnd   ||
     JSON.stringify([...(form.preferredDays || [])].sort()) !== JSON.stringify([...(savedPrefs.preferredDays || [])].sort())
   )
-  const hasUnsavedChanges = infoChanged || prefsChanged || Boolean(credPassword) || Boolean(credConfirm)
+  const deloadingChanged = savedDeloading !== null && JSON.stringify(cleanDeloading(form.deloading)) !== savedDeloading
+  const hasUnsavedChanges = infoChanged || prefsChanged || deloadingChanged || Boolean(credPassword) || Boolean(credConfirm)
 
   const { fg: avFg, bg: avBg, initials: avInitials } = getAvatarParts(form.name || (isNew ? 'New' : '?'), form.firstName, form.lastName)
 
@@ -172,6 +188,18 @@ export default function FacultyDetailPage() {
       setPrefSaved(true); setTimeout(() => setPrefSaved(false), 2500)
     } catch (err) { setPrefError(err.response?.data?.detail || 'Save failed.') }
     finally { setPrefSaving(false) }
+  }
+
+  async function handleSaveDeloading() {
+    setDeloadError(''); setDeloadSaving(true)
+    try {
+      const cleaned = cleanDeloading(form.deloading)
+      await updateFaculty(id, { deloading: cleaned })
+      setForm(f => ({ ...f, deloading: cleaned }))
+      setSavedDeloading(JSON.stringify(cleaned))
+      setDeloadSaved(true); setTimeout(() => setDeloadSaved(false), 2500)
+    } catch (err) { setDeloadError(err.response?.data?.detail || 'Save failed.') }
+    finally { setDeloadSaving(false) }
   }
 
   async function handleSaveSpecs(specs) {
@@ -317,6 +345,11 @@ export default function FacultyDetailPage() {
                     displayUnits={displayUnits} effectiveCap={effectiveCap}
                     isOverloaded={isOverloaded} loadPct={loadPct} tierLabel={tierLabel}
                     scheduleUnits={scheduleUnits} barBg={barBg}
+                    teachingUnits={teachingUnits} deloadUnits={deloadUnits}
+                    excessUnits={excessUnits} maxTotal={maxTotal}
+                    excessInsideUnits={excessSplit.inside}
+                    excessOutsideUnits={excessSplit.outside}
+                    prepCount={scheduleAssignments}
                   />
                 </div>
               )}
@@ -337,6 +370,16 @@ export default function FacultyDetailPage() {
           </div>
 
           {/* Full-width rows — span entire width below the two columns */}
+
+          {/* Deloading and designations */}
+          {!isNew && (
+            <DeloadingCard
+              items={form.deloading}
+              setItems={items => setForm(f => ({ ...f, deloading: items }))}
+              changed={deloadingChanged} saving={deloadSaving} saved={deloadSaved} error={deloadError}
+              onSave={handleSaveDeloading}
+            />
+          )}
 
           {/* Part-time: schedule prefs */}
           {form.status === 'part-time' && (
@@ -378,6 +421,7 @@ export default function FacultyDetailPage() {
           initialSchedule={incomingSelectedSchedule}
           onUnitsLoaded={setScheduleUnits}
           onAssignmentsLoaded={setScheduleAssignments}
+          onExcessSplitLoaded={setExcessSplit}
         />
       </div>
 
@@ -468,4 +512,4 @@ export default function FacultyDetailPage() {
       )}
     </div>
   )
-}
+}

@@ -314,12 +314,11 @@ export default function ScheduleListPage() {
       // submissions for this term and deletes the schedule in one call —
       // no extra frontend logic needed here.
       await deleteSaved(scheduleToDelete.name)
-      setToastMsg({ type: 'success', message: 'Deleted schedule' })
+      setDeletingState('success')
       handleRefresh()
     } catch(err) {
       console.error(err)
       setToastMsg({ type: 'error', message: 'Failed to delete' })
-    } finally {
       setDeletingState('idle')
       setScheduleToDelete(null)
     }
@@ -509,7 +508,7 @@ export default function ScheduleListPage() {
           scheduleName={scheduleToDelete.name}
           isMaster={false}
           onConfirm={confirmDelete}
-          onCancel={() => setScheduleToDelete(null)}
+          onCancel={() => { setScheduleToDelete(null); setDeletingState('idle') }}
           deletingState={deletingState}
         />
       )}

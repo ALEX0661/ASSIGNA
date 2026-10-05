@@ -4,8 +4,8 @@
  * Exports schedule events as an .ics file for import into a personal
  * calendar (Google Calendar, Outlook, Apple Calendar, etc.).
  *
- * Each schedule event becomes one recurring VEVENT: it's anchored to the
- * next occurrence of its day-of-week and repeats weekly (RRULE) for a
+ * Each schedule event becomes one recurring VEVENT per day: it's anchored to
+ * the next occurrence of its day-of-week and repeats weekly (RRULE) for a
  * configurable number of weeks — approximating a semester.
  *
  * Usage:
@@ -21,6 +21,22 @@ const DAY_TO_ICS = {
 }
 const DAY_INDEX = {
   Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6,
+}
+
+// Accepts full names and common abbreviations so a token like "Mon", "Th" or
+// "M" doesn't get silently dropped. Keys are lowercase.
+const DAY_ALIASES = {
+  su: 'Sunday', sun: 'Sunday', sunday: 'Sunday',
+  m: 'Monday', mon: 'Monday', monday: 'Monday',
+  t: 'Tuesday', tu: 'Tuesday', tue: 'Tuesday', tues: 'Tuesday', tuesday: 'Tuesday',
+  w: 'Wednesday', wed: 'Wednesday', wednesday: 'Wednesday',
+  th: 'Thursday', thu: 'Thursday', thur: 'Thursday', thurs: 'Thursday', thursday: 'Thursday',
+  f: 'Friday', fri: 'Friday', friday: 'Friday',
+  s: 'Saturday', sa: 'Saturday', sat: 'Saturday', saturday: 'Saturday',
+}
+
+function normalizeDayName(token) {
+  return DAY_ALIASES[String(token || '').trim().toLowerCase()] ?? null
 }
 
 function pad(n) { return String(n).padStart(2, '0') }
@@ -62,20 +78,38 @@ function escapeText(str = '') {
     .replace(/\\/g, '\\\\')
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
-    .replace(/\n/g, '\\n')
+    .replace(/\r?\n/g, '\\n')
 }
 
-/** Fold lines longer than 75 octets per RFC 5545. */
+const encoder = new TextEncoder()
+
+/**
+ * Fold lines longer than 75 octets per RFC 5545.
+ * Counts UTF-8 bytes (not characters) so "·" and "—" don't overflow, and
+ * never splits in the middle of a multi-byte character.
+ */
 function foldLine(line) {
-  if (line.length <= 75) return line
+  if (encoder.encode(line).length <= 75) return line
+
   const chunks = []
-  let i = 0
-  while (i < line.length) {
-    const size = i === 0 ? 75 : 74
-    chunks.push((i === 0 ? '' : ' ') + line.slice(i, i + size))
-    i += size
+  let current = ''
+  let bytes = 0
+  let limit = 75 // first line: 75 octets; continuation lines: 74 + leading space
+
+  for (const ch of line) {
+    const size = encoder.encode(ch).length
+    if (bytes + size > limit) {
+      chunks.push(current)
+      current = ''
+      bytes = 0
+      limit = 74
+    }
+    current += ch
+    bytes += size
   }
-  return chunks.join('\r\n')
+  if (current) chunks.push(current)
+
+  return chunks.map((c, i) => (i === 0 ? c : ' ' + c)).join('\r\n')
 }
 
 /**
@@ -102,60 +136,64 @@ export async function buildScheduleICSBlob(events, name = 'schedule', opts = {})
     'VERSION:2.0',
     'PRODID:-//Schedule System//Export//EN',
     'CALSCALE:GREGORIAN',
+    `X-WR-CALNAME:${escapeText(name)}`,
   ]
 
   events.forEach((ev, idx) => {
     if (!ev.day) return
-    const days = splitDayTokens(ev.day)
-    
-    days.forEach(dayName => {
-      if (!DAY_TO_ICS[dayName]) return
 
-    const [rawStart = '', rawEnd = ''] = (ev.period || '').split(' - ')
-    const startClock = parseClock(rawStart.trim())
-    const endClock   = parseClock(rawEnd.trim())
+    // Time range, tolerant of "-", en dash, em dash and missing spaces
+    const [rawStart = '', rawEnd = ''] = (ev.period || '').split(/\s*[-–—]\s*/)
+    const startClock = parseClock(rawStart)
+    const endClock   = parseClock(rawEnd)
     if (!startClock || !endClock) return // skip malformed rows (e.g. no period set yet)
-
-    const eventDate = nextWeekday(startDate, dayName)
-    const dtStart = new Date(eventDate); dtStart.setHours(startClock.h, startClock.m, 0, 0)
-    const dtEnd   = new Date(eventDate); dtEnd.setHours(endClock.h,   endClock.m,   0, 0)
-
-    const untilDate = new Date(dtStart)
-    untilDate.setDate(untilDate.getDate() + weeks * 7)
-    const untilUTC = fmtDateTimeUTC(new Date(Date.UTC(
-      untilDate.getFullYear(), untilDate.getMonth(), untilDate.getDate(),
-      startClock.h, startClock.m, 0,
-    )))
 
     const section = [ev.program, ev.year, ev.block].filter(Boolean).join('')
     const summary = [ev.courseCode, section].filter(Boolean).join(' · ') || 'Class'
 
     const descParts = []
-    if (ev.title)                          descParts.push(ev.title)
+    if (ev.title)                           descParts.push(ev.title)
     if (ev.faculty && ev.faculty !== 'TBA') descParts.push(`Faculty: ${ev.faculty}`)
-    if (ev.session)                        descParts.push(ev.session)
+    if (ev.session)                         descParts.push(ev.session)
 
-    const uid = `${ev.schedule_id ?? `${ev.courseCode}-${section}-${dayName}-${idx}`}@schedule-export`
     const room = ev.room && ev.room !== 'TBA' ? ev.room : ''
+    const uidBase = ev.schedule_id ?? `${ev.courseCode}-${section}-${idx}`
 
-    lines.push(
-      'BEGIN:VEVENT',
-      `UID:${uid}`,
-      `DTSTAMP:${dtstamp}`,
-      `DTSTART:${fmtDateTimeLocal(dtStart)}`,
-      `DTEND:${fmtDateTimeLocal(dtEnd)}`,
-      `RRULE:FREQ=WEEKLY;BYDAY=${DAY_TO_ICS[dayName]};UNTIL=${untilUTC}`,
-      `SUMMARY:${escapeText(summary)}`,
-      room ? `LOCATION:${escapeText(room)}` : null,
-      descParts.length ? `DESCRIPTION:${escapeText(descParts.join(' — '))}` : null,
-      'END:VEVENT',
-    )
+    // De-dupe in case the same day shows up twice in one row (e.g. "MWM")
+    const seen = new Set()
+
+    splitDayTokens(ev.day).forEach(token => {
+      const dayName = normalizeDayName(token)
+      if (!dayName || !DAY_TO_ICS[dayName] || seen.has(dayName)) return
+      seen.add(dayName)
+
+      const eventDate = nextWeekday(startDate, dayName)
+      const dtStart = new Date(eventDate); dtStart.setHours(startClock.h, startClock.m, 0, 0)
+      const dtEnd   = new Date(eventDate); dtEnd.setHours(endClock.h,   endClock.m,   0, 0)
+      if (dtEnd <= dtStart) return // end before/equal start → bad data
+
+      // One UID per day so multi-day classes (MWF) stay separate events
+      const uid = `${uidBase}-${dayName}@schedule-export`
+
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:${uid}`,
+        `DTSTAMP:${dtstamp}`,
+        `DTSTART:${fmtDateTimeLocal(dtStart)}`,
+        `DTEND:${fmtDateTimeLocal(dtEnd)}`,
+        `RRULE:FREQ=WEEKLY;COUNT=${weeks};BYDAY=${DAY_TO_ICS[dayName]}`,
+        `SUMMARY:${escapeText(summary)}`,
+        room ? `LOCATION:${escapeText(room)}` : null,
+        descParts.length ? `DESCRIPTION:${escapeText(descParts.join(' — '))}` : null,
+        'END:VEVENT',
+      )
     })
   })
 
   lines.push('END:VCALENDAR')
 
-  const icsBody = lines.filter(Boolean).map(foldLine).join('\r\n')
+  // Trailing CRLF after END:VCALENDAR — some strict parsers require it
+  const icsBody = lines.filter(Boolean).map(foldLine).join('\r\n') + '\r\n'
   const blob = new Blob([icsBody], { type: 'text/calendar;charset=utf-8' })
 
   return { blob, filename: `${name}.ics` }

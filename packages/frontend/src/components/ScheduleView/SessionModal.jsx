@@ -12,6 +12,8 @@ import {
 } from './svPrimitives'
 import { useTour } from '../../hooks/useTour.jsx'
 import FacultyInfoModal, { DeptBadge, FacultyInfoButton } from './FacultyInfoModal'
+// NOTE: adjust this path if fdShared.jsx lives elsewhere relative to this file
+import { getEffectiveMaxUnits, sumDeload, FULLTIME_INSIDE_EXCESS_ALLOWANCE, PARTTIME_BUFFER } from '../FacultyDetail/fdShared'
 
 /* ── Inject styles once (or update on HMR) ─────────────────────────────────── */
 let s = document.getElementById('sm-style')
@@ -306,6 +308,109 @@ const SM_WARN_TEXT    = 'color-mix(in srgb, #EA580C 60%, var(--ink, #1f2937))'
 const SM_WARN_ICON    = '#EA580C'
 const SM_AMBER_BORDER = 'rgba(245, 158, 11, 0.4)'
 const SM_WARN_BORDER  = 'rgba(234, 88, 12, 0.4)'
+
+/* ── Load rules (mirror faculty_assigner.py / fdShared.jsx) ───────────────────
+   Regular cap by prep count (24/21/18, part-time 15) minus deloading.
+   Full-time: no maximum, but only FULLTIME_INSIDE_EXCESS_ALLOWANCE (6) excess
+   units may sit INSIDE 8 AM-5 PM; the rest must be outside it.
+   Part-time: 15 + PARTTIME_BUFFER (3) is a hard ceiling.
+   A class is "outside" only if it ends by 8 AM or starts at/after 5 PM;
+   touching the window counts as inside (same as the auto-assigner).
+   Preps = unique course TITLES (CS101 + ITE101 'Programming 1' = 1 prep). ───── */
+const SM_REGULAR_START = 8 * 60
+const SM_REGULAR_END   = 17 * 60
+const smRound = n => Math.round(n * 100) / 100
+const smPrep  = ev => String(ev.title || ev.courseCode || '').trim().toLowerCase().replace(/\s+/g, ' ')
+const smIsOutside = (start, end) => start != null && end != null && (end <= SM_REGULAR_START || start >= SM_REGULAR_END)
+
+// Units (merge-aware), inside/outside split and preps for a set of events.
+// rangeFor lets the caller override a session's time (e.g. the proposed slot).
+function smLoadEntries(events, rangeFor = ev => parsePeriodRange(ev.period)) {
+  const seen = new Set()
+  const preps = new Set()
+  let units = 0, inside = 0, outside = 0
+  events.forEach(ev => {
+    const prep = smPrep(ev)
+    if (prep) preps.add(prep)
+    const room     = (ev.room || '').trim()
+    const timeSlot = (ev.timeSlot || ev.time || ev.period || '').trim()
+    if (room && room.toUpperCase() !== 'TBA') {
+      const key = `${ev.day}|${room}|${timeSlot}|${ev.courseCode}`
+      if (seen.has(key)) return            // merged section — units already counted
+      seen.add(key)
+    }
+    const u = Number(ev.units) || 0
+    const r = rangeFor(ev)
+    units += u
+    if (smIsOutside(r?.start, r?.end)) outside += u; else inside += u
+  })
+  return { units, inside, outside, preps }
+}
+
+// Projected load for one faculty member: existing entries + the sessions being added.
+function smProjectLoad(facObj, ex, add) {
+  const partTime     = facObj.status === 'part-time'
+  const preps        = new Set([...ex.preps, ...add.preps])
+  const deload       = sumDeload(facObj.deloading)
+  const cap          = getEffectiveMaxUnits(facObj.status, preps.size)        // regular cap with the projected preps
+  const capNow       = getEffectiveMaxUnits(facObj.status, ex.preps.size)     // regular cap today
+  const teachRegular = Math.max(0, cap - deload)
+  const total        = ex.units + add.units
+  const inside       = ex.inside + add.inside
+  const excess       = smRound(Math.max(0, total - teachRegular))
+  let insideExcess = 0, outsideExcess = excess, over = 0, wouldExceed = false
+  if (partTime) {
+    over        = smRound(Math.max(0, total - (teachRegular + PARTTIME_BUFFER)))
+    wouldExceed = over > 0
+  } else {
+    insideExcess  = smRound(Math.min(excess, Math.max(0, inside - teachRegular)))
+    outsideExcess = smRound(excess - insideExcess)
+    over          = smRound(Math.max(0, insideExcess - FULLTIME_INSIDE_EXCESS_ALLOWANCE))
+    wouldExceed   = over > 0
+  }
+  return {
+    usedUnits:      smRound(ex.units + deload),          // teaching + deloading (same basis as the faculty page)
+    maxUnits:       cap,
+    sessionUnits:   smRound(add.units),
+    projectedUnits: smRound(ex.units + deload + add.units),
+    wouldExceed, hasExcess: excess > 0, excess, insideExcess, outsideExcess, over,
+    deload, teachRegular, partTime,
+    capDrop: preps.size > ex.preps.size && cap < capNow ? { from: capNow, to: cap } : null,
+    status: facObj.status,
+  }
+}
+
+function smLoadMessages(info) {
+  if (!info) return []
+  const out = []
+  if (info.partTime) {
+    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the part-time maximum (${info.maxUnits + PARTTIME_BUFFER} units incl. deloading)` })
+    else if (info.hasExcess) out.push({ level:'warn', text:`Uses ${info.excess} of the ${PARTTIME_BUFFER}-unit part-time buffer` })
+  } else if (info.hasExcess) {
+    out.push({ level:'warn', text:`Excess +${info.excess}: ${info.outsideExcess} outside 8 AM–5 PM · ${info.insideExcess} inside (max ${FULLTIME_INSIDE_EXCESS_ALLOWANCE})` })
+    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the ${FULLTIME_INSIDE_EXCESS_ALLOWANCE}-unit inside-8–5 allowance — extra excess must be outside 8 AM–5 PM` })
+  }
+  if (info.capDrop) out.push({ level:'warn', text:`New prep lowers the regular cap ${info.capDrop.from} → ${info.capDrop.to} units` })
+  return out
+}
+
+function SmLoadNotes({ msgs, title = 'Unit load' }) {
+  if (!msgs.length) return null
+  const danger = msgs.some(m => m.level === 'danger')
+  return (
+    <div style={{ display:'flex', alignItems:'flex-start', gap:8, padding:'8px 11px', borderRadius:8, fontSize:11.5, flex:1,
+      background: danger ? 'rgba(220, 38, 38, 0.06)' : 'rgba(217, 119, 6, 0.05)',
+      border: `1px solid ${danger ? 'rgba(220, 38, 38, 0.35)' : SM_AMBER_BORDER}` }}>
+      <span style={{ marginTop:1 }}><Ic.Warning size={12} color={danger ? '#EF4444' : SM_WARN_ICON} /></span>
+      <div style={{ display:'flex', flexDirection:'column', gap:2 }}>
+        <span style={{ fontWeight:700, color: danger ? '#EF4444' : SM_WARN_TEXT }}>{title}</span>
+        {msgs.map((m, i) => (
+          <span key={i} style={{ fontWeight:600, color: m.level === 'danger' ? '#EF4444' : SM_WARN_TEXT }}>{m.text}</span>
+        ))}
+      </div>
+    </div>
+  )
+}
 
 /* ── Department scoping (mirrors app/core/departments.py) ───────────────────── */
 // Minor subjects (GEC/MAT/PE/NSTP/GE) are taught by other departments -> pick from other-dept faculty.
@@ -712,75 +817,22 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
   const selectedPref   = batchFaculty && batchFaculty !== 'TBA' ? (facultyPrefMap.get(batchFaculty) ?? null) : null
   const batchPrefCount = selectedPref?.violations.size ?? 0
 
-  /* ── Unit cap helper (mirrors FacultyDetailPage / unit_balancing.py) ──────── */
-  const getEffectiveMaxUnits = (status, courseCount) => {
-    if (status === 'part-time') return 15
-    if (courseCount >= 5) return 18
-    if (courseCount >= 3) return 21
-    return 24
-  }
-
-  /* ── Per-faculty unit load (excludes sibling sessions being re-assigned) ─── */
+  /* ── Per-faculty unit load (excludes sibling sessions being re-assigned) ───
+     Projects each faculty member's load WITH the sessions being assigned, using
+     the load rules above: deloading, prep-tier cap, excess split inside/outside
+     8 AM-5 PM, part-time buffer. The session being edited uses its proposed time. */
   const facultyUnitMap = useMemo(() => {
     const sibIds = new Set(siblingEvents.map(getEventId))
-
-    // ── Merge-aware batchUnits ────────────────────────────────────────────────
-    // Sibling events can include merged sections (same course, same slot, same
-    // room, different block). Summing their units naively would double-count the
-    // actual teaching load. Deduplicate by (day|room|timeSlot|courseCode) so
-    // that only one section per merged group contributes to batchUnits.
-    // TBA-roomed events are always counted individually (no real merge anchor).
-    const batchMergeKeys = new Set()
-    const batchUnits = siblingEvents.reduce((sum, sib) => {
-      const room     = (sib.room || '').trim()
-      const timeSlot = (sib.timeSlot || sib.time || '').trim()
-      if (room && room.toUpperCase() !== 'TBA') {
-        const key = `${sib.day}|${room}|${timeSlot}|${sib.courseCode}`
-        if (batchMergeKeys.has(key)) return sum   // merged sibling — skip
-        batchMergeKeys.add(key)
-      }
-      return sum + (Number(sib.units) || 0)
-    }, 0)
-
+    const add = smLoadEntries(siblingEvents, ev => (
+      getEventId(ev) === evId ? { start:newStart, end:newEnd } : parsePeriodRange(ev.period)
+    ))
     const map = new Map()
     masterFacultyList.forEach(facObj => {
-      let usedUnits = 0
-      const courseCodes   = new Set()
-      // ── Merge-aware existing-load sum ───────────────────────────────────────
-      // For each faculty member we iterate allEvents and deduplicate merged
-      // sections the same way: (faculty|day|room|timeSlot|courseCode) is the
-      // merge key. The course code is always recorded so distinct_courses —
-      // and therefore the tier cap — remain correct.
-      const seenMergeKeys = new Set()
-      allEvents.forEach(ev => {
-        if (ev.faculty !== facObj.name) return
-        if (sibIds.has(getEventId(ev))) return        // exclude sessions we're about to reassign
-
-        if (ev.courseCode) courseCodes.add(ev.courseCode)
-
-        const room     = (ev.room || '').trim()
-        const timeSlot = (ev.timeSlot || ev.time || '').trim()
-        if (room && room.toUpperCase() !== 'TBA') {
-          const key = `${ev.day}|${room}|${timeSlot}|${ev.courseCode}`
-          if (seenMergeKeys.has(key)) return         // merged section — units already counted
-          seenMergeKeys.add(key)
-        }
-
-        usedUnits += Number(ev.units) || 0
-      })
-      const courseCount  = courseCodes.size
-      const maxUnits     = getEffectiveMaxUnits(facObj.status, courseCount)
-      map.set(facObj.name, {
-        usedUnits,
-        maxUnits,
-        sessionUnits:   batchUnits,                        // total across all sibling sessions
-        projectedUnits: usedUnits + batchUnits,
-        wouldExceed:    usedUnits + batchUnits > maxUnits,
-        status:         facObj.status,
-      })
+      const mine = allEvents.filter(ev => ev.faculty === facObj.name && !sibIds.has(getEventId(ev)))
+      map.set(facObj.name, smProjectLoad(facObj, smLoadEntries(mine), add))
     })
     return map
-  }, [masterFacultyList, allEvents, siblingEvents])
+  }, [masterFacultyList, allEvents, siblingEvents, evId, newStart, newEnd])
 
   /* ── Specialization match map: name → rating (1-5) if they teach this course ── */
   const facultySpecMap = useMemo(() => {
@@ -803,6 +855,17 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
     [masterFacultyList]
   )
 
+  /* ── Details tab: load impact of moving THIS session (assigned faculty only) ── */
+  const detailsLoad = useMemo(() => {
+    const fac = newFaculty && newFaculty !== 'TBA' ? facultyByName.get(newFaculty) : null
+    if (!fac) return null
+    if (newDay === event.day && newStart === originalRange?.start && newFaculty === event.faculty) return null
+    const mine = allEvents.filter(ev => ev.faculty === fac.name && getEventId(ev) !== evId)
+    return smProjectLoad(fac, smLoadEntries(mine), smLoadEntries([event], () => ({ start:newStart, end:newEnd })))
+  }, [facultyByName, newFaculty, newDay, newStart, newEnd, allEvents, evId, event, originalRange?.start])
+  const detailsLoadMsgs = useMemo(() => smLoadMessages(detailsLoad), [detailsLoad])
+  const selectedLoadMsgs = batchFaculty && batchFaculty !== 'TBA' ? smLoadMessages(facultyUnitMap.get(batchFaculty)) : []
+
   /* ── Ranked faculty list: best spec match first, conflicts / unit overflow last ── */
   const rankedFaculty = useMemo(() => {
     return allFacNames.slice().sort((a, b) => {
@@ -810,8 +873,8 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
       const bSpec = facultySpecMap.get(b) ?? 0
       const aConf = batchFacultyStatusMap.get(a) ?? 0
       const bConf = batchFacultyStatusMap.get(b) ?? 0
-      const aOver = facultyUnitMap.get(a)?.wouldExceed ? 1 : 0
-      const bOver = facultyUnitMap.get(b)?.wouldExceed ? 1 : 0
+      const aOver = facultyUnitMap.get(a)?.wouldExceed ? 1 : facultyUnitMap.get(a)?.hasExcess ? 0.3 : 0
+      const bOver = facultyUnitMap.get(b)?.wouldExceed ? 1 : facultyUnitMap.get(b)?.hasExcess ? 0.3 : 0
       const aPref = facultyPrefMap.get(a)?.violations.size ?? 0
       const bPref = facultyPrefMap.get(b)?.violations.size ?? 0
       // Higher score floats to top of list
@@ -1233,6 +1296,9 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                 </div>
 
                 {/* Faculty — redirects to Assign All which is reactive to this time/day */}
+                {detailsLoadMsgs.length > 0 && (
+                  <SmLoadNotes msgs={detailsLoadMsgs} title={`${newFaculty} · load after this move`} />
+                )}
                 <div style={{ display:'flex', alignItems:'center', gap:10, padding:'10px 14px', background:'var(--hover)', border:`1px solid ${TV.border}`, borderRadius:9, fontSize:11.5, color:TV.muted }}>
                   <Ic.User size={13} color={TV.muted} />
                   <span style={{ flex:1 }}>
@@ -1449,7 +1515,7 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                               ))}
                             </div>
                             <FilterToggle checked={facFilters.available} onChange={() => toggleFacFilter('available')} label="No schedule overlaps" />
-                            <FilterToggle checked={facFilters.withinCap} onChange={() => toggleFacFilter('withinCap')} label="Within unit cap" />
+                            <FilterToggle checked={facFilters.withinCap} onChange={() => toggleFacFilter('withinCap')} label="Within load rules" />
                             <FilterToggle checked={facFilters.inPref}    onChange={() => toggleFacFilter('inPref')}    label="Within preferred days / hours" />
                             <FilterToggle checked={facFilters.hasSpec}   onChange={() => toggleFacFilter('hasSpec')}   label={`Specializes in ${event.courseCode}`} />
                           </div>
@@ -1536,6 +1602,7 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                         const unitInfo       = facultyUnitMap.get(fac)
                         const hasUnitInfo    = !!unitInfo
                         const wouldExceed    = unitInfo?.wouldExceed ?? false
+                        const hasExcess      = unitInfo?.hasExcess ?? false
                         const prefInfo       = facultyPrefMap.get(fac)
                         const prefCount      = prefInfo?.violations.size ?? 0
                         const hasPref        = prefCount > 0
@@ -1553,8 +1620,8 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                         // Unit bar — show projected only when this row is selected
                         const displayUnits   = hasUnitInfo ? (isSelected ? unitInfo.projectedUnits : unitInfo.usedUnits) : 0
                         const unitBarPct     = hasUnitInfo ? Math.min(100, Math.round((displayUnits / unitInfo.maxUnits) * 100)) : 0
-                        const unitBarColor   = (wouldExceed && isSelected) ? '#ef4444' : unitBarPct > 80 ? '#f59e0b' : 'var(--meadow)'
-                        const unitLabelColor = (wouldExceed && isSelected) ? '#EF4444' : unitBarPct > 80 ? SM_AMBER_TEXT : TV.muted
+                        const unitBarColor   = (wouldExceed && isSelected) ? '#ef4444' : (hasExcess || unitBarPct > 80) ? '#f59e0b' : 'var(--meadow)'
+                        const unitLabelColor = (wouldExceed && isSelected) ? '#EF4444' : (hasExcess || unitBarPct > 80) ? SM_AMBER_TEXT : TV.muted
 
                         return (
                           <div key={fac}>
@@ -1590,6 +1657,19 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                                     {fac}
                                   </span>
                                   {facObj && <DeptBadge dept={facObj.Department} />}
+                                  {facObj && (
+                                    <span
+                                      title={facObj.status === 'part-time' ? 'Part-time' : 'Full-time'}
+                                      style={{
+                                        fontSize:8.5, fontWeight:700, letterSpacing:'.4px', flexShrink:0,
+                                        padding:'1px 5px', borderRadius:4, border:'1px solid var(--border)',
+                                        color: facObj.status === 'part-time' ? '#EA580C' : TV.muted,
+                                        background:'var(--surface)',
+                                      }}
+                                    >
+                                      {facObj.status === 'part-time' ? 'PT' : 'FT'}
+                                    </span>
+                                  )}
                                   {facObj && <FacultyInfoButton name={fac} onClick={() => setInfoFac(facObj)} />}
                                 </span>
 
@@ -1606,14 +1686,17 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                                   <span style={{ fontSize:9, fontWeight:700, color:'#EF4444', flexShrink:0 }}>Fully busy</span>
                                 )}
                                 {!isSelected && !isPartial && !isFullConflict && wouldExceed && (
-                                  <span style={{ fontSize:9, fontWeight:700, color:'#EF4444', flexShrink:0 }}>Over cap</span>
+                                  <span style={{ fontSize:9, fontWeight:700, color:'#EF4444', flexShrink:0 }}>Over limit</span>
                                 )}
-                                {isSelected && (conflictCount > 0 || wouldExceed) && (
-                                  <span style={{ fontSize:9, color: isPartial || wouldExceed ? '#F59E0B' : '#FCA5A5', fontWeight:600, flexShrink:0 }}>
-                                    {conflictCount > 0 ? `${conflictCount} overlap${conflictCount > 1 ? 's' : ''}` : 'Over cap'}
+                                {!isSelected && !isPartial && !isFullConflict && !wouldExceed && hasExcess && (
+                                  <span title="Excess units if assigned" style={{ fontSize:9, fontWeight:700, color:SM_AMBER_TEXT, flexShrink:0 }}>Excess +{unitInfo.excess}</span>
+                                )}
+                                {isSelected && (conflictCount > 0 || wouldExceed || hasExcess) && (
+                                  <span style={{ fontSize:9, color: isPartial || wouldExceed || hasExcess ? '#F59E0B' : '#FCA5A5', fontWeight:600, flexShrink:0 }}>
+                                    {conflictCount > 0 ? `${conflictCount} overlap${conflictCount > 1 ? 's' : ''}` : wouldExceed ? 'Over limit' : `Excess +${unitInfo.excess}`}
                                   </span>
                                 )}
-                                {isSelected && conflictCount === 0 && !wouldExceed && !hasPref && (
+                                {isSelected && conflictCount === 0 && !wouldExceed && !hasExcess && !hasPref && (
                                   <span style={{ fontSize:9, color:TV.deep, flexShrink:0 }}>✓ All clear</span>
                                 )}
                                 {hasPref && (
@@ -1647,6 +1730,14 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                                   )}
                                 </div>
                               )}
+
+                              {/* ── Load notes for the selected faculty ── */}
+                              {isSelected && selectedLoadMsgs.map((m, i) => (
+                                <div key={i} style={{ display:'flex', alignItems:'flex-start', gap:5, paddingLeft:22, fontSize:9.5, fontWeight:600, color: m.level === 'danger' ? '#EF4444' : SM_WARN_TEXT }}>
+                                  <span style={{ marginTop:1 }}><Ic.Warning size={9} color={m.level === 'danger' ? '#EF4444' : SM_WARN_ICON} /></span>
+                                  <span>{m.text}</span>
+                                </div>
+                              ))}
 
                               {/* ── Preference window (selected + off-pref) ── */}
                               {isSelected && hasPref && (
@@ -1863,6 +1954,10 @@ export default function SessionModal({ event, allEvents, onClose, onSaved, maste
                       {batchPrefCount} session{batchPrefCount > 1 ? 's' : ''} outside preferred availability
                     </span>
                   </div>
+                )}
+
+                {selectedLoadMsgs.length > 0 && !batchResults && !batchError && (
+                  <SmLoadNotes msgs={selectedLoadMsgs} title={`${batchFaculty} · projected load`} />
                 )}
 
                 {batchConflictCount > 0 && !batchResults && !batchError && (

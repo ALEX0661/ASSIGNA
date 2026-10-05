@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react'
-import { ACADEMIC_RANKS, DEPARTMENTS, ALL_DAYS, RATING_COLORS, RATING_LABELS, fmtHour, FormField, SectionSaveBtn, StarRating } from './fdShared'
+import { ACADEMIC_RANKS, DEPARTMENTS, ALL_DAYS, RATING_COLORS, RATING_LABELS, fmtHour, FormField, SectionSaveBtn, StarRating, FULLTIME_INSIDE_EXCESS_ALLOWANCE } from './fdShared'
 import { isOtherDept, HOME_DEPT } from '../../utils/departments'
 
 // Add spin animation
@@ -110,21 +110,21 @@ export function ProfileCard({ form, isNew, isOverloaded, avInitials, avFg, avBg,
 
 // ─── UnitLoadCard (Cleaned Up Auto Caps) ──────────────────────────────────────
 const CLEAN_CAP_RULES = [
-  { label: 'Part-Time Faculty',     cap: 'Max 15 units' },
-  { label: 'Full-Time (5+ courses)',cap: 'Max 18 units' },
-  { label: 'Full-Time (3-4 courses)',cap: 'Max 21 units' },
-  { label: 'Full-Time (0-2 courses)',cap: 'Max 24 units' },
+  { label: 'Part-Time Faculty',     cap: 'Max 15 units + 3 buffer' },
+  { label: 'Full-Time (5+ preps)',cap: 'Regular 18 units' },
+  { label: 'Full-Time (3-4 preps)',cap: 'Regular 21 units' },
+  { label: 'Full-Time (0-2 preps)',cap: 'Regular 24 units' },
 ];
 
-export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct, tierLabel, scheduleUnits, barBg }) {
+export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct, tierLabel, scheduleUnits, barBg, teachingUnits = displayUnits, deloadUnits = 0, excessUnits = 0, excessInsideUnits = 0, excessOutsideUnits = 0, maxTotal = effectiveCap, prepCount = null }) {
   return (
     <div style={{ flex:1, background:T.bg, borderRadius:'16px', border:`1px solid ${T.border}`, overflow:'hidden', boxShadow:'0 4px 20px rgba(0,0,0,0.08)', fontFamily:"'Inter',sans-serif" }}>
       <CardHeader
-        title={isOverloaded ? 'Unit Load — Over Cap' : 'Unit Load'}
-        sub={isOverloaded ? `${displayUnits} units assigned — exceeds cap of ${effectiveCap}` : `${displayUnits} / ${effectiveCap} units`}
+        title={isOverloaded ? 'Unit Load — Over Max' : 'Unit Load'}
+        sub={isOverloaded ? `${displayUnits} units — exceeds max of ${maxTotal}` : excessUnits > 0 ? `${displayUnits} / ${effectiveCap} units · ${excessUnits} excess` : `${displayUnits} / ${effectiveCap} units`}
         right={scheduleUnits !== null ? (
-          <span style={{ fontSize:11, color:'rgba(255,255,255,0.85)', fontWeight:600, display:'flex', alignItems:'center', gap:5, background:'rgba(255,255,255,0.18)', padding:'3px 10px', borderRadius:'99px', border:'1px solid rgba(255,255,255,0.25)' }}>
-            <span style={{ width:6, height:6, borderRadius:'50%', background:'var(--meadow-border)' }}/>
+          <span style={{ fontSize:11, color:T.greenDeep, fontWeight:600, display:'flex', alignItems:'center', gap:5, background:T.bg, padding:'3px 10px', borderRadius:'99px', border:`1px solid ${T.greenBorder}` }}>
+            <span style={{ width:6, height:6, borderRadius:'50%', background:T.green }}/>
             Live
           </span>
         ) : undefined}
@@ -139,8 +139,10 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
             <span style={{ fontSize:14, color:T.textMuted, fontWeight:500 }}>/ {effectiveCap} <span style={{ fontSize: 12 }}>units</span></span>
           </div>
           {isOverloaded
-            ? <span style={{ fontSize:11, fontWeight:700, padding:'4px 10px', borderRadius:'6px', background:T.dangerSoft, color:T.danger }}>Over Cap</span>
-            : <span style={{ fontSize:11, fontWeight:700, padding:'4px 10px', borderRadius:'6px', background:T.greenSoft, color:T.greenDeep }}>{Math.round(loadPct)}%</span>
+            ? <span style={{ fontSize:11, fontWeight:700, padding:'4px 10px', borderRadius:'6px', background:T.dangerSoft, color:T.danger }}>Over Max</span>
+            : excessUnits > 0
+              ? <span style={{ fontSize:11, fontWeight:700, padding:'4px 10px', borderRadius:'6px', background:'rgba(245, 158, 11, 0.12)', color:'#B45309' }}>Excess +{excessUnits}</span>
+              : <span style={{ fontSize:11, fontWeight:700, padding:'4px 10px', borderRadius:'6px', background:T.greenSoft, color:T.greenDeep }}>{Math.round(loadPct)}%</span>
           }
         </div>
         
@@ -151,6 +153,36 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
           </div>
           <div style={{ fontSize:12, color:T.textMuted, fontWeight:500 }}>{tierLabel}</div>
         </div>
+
+        {/* Breakdown: teaching + deloading, and where excess must go */}
+        {(deloadUnits > 0 || excessUnits > 0 || prepCount !== null) && (
+          <div style={{ display:'flex', flexDirection:'column', gap:6, fontSize:12, color:T.textMid }}>
+            {(deloadUnits > 0 || excessUnits > 0) && <div style={{ display:'flex', justifyContent:'space-between' }}><span>Teaching</span><strong>{teachingUnits}</strong></div>}
+            {prepCount !== null && <div style={{ display:'flex', justifyContent:'space-between' }}><span>Preparations</span><strong>{prepCount}</strong></div>}
+            {deloadUnits > 0 && <div style={{ display:'flex', justifyContent:'space-between' }}><span>Deloading</span><strong>{deloadUnits}</strong></div>}
+            {excessUnits > 0 && (excessInsideUnits + excessOutsideUnits) > 0 ? (
+              <>
+                <div style={{ display:'flex', justifyContent:'space-between', color:'#B45309' }}>
+                  <span>Excess</span><strong>{excessUnits}</strong>
+                </div>
+                <div style={{ display:'flex', justifyContent:'space-between', color:'#B45309', paddingLeft:12, fontSize:11.5 }}>
+                  <span>Outside 8 AM to 5 PM</span><strong>{excessOutsideUnits}</strong>
+                </div>
+                <div style={{ display:'flex', justifyContent:'space-between', paddingLeft:12, fontSize:11.5, color: excessInsideUnits > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? T.danger : '#B45309' }}>
+                  <span>Inside 8 AM to 5 PM (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</span>
+                  <strong>
+                    {excessInsideUnits}
+                    {excessInsideUnits > FULLTIME_INSIDE_EXCESS_ALLOWANCE && ` · ${Math.round((excessInsideUnits - FULLTIME_INSIDE_EXCESS_ALLOWANCE) * 100) / 100} over`}
+                  </strong>
+                </div>
+              </>
+            ) : excessUnits > 0 && (
+              <div style={{ display:'flex', justifyContent:'space-between', color:'#B45309' }}>
+                <span>Excess</span><strong>{excessUnits}</strong>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Auto Cap Rules */}
         <div style={{ marginTop: 4, paddingTop: 20, borderTop: `1px solid ${T.borderLight}` }}>
@@ -165,6 +197,66 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
               </div>
             ))}
           </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ─── DeloadingCard ────────────────────────────────────────────────────────────
+// Manual non-teaching units (designation, research, admin work). They count
+// against the faculty's load, so the scheduler leaves room for them.
+const DELOAD_SUGGESTIONS = ['Program Chair', 'Assistant Dean', 'Research', 'Extension', 'Administrative Work', 'Committee']
+
+export function DeloadingCard({ items, setItems, changed, saving, saved, error, onSave }) {
+  const list  = items || []
+  const total = list.reduce((n, d) => n + Math.max(0, Number(d.units) || 0), 0)
+  const update = (i, patch) => setItems(list.map((d, k) => k === i ? { ...d, ...patch } : d))
+  const remove = i => setItems(list.filter((_, k) => k !== i))
+  const add    = () => setItems([...list, { label: '', units: 0 }])
+
+  const field = { padding:'9px 12px', borderRadius:9, border:`1.5px solid ${T.border}`, background:T.bg, color:T.textMain, fontSize:13, fontFamily:"'Inter',sans-serif", outline:'none', boxSizing:'border-box' }
+
+  return (
+    <div style={{ background:T.bg, borderRadius:'16px', border:`1px solid ${T.border}`, overflow:'hidden', boxShadow:'0 4px 20px rgba(0,0,0,0.08)', fontFamily:"'Inter',sans-serif" }}>
+      <CardHeader
+        title="Deloading and Designations"
+        sub="Non-teaching units that count against this faculty's load"
+        right={<span style={{ fontSize:12, fontWeight:700, color:T.green }}>{total} units</span>}
+      />
+      <div style={{ padding:'20px', display:'flex', flexDirection:'column', gap:12 }}>
+        <datalist id="deload-suggestions">
+          {DELOAD_SUGGESTIONS.map(x => <option key={x} value={x} />)}
+        </datalist>
+
+        {list.length === 0 && (
+          <div style={{ fontSize:12.5, color:T.textMuted }}>No deloading added. Add a designation or other assignment if this faculty has one.</div>
+        )}
+
+        {list.map((d, i) => (
+          <div key={i} style={{ display:'flex', gap:10, alignItems:'center' }}>
+            <input list="deload-suggestions" value={d.label || ''} onChange={e => update(i, { label: e.target.value })}
+              placeholder="Designation or assignment" style={{ ...field, flex:1, minWidth:0 }} />
+            <input type="number" min="0" step="0.5" value={d.units ?? 0} onChange={e => update(i, { units: e.target.value === '' ? '' : Number(e.target.value) })}
+              style={{ ...field, width:84 }} />
+            <span style={{ fontSize:12, color:T.textMuted }}>units</span>
+            <button type="button" onClick={() => remove(i)} title="Remove"
+              style={{ width:30, height:30, borderRadius:8, border:'1px solid rgba(239, 68, 68, 0.25)', background:T.dangerSoft, color:T.danger, cursor:'pointer', padding:0, fontSize:16, lineHeight:1 }}>×</button>
+          </div>
+        ))}
+
+        <div style={{ display:'flex', alignItems:'center', gap:10, marginTop:4 }}>
+          <button type="button" onClick={add}
+            style={{ padding:'8px 14px', borderRadius:9, border:`1.5px dashed ${T.greenBorder}`, background:'transparent', color:T.green, fontSize:12.5, fontWeight:600, cursor:'pointer', fontFamily:"'Inter',sans-serif" }}>
+            + Add deloading
+          </button>
+          <div style={{ flex:1 }} />
+          {error && <span style={{ fontSize:12, color:T.danger }}>{error}</span>}
+          {saved && !changed && <span style={{ fontSize:12, color:T.green, fontWeight:600 }}>Saved</span>}
+          <button type="button" onClick={onSave} disabled={!changed || saving}
+            style={{ padding:'8px 18px', borderRadius:9, border:'none', background: changed ? T.green : T.borderLight, color: changed ? '#fff' : T.textLight, fontSize:12.5, fontWeight:700, cursor: changed && !saving ? 'pointer' : 'default', fontFamily:"'Inter',sans-serif", opacity: saving ? 0.7 : 1 }}>
+            {saving ? 'Saving…' : 'Save deloading'}
+          </button>
         </div>
       </div>
     </div>

@@ -8,8 +8,25 @@ assigns the best-qualified available faculty member to each event while
 enforcing:
 
   • Specialization gate      – faculty.specializations must contain the courseCode
-  • Tiered unit cap          – from unit_balancing.compute_effective_max_units()
-  • Double-booking guard     – no faculty in two time-overlapping slots
+  • Tiered unit cap          – by PREP count (unique course titles), see unit_balancing
+  • Deloading                – non-teaching units on the faculty record reduce teaching room
+  • Excess outside 8-5       – full-time units above the regular cap ("excess", no maximum but
+                               kept as low as possible). Up to FULLTIME_INSIDE_EXCESS_ALLOWANCE
+                               (6) of those excess units may sit INSIDE 8-5; anything beyond that
+                               must be outside it. Which classes are "the excess" does not matter,
+                               only the totals do, so the check is on the faculty's SET of classes
+                               and never on assignment order. Part-time is strict 15 + 3 and not
+                               affected by the window rule.
+  • Rebalance pass           – after the greedy pass, groups are moved off over-loaded faculty onto
+                               faculty with regular room left whenever that lowers total excess
+                               (then lowers inside-window excess).
+  • TBA recovery             – ejection chain (multi level swaps) after the greedy pass, plus a
+                               per group reason (tbaReason) for anything still unassigned
+  • Specialization priority  – flagged courses go to that faculty first, as far as load allows
+  • Double-booking guard     – STRICT: no faculty in two time-overlapping slots, ever. Every
+                               placement is checked, ejection-chain rollbacks are exact (journal),
+                               and a final pass un-assigns/re-homes anything that still overlaps
+                               (including slots pre-booked by approved schedules).
   • Full-time preferences    – IGNORED entirely (never a constraint, never scored),
                                even if preferredDays / preferredTime* are set.
   • Part-time preferences    – HARD constraint: a part-time faculty member is only
@@ -38,12 +55,20 @@ from events (i.e. right after HierarchicalScheduler.solve() returns).
 from __future__ import annotations
 
 import logging
+import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any
 
 from app.core.firebase import db
-from app.core.unit_balancing import compute_effective_max_units
+from app.core.unit_balancing import (
+    compute_effective_max_units,
+    compute_load_limits,
+    deload_total,
+    prep_key,
+    REGULAR_START,
+    REGULAR_END,
+)
 from app.core.departments import DEFAULT_DEPARTMENT, in_department, is_minor_course, norm_dept
 
 logger = logging.getLogger("faculty_assigner")
@@ -55,7 +80,35 @@ W_FULLTIME      =  20   # Prefer full-time over part-time
 W_PREF_DAY      =   5   # Day falls within preferredDays
 W_PREF_TIME     =   5   # Session fits within preferred time window
 W_LOW_LOAD      =   8   # Favour less-loaded faculty (load balancing)
-W_CONTINUITY    =  50   # Bonus for already teaching same courseCode to another block
+W_CONTINUITY    =  50   # Bonus for already teaching the same PREP (course title) in another block
+W_EXCESS        =  30   # Penalty per unit of excess (keeps overload as low as possible)
+W_PRIORITY      = 600   # Specialization flagged Priority (beats a 5-star rating gap of 400)
+W_EXCESS_INSIDE =  15   # Extra penalty per unit of excess that sits INSIDE 8-5 (use the allowance last)
+
+# FULL-TIME: how many EXCESS units (above the regular cap) may sit inside 8-5.
+# Excess beyond this must be placed outside 8-5. Part-time is not affected.
+# Ideally move this next to PARTTIME_BUFFER in unit_balancing.py so the scheduler shares it.
+FULLTIME_INSIDE_EXCESS_ALLOWANCE = 6.0
+
+# Rebalance pass tuning
+MAX_REBALANCE_MOVES       = 200  # safety cap on accepted moves per run
+REBALANCE_MAX_RATING_DROP = 1    # never hand a group to someone rated more than this below the current holder
+
+# If a FULL-TIME group has no home under the strict rule (excess only outside
+# 8-5), place it with the least overloaded full-time faculty instead of leaving
+# it unassigned, and flag it (loadWarning). Part-time is NEVER relaxed.
+ALLOW_FULLTIME_SOFT_FALLBACK = True
+
+# Exact re-optimisation of the whole group -> faculty assignment (faculty_cpsat.py).
+# It runs after the greedy / chain / soft / rebalance passes, starts from their
+# plan and only replaces it with a better one. Times, rooms and mirrored-day
+# templates are never touched.
+USE_CPSAT_ASSIGNMENT = True
+CPSAT_TIME_LIMIT     = 10.0    # seconds in total (60% load stage, 40% quality stage)
+CPSAT_ALLOW_SOFT     = True    # True  = a group that would stay TBA may go past the full-time inside
+                               #         allowance (flagged with loadWarning); part-time is never relaxed.
+                               # False = strict: such a group stays TBA with a reason.
+CHAIN_TIME_BUDGET    = 6.0     # seconds the ejection-chain pass may use in total (it can blow up when many groups are TBA)
 
 # Slots run at 0.5 hr each, starting at 7:00 AM
 SLOT_START_HOUR = 7.0
@@ -71,10 +124,14 @@ class FacultyAssigner:
         # other departments (added by the Dean) are manual-assign only.
         self.department = norm_dept(department)
         self.faculty_list: list[dict] = []
+        self.tba_report: list[dict] = []
+        self._pre_booked_load: dict[str, dict] = {}   # load already carried by approved schedules
 
         # Runtime tracking (reset on each assign() call)
         self._assigned_units:    dict[str, float]       = {}   # name → hours used
-        self._faculty_courses:   dict[str, set[str]]    = defaultdict(set)
+        self._faculty_preps:     dict[str, Counter]     = defaultdict(Counter)  # prep key -> #groups
+        self._inside_units:      dict[str, float]       = {}   # units inside the regular window
+        self._outside_units:     dict[str, float]       = {}   # units fully outside it
         self._faculty_slots:     dict[str, list[tuple]] = defaultdict(list)
         self._course_title_map:  dict[str, str]         = {}   # courseCode.upper() → courseTitle
         self._pre_booked_faculty: dict[str, list[tuple]] = {}  # injected pre-bookings from approved schedules
@@ -86,6 +143,9 @@ class FacultyAssigner:
         self._slots_per_day: int   = 28
         self._slot_inc:      float = SLOT_INCREMENT
         self._warned_prefs:  set[tuple] = set()
+
+        # Undo log used only while the ejection chain runs (see _chain_place)
+        self._journal: list[tuple] | None = None
 
     # ── Data loading ──────────────────────────────────────────────────────────
 
@@ -116,12 +176,35 @@ class FacultyAssigner:
 
     def _reset_tracking(self) -> None:
         self._assigned_units  = {f["name"]: 0.0 for f in self.faculty_list}
-        self._faculty_courses = defaultdict(set)
+        self._faculty_preps   = defaultdict(Counter)
+        self._inside_units    = {f["name"]: 0.0 for f in self.faculty_list}
+        self._outside_units   = {f["name"]: 0.0 for f in self.faculty_list}
         self._faculty_slots   = defaultdict(list)
         # Re-apply pre-booked faculty slots from approved schedules
         if self._pre_booked_faculty:
             for name, intervals in self._pre_booked_faculty.items():
                 self._faculty_slots[name].extend(intervals)
+        # Re-apply the LOAD (units, inside/outside split, preps) those approved
+        # schedules already put on each faculty, so caps hold across programs.
+        for name, info in self._pre_booked_load.items():
+            if name not in self._assigned_units:
+                continue
+            self._assigned_units[name] += info.get("units", 0.0)
+            self._inside_units[name]   += info.get("inside", 0.0)
+            self._outside_units[name]  += info.get("outside", 0.0)
+            for pk in info.get("preps", ()):
+                self._faculty_preps[name][pk] += 1
+
+    def inject_pre_booked_load(self, load: dict) -> None:
+        """Carry load from previously approved schedules into this run.
+
+        load: {faculty_name: {"units", "inside", "outside", "preps": set[str]}}
+        from scheduler.events_to_pre_booked_load(). Call BEFORE assign().
+        Without this each program's run starts every faculty at 0 units, so
+        part-timers stack past their strict cap across programs.
+        """
+        self._pre_booked_load = load or {}
+        logger.info("FacultyAssigner: carrying prior load for %d faculty", len(self._pre_booked_load))
 
     def inject_pre_booked_faculty(self, faculty_bookings: dict) -> None:
         """Pre-populate faculty time slots from previously approved schedules.
@@ -332,7 +415,7 @@ class FacultyAssigner:
                 continue
 
             # Primary: match on courseTitle (new format)
-            stored_title = self._normalise_title(s.get("courseTitle", ""))
+            stored_title = self._normalise_title(s.get("title") or s.get("courseTitle") or "")
             if stored_title and target_title and stored_title == target_title:
                 return True
 
@@ -352,19 +435,105 @@ class FacultyAssigner:
             if s.get("isUnmatched"):
                 continue
                 
-            stored_title = self._normalise_title(s.get("courseTitle", ""))
+            stored_title = self._normalise_title(s.get("title") or s.get("courseTitle") or "")
             if stored_title and target_title and stored_title == target_title:
                 return int(s.get("rating", 1))
 
         return 0
 
+    def _spec_priority(self, faculty: dict, course_code: str) -> bool:
+        """True if this faculty flagged the course (or same-titled course) as Priority."""
+        target_code  = course_code.upper().strip()
+        target_title = self._normalise_title(self._course_title_map.get(target_code, ""))
+        for s in faculty.get("specializations", []):
+            if type(s) is str or not s.get("priority"):
+                continue
+            stored_code = (s.get("courseCode") or "").upper().strip()
+            if stored_code and stored_code == target_code:
+                return True
+            if s.get("isUnmatched"):
+                continue
+            stored_title = self._normalise_title(s.get("title") or s.get("courseTitle") or "")
+            if stored_title and target_title and stored_title == target_title:
+                return True
+        return False
+
     def _current_max(self, faculty: dict) -> float:
-        name   = faculty["name"]
-        status = faculty.get("status", "full-time")
+        """Regular cap from the faculty's CURRENT prep count."""
+        name = faculty["name"]
         return compute_effective_max_units(
-            status,
-            len(self._faculty_courses[name]),
+            faculty.get("status", "full-time"),
+            len(self._faculty_preps[name]),
         )
+
+    # ── Load rules (preps, deloading, excess outside the regular window) ──────
+
+    def _prep_key(self, course_code: str) -> str:
+        """Prep = unique course TITLE (CS101 and ITE101 both 'Programming 1' = 1 prep)."""
+        return prep_key(course_code, self._course_title_map)
+
+    def _split_units(self, events: list[dict]) -> tuple[float, float]:
+        """
+        (inside_units, outside_units) over UNIQUE slots.
+        A session is 'outside' only if it ends by REGULAR_START or starts at
+        or after REGULAR_END. Sessions touching the window count as inside.
+        Unknown times count as inside (strict).
+        """
+        eps = 1e-6
+        seen: set[tuple] = set()
+        inside = outside = 0.0
+        for ev in events:
+            s, d = ev.get("_start_slot"), ev.get("_duration")
+            if (s, d) in seen:
+                continue
+            seen.add((s, d))
+            units = float(ev.get("units", 0))
+            if s is None or d is None:
+                inside += units
+                continue
+            start = self._start_hour + (s % self._slots_per_day) * self._slot_inc
+            end   = start + d * self._slot_inc
+            if end <= REGULAR_START + eps or start >= REGULAR_END - eps:
+                outside += units
+            else:
+                inside += units
+        return inside, outside
+
+    def _load_state(self, faculty: dict, course_code: str, events: list[dict]):
+        """Limits and unit totals as they WOULD be after adding this group."""
+        name  = faculty["name"]
+        preps = set(self._faculty_preps[name]) | {self._prep_key(course_code)}
+        limits = compute_load_limits(
+            faculty.get("status", "full-time"), len(preps), deload_total(faculty)
+        )
+        add_in, add_out = self._split_units(events)
+        inside = self._inside_units.get(name, 0.0) + add_in
+        total  = inside + self._outside_units.get(name, 0.0) + add_out
+        return limits, inside, total
+
+    def _fits_load(self, faculty: dict, course_code: str, events: list[dict]) -> bool:
+        """
+        HARD load rule.
+          1. teaching + deloading never exceeds the absolute max
+             (full-time: regular cap + max excess, part-time: 15 + 3).
+          2. Full-time: units INSIDE the regular window never exceed the
+             regular cap minus deloading PLUS the inside allowance
+             (FULLTIME_INSIDE_EXCESS_ALLOWANCE), so every excess unit beyond
+             the allowance is forced into sessions outside the window.
+             This looks at the faculty's whole set of classes, so an early
+             outside-window class never blocks a later inside one.
+        The cap is evaluated with the projected prep count, so a course that
+        adds a new prep (and drops the cap, e.g. 24 -> 21) is judged fairly.
+        """
+        eps = 1e-6
+        limits, inside, total = self._load_state(faculty, course_code, events)
+        if total > limits["teach_max"] + eps:
+            return False
+        if limits["excess_outside_only"] and inside > (
+            limits["teach_regular"] + FULLTIME_INSIDE_EXCESS_ALLOWANCE + eps
+        ):
+            return False
+        return True
 
     def _is_eligible(
         self,
@@ -380,17 +549,10 @@ class FacultyAssigner:
             if self._overlaps(self._faculty_slots[name], start_slot, start_slot + duration):
                 return False
 
-        is_minor = is_minor_course(course_code)
-        has_spec = self._has_specialization(faculty, course_code)
-        
-        effective_max = self._current_max(faculty)
-        used          = self._assigned_units.get(name, 0.0)
-        buffer = 3.0 if faculty.get("status", "full-time").lower() == "part-time" else 0.0
-        is_full = (used + unit_cost > effective_max + buffer)
-
-        if is_minor:
-            if not has_spec: return False
-            if is_full: return False
+        # Minor courses need an explicit specialization. Load limits are a
+        # group-level hard check done in _find_best via _fits_load().
+        if is_minor_course(course_code) and not self._has_specialization(faculty, course_code):
+            return False
 
         return True
 
@@ -413,42 +575,37 @@ class FacultyAssigner:
         status = faculty.get("status", "full-time").lower()
         score  = 0.0
 
-        has_spec = self._has_specialization(faculty, course_code)
-        effective_max = self._current_max(faculty)
-        used          = self._assigned_units.get(name, 0.0)
-        unit_cost     = self._total_unit_cost(events)
-        buffer = 3.0 if faculty.get("status", "full-time").lower() == "part-time" else 0.0
-        is_full = (used + unit_cost > effective_max + buffer)
-
-        if not has_spec and not is_full:
+        if not self._has_specialization(faculty, course_code):
             score -= 5000
-        elif has_spec and is_full:
-            score -= 10000
-        elif not has_spec and is_full:
-            score -= 15000
-            
-        if is_full:
-            overage = (used + unit_cost) - (effective_max + buffer)
-            score -= overage * 100
 
-        # Static factors ────────────────────────────────────────────────────
-        # Specialization quality
+        # Limits and totals as they would be AFTER taking this group
+        limits, inside, total = self._load_state(faculty, course_code, events)
+
+        # Specialization quality, plus Priority flag
         score += self._spec_rating(faculty, course_code) * W_SPEC_RATING
+        if self._spec_priority(faculty, course_code):
+            score += W_PRIORITY
 
-        # Remaining headroom (load balancing)
-        effective_max = self._current_max(faculty)
-        used          = self._assigned_units.get(name, 0.0)
-        score += (effective_max - used) * W_HEADROOM
+        # Headroom inside the regular window (already net of deloading and of
+        # a cap drop when this course adds a new prep)
+        score += (limits["teach_regular"] - inside) * W_HEADROOM
 
-        # Load balance nudge – favour less-loaded faculty among equals
-        score -= used * W_LOW_LOAD
+        # Keep excess as low as possible (full-time: above regular cap,
+        # part-time: use of the 3 unit buffer)
+        score -= max(0.0, total - limits["teach_regular"]) * W_EXCESS
 
-        # Employment type preference
+        # Excess that lands INSIDE 8-5 uses the allowance: prefer to spend it last
+        if limits["excess_outside_only"]:
+            score -= max(0.0, inside - limits["teach_regular"]) * W_EXCESS_INSIDE
+
+        # Load balance nudge
+        score -= total * W_LOW_LOAD
+
         if status == "full-time":
             score += W_FULLTIME
 
-        # Continuity bonus – already teaching this courseCode to another block
-        if course_code.upper() in self._faculty_courses.get(name, set()):
+        # Prep continuity: same course TITLE already taught (any code, any block)
+        if self._prep_key(course_code) in self._faculty_preps.get(name, {}):
             score += W_CONTINUITY
 
         # ── Per-event preference factors (part-time only) ─────────────────────
@@ -613,6 +770,10 @@ class FacultyAssigner:
             if not self._respects_preferences(faculty, events):
                 continue
 
+            # HARD constraint: deloading, prep tier cap, excess only outside window
+            if not self._fits_load(faculty, course_code, events):
+                continue
+
             # Check against every distinct time slot the group occupies
             eligible = True
             for (start, dur) in unique_slots:
@@ -646,6 +807,7 @@ class FacultyAssigner:
             ev["faculty"]             = faculty_name
             ev["facultyAutoAssigned"] = True
             ev["assignmentScore"]     = group_score
+            ev.pop("tbaReason", None)
 
         # Reserve unique time slots (avoid double-counting for merged blocks)
         for (start, dur) in self._unique_slots(events):
@@ -657,8 +819,14 @@ class FacultyAssigner:
             self._assigned_units.get(faculty_name, 0.0) + cost
         )
 
-        # Track distinct courses
-        self._faculty_courses[faculty_name].add(course_code.upper())
+        # Inside / outside split and prep tracking
+        in_u, out_u = self._split_units(events)
+        self._inside_units[faculty_name]  = self._inside_units.get(faculty_name, 0.0)  + in_u
+        self._outside_units[faculty_name] = self._outside_units.get(faculty_name, 0.0) + out_u
+        self._faculty_preps[faculty_name][self._prep_key(course_code)] += 1
+
+        if self._journal is not None:
+            self._journal.append(("apply", faculty_name, course_code, events))
 
     def _undo_assignment(
         self,
@@ -677,9 +845,14 @@ class FacultyAssigner:
             0.0, self._assigned_units.get(faculty_name, 0.0) - cost
         )
 
-        # Remove course tracking (only if no other events for this course remain)
-        # We leave it in _faculty_courses since removing it could be incorrect
-        # if the faculty teaches other blocks of the same course.
+        # Reverse inside / outside split and prep tracking
+        in_u, out_u = self._split_units(events)
+        self._inside_units[faculty_name]  = max(0.0, self._inside_units.get(faculty_name, 0.0)  - in_u)
+        self._outside_units[faculty_name] = max(0.0, self._outside_units.get(faculty_name, 0.0) - out_u)
+        pk = self._prep_key(course_code)
+        self._faculty_preps[faculty_name][pk] -= 1
+        if self._faculty_preps[faculty_name][pk] <= 0:
+            del self._faculty_preps[faculty_name][pk]
 
         # Clear event fields
         for ev in events:
@@ -687,138 +860,424 @@ class FacultyAssigner:
             ev["facultyAutoAssigned"] = False
             ev["assignmentScore"]     = None
 
+        if self._journal is not None:
+            self._journal.append(("undo", faculty_name, course_code, events))
+
+    def _rollback_to(self, mark: int) -> None:
+        """
+        Exactly reverse every apply/undo recorded after `mark`, newest first.
+        Replaying the inverse in reverse order restores slots, units, preps and
+        event fields to precisely what they were, so a failed chain can never
+        leave two classes in the same slot.
+        """
+        journal, self._journal = self._journal, None      # don't log the inverse ops
+        try:
+            while journal is not None and len(journal) > mark:
+                op, name, code, evs = journal.pop()
+                if op == "apply":
+                    self._undo_assignment(name, code, evs)
+                else:
+                    self._apply_assignment(name, code, evs)
+        finally:
+            self._journal = journal
+
     def _mark_tba(self, events: list[dict], course_code: str) -> None:
         for ev in events:
             ev["faculty"]             = "TBA"
             ev["facultyAutoAssigned"] = False
             ev["assignmentScore"]     = None
 
-    # ── Backtracking ──────────────────────────────────────────────────────────
+    # ── TBA recovery: ejection chain ──────────────────────────────────────────
+
+    MAX_CHAIN_DEPTH = 3     # how many levels of "move X so Y can move so Z fits"
+    MAX_EVICT       = 3     # groups one faculty may give up for a single placement
+
+    @staticmethod
+    def _slots_overlap(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> bool:
+        for (s1, d1) in a:
+            for (s2, d2) in b:
+                if s1 < s2 + d2 and s1 + d1 > s2:
+                    return True
+        return False
+
+    def _groups_of(self, name: str, all_groups: list[list[dict]], skip: list[dict]) -> list[list[dict]]:
+        return [g for g in all_groups if g is not skip and g[0].get("faculty") == name]
+
+    def _candidates_for(self, code: str, group: list[dict]) -> list[dict]:
+        """Faculty who could ever take this group (specialization and preferences)."""
+        out = []
+        for f in self.faculty_list:
+            if not self._respects_preferences(f, group):
+                continue
+            if is_minor_course(code) and not self._has_specialization(f, code):
+                continue
+            out.append(f)
+        out.sort(key=lambda f: self._score(f, code, group), reverse=True)
+        return out
+
+    def _chain_place(
+        self,
+        group: list[dict],
+        all_groups: list[list[dict]],
+        depth: int,
+        locked: set[int],
+    ) -> bool:
+        import time
+        if time.monotonic() > getattr(self, "_chain_deadline", float("inf")):
+            return False                      # chain time budget used up
+        owner = self._journal is None
+        if owner:
+            self._journal = []
+        try:
+            return self._chain_place_inner(group, all_groups, depth, locked)
+        finally:
+            if owner:
+                self._journal = None
+
+    def _chain_place_inner(
+        self,
+        group: list[dict],
+        all_groups: list[list[dict]],
+        depth: int,
+        locked: set[int],
+    ) -> bool:
+        """
+        Try to give `group` a faculty. If the best faculty is busy, evict the
+        groups blocking them and recursively re-home those, up to
+        MAX_CHAIN_DEPTH levels. Every move still passes the same hard rules
+        (specialization, part-time preferences, load, double booking), and
+        everything is rolled back if a chain fails.
+        """
+        code = group[0].get("courseCode", "")
+        my_slots = self._unique_slots(group)
+
+        # Plain placement first (no eviction needed)
+        best = self._find_best(code, group)
+        if best:
+            self._apply_assignment(best, code, group)
+            return True
+        if depth >= self.MAX_CHAIN_DEPTH:
+            return False
+
+        for f in self._candidates_for(code, group):
+            name = f["name"]
+            blockers = [
+                g for g in self._groups_of(name, all_groups, group)
+                if self._slots_overlap(self._unique_slots(g), my_slots) and id(g) not in locked
+            ]
+            if not blockers or len(blockers) > self.MAX_EVICT:
+                continue
+            # A conflict with a group we may not touch (or a pre-booking) = skip
+            if any(
+                self._overlaps(self._faculty_slots[name], s, s + d)
+                and not any(self._slots_overlap([(s, d)], self._unique_slots(b)) for b in blockers)
+                for (s, d) in my_slots
+            ):
+                continue
+
+            # Free the blockers, check the group now fits this faculty
+            mark = len(self._journal)
+            old = [(b, name, b[0].get("courseCode", "")) for b in blockers]
+            for (b, nm, bc) in old:
+                self._undo_assignment(nm, bc, b)
+
+            fits = (
+                self._fits_load(f, code, group)
+                and all(self._is_eligible(f, code, s, d, 0.0) for (s, d) in my_slots)
+            )
+            if not fits:
+                self._rollback_to(mark)
+                continue
+
+            self._apply_assignment(name, code, group)
+            locked_next = locked | {id(group)}
+
+            ok = True
+            for b in blockers:
+                if not self._chain_place(b, all_groups, depth + 1, locked_next):
+                    ok = False
+                    break
+
+            if ok:
+                logger.info(
+                    "Chain: placed %s block %s -> %s by moving %d group(s)",
+                    code, group[0].get("block", "?"), name, len(blockers),
+                )
+                return True
+
+            # Roll everything back (exact reverse of every change since `mark`)
+            self._rollback_to(mark)
+
+        return False
 
     def _backtrack_tba_groups(
         self,
         tba_groups:  list[list[dict]],
         all_groups:  list[list[dict]],
     ) -> list[list[dict]]:
+        """Run the ejection chain on every TBA group. Returns the ones still TBA."""
+        import time
+        self._chain_deadline = time.monotonic() + CHAIN_TIME_BUDGET
+        remaining: list[list[dict]] = []
+        for g in tba_groups:
+            if self._chain_place(g, all_groups, 0, set()):
+                continue
+            remaining.append(g)
+        self._chain_deadline = float("inf")
+        return remaining
+
+    def _soft_place_fulltime(self, tba_groups: list[list[dict]]) -> list[list[dict]]:
         """
-        Attempt to resolve TBA groups by finding faculty who could serve them
-        if a conflicting earlier assignment were swapped to an alternative.
-
-        Returns the list of groups that remain TBA after backtracking.
+        Last resort for FULL-TIME only: give an unplaceable group to the full-time
+        faculty who ends up with the least excess INSIDE the window, and flag it.
+        Time conflicts, specialization rules and part-time limits still apply.
         """
-        if not tba_groups:
-            return []
-
-        remaining_tba: list[list[dict]] = []
-
-        for tba_group in tba_groups:
-            code = tba_group[0].get("courseCode", "")
-            tba_unique_slots = self._unique_slots(tba_group)
-            tba_unit_cost    = self._total_unit_cost(tba_group)
-            resolved = False
-
-            # Find faculty with the right specialization
-            for faculty in self.faculty_list:
-                if not self._has_specialization(faculty, code):
+        remaining: list[list[dict]] = []
+        for g in tba_groups:
+            code  = g[0].get("courseCode", "")
+            slots = self._unique_slots(g)
+            best = None
+            for f in self.faculty_list:
+                if self._is_part_time(f):
                     continue
-                # HARD constraint: part-time preferred days / time window
-                if not self._respects_preferences(faculty, tba_group):
+                if is_minor_course(code) and not self._has_specialization(f, code):
                     continue
-                name = faculty["name"]
+                if any(self._overlaps(self._faculty_slots[f["name"]], s, s + d) for (s, d) in slots):
+                    continue
+                limits, inside, _total = self._load_state(f, code, g)
+                over_inside = max(
+                    0.0,
+                    inside - (limits["teach_regular"] + FULLTIME_INSIDE_EXCESS_ALLOWANCE),
+                )
+                key = (over_inside, -self._score(f, code, g))
+                if best is None or key < best[0]:
+                    best = (key, f["name"], over_inside)
+            if best is None:
+                remaining.append(g)
+                continue
+            self._apply_assignment(best[1], code, g)
+            for ev in g:
+                ev["loadWarning"] = (
+                    f"Full-time excess placed inside 8 to 5 (+{best[2]:g} units beyond the "
+                    f"{FULLTIME_INSIDE_EXCESS_ALLOWANCE:g}-unit allowance); "
+                    "no outside slot or other faculty available"
+                )
+            logger.warning(
+                "Soft fallback: %s block %s -> %s (+%.1f inside units)",
+                code, g[0].get("block", "?"), best[1], best[2],
+            )
+        return remaining
 
-                # Check unit headroom
-                effective_max = self._current_max(faculty)
-                used = self._assigned_units.get(name, 0.0)
-                buffer = 3.0 if faculty.get("status", "full-time").lower() == "part-time" else 0.0
-                if used + tba_unit_cost > effective_max + buffer:
+    # ── Rebalance: undo the order-dependence of the greedy pass ───────────────
+
+    def _load_penalty(self, faculty: dict) -> tuple[float, float]:
+        """
+        (excess units, excess units sitting INSIDE 8-5) from the CURRENT tracking
+        state. Lower is better. Excess = teaching units above the regular cap
+        (cap minus deloading), whatever time they are at.
+        """
+        name   = faculty["name"]
+        limits = compute_load_limits(
+            faculty.get("status", "full-time"),
+            len(self._faculty_preps[name]),
+            deload_total(faculty),
+        )
+        excess = max(0.0, self._assigned_units.get(name, 0.0) - limits["teach_regular"])
+        inside_over = 0.0
+        if limits["excess_outside_only"]:
+            inside_over = max(0.0, self._inside_units.get(name, 0.0) - limits["teach_regular"])
+        return excess, inside_over
+
+    def _move_group(self, group: list[dict], code: str, src: str, dst: str) -> None:
+        self._undo_assignment(src, code, group)
+        self._apply_assignment(dst, code, group)
+
+    def _rebalance_load(self, groups: list[list[dict]]) -> int:
+        """
+        The greedy pass decides one group at a time and never looks back, so a
+        faculty can end up over the regular cap while another qualified faculty
+        still has regular room. Walk the over-loaded faculty and move one group
+        at a time to whoever it helps most, as long as every hard rule still
+        holds (specialization, part-time preferences, no double booking, prep
+        tier cap, inside allowance, part-time max). A move is kept only if it
+        lowers (total excess, excess inside 8-5) for the two faculty involved,
+        so the pass always terminates. Priority specialists keep their priority
+        courses, and a group never moves to someone rated far below its holder.
+        Returns the number of groups moved.
+        """
+        eps     = 1e-6
+        by_name = {f["name"]: f for f in self.faculty_list}
+        moves   = 0
+        improved = True
+
+        while improved and moves < MAX_REBALANCE_MOVES:
+            improved = False
+            for g in groups:
+                src_name = g[0].get("faculty")
+                src = by_name.get(src_name)
+                if src is None or not g[0].get("facultyAutoAssigned"):
+                    continue
+                before_src = self._load_penalty(src)
+                if before_src[0] <= eps and before_src[1] <= eps:
                     continue
 
-                # Find which of this faculty's current slots conflict
-                conflicting_slots = []
-                for (start, dur) in tba_unique_slots:
-                    if self._overlaps(self._faculty_slots[name], start, start + dur):
-                        conflicting_slots.append((start, dur))
+                code       = g[0].get("courseCode", "")
+                slots      = self._unique_slots(g)
+                unit_cost  = self._total_unit_cost(g)
+                src_rating = self._spec_rating(src, code)
+                src_prio   = self._spec_priority(src, code)
 
-                if not conflicting_slots:
-                    # No time conflict — this faculty is actually eligible!
-                    # (This shouldn't normally happen since _find_best already
-                    # checked, but can occur after other backtracking changes.)
-                    self._apply_assignment(name, code, tba_group)
-                    resolved = True
-                    logger.info(
-                        "Backtrack: resolved TBA %s block %s → %s (no conflict)",
-                        code, tba_group[0].get("block", "?"), name,
-                    )
-                    break
-
-                # Identify which assigned groups are causing the conflict
-                blocking_groups: list[list[dict]] = []
-                for group in all_groups:
-                    if group is tba_group:
+                best = None   # (key, dst_name)
+                for dst in self.faculty_list:
+                    dname = dst["name"]
+                    if dname == src_name:
                         continue
-                    if group[0].get("faculty") != name:
+                    if not self._has_specialization(dst, code):
                         continue
-                    group_slots = self._unique_slots(group)
-                    for (gs, gd) in group_slots:
-                        for (cs, cd) in conflicting_slots:
-                            if cs < gs + gd and cs + cd > gs:
-                                blocking_groups.append(group)
-                                break
-                        else:
-                            continue
-                        break
+                    if src_prio and not self._spec_priority(dst, code):
+                        continue
+                    if self._spec_rating(dst, code) < src_rating - REBALANCE_MAX_RATING_DROP:
+                        continue
+                    if not self._respects_preferences(dst, g):
+                        continue
+                    if not self._fits_load(dst, code, g):
+                        continue
+                    if any(not self._is_eligible(dst, code, s, d, unit_cost) for (s, d) in slots):
+                        continue
 
-                if not blocking_groups:
-                    continue
+                    before_dst = self._load_penalty(dst)
+                    self._move_group(g, code, src_name, dname)          # try it
+                    after_src = self._load_penalty(src)
+                    after_dst = self._load_penalty(dst)
+                    self._move_group(g, code, dname, src_name)          # put it back
 
-                # Try to reassign each blocking group to an alternative faculty
-                all_swappable = True
-                swap_plan: list[tuple[list[dict], str, str]] = []  # (group, old_name, new_name)
+                    d_excess = (after_src[0] + after_dst[0]) - (before_src[0] + before_dst[0])
+                    d_inside = (after_src[1] + after_dst[1]) - (before_src[1] + before_dst[1])
+                    if d_excess < -eps or (abs(d_excess) <= eps and d_inside < -eps):
+                        key = (d_excess, d_inside, -self._score(dst, code, g))
+                        if best is None or key < best[0]:
+                            best = (key, dname)
 
-                for bg in blocking_groups:
-                    bg_code = bg[0].get("courseCode", "")
-                    bg_old_faculty = bg[0].get("faculty", "")
-
-                    # Temporarily undo this assignment to free the slot
-                    self._undo_assignment(bg_old_faculty, bg_code, bg)
-
-                    # Find alternative faculty for this blocking group
-                    alt = self._find_best(bg_code, bg)
-                    if alt and alt != name:
-                        swap_plan.append((bg, bg_old_faculty, alt))
-                    else:
-                        # Can't swap this one — restore and abort
-                        self._apply_assignment(bg_old_faculty, bg_code, bg)
-                        all_swappable = False
-                        # Restore any already-undone swaps
-                        for (sg, so, _sn) in swap_plan:
-                            self._apply_assignment(so, sg[0].get("courseCode", ""), sg)
-                        swap_plan.clear()
-                        break
-
-                if all_swappable and swap_plan:
-                    # Execute all swaps
-                    for (sg, _so, sn) in swap_plan:
-                        sg_code = sg[0].get("courseCode", "")
-                        self._apply_assignment(sn, sg_code, sg)
-                        logger.info(
-                            "Backtrack: swapped %s block %s: %s → %s",
-                            sg_code, sg[0].get("block", "?"), _so, sn,
-                        )
-
-                    # Now assign the TBA group to the freed faculty
-                    self._apply_assignment(name, code, tba_group)
-                    resolved = True
+                if best is not None:
+                    self._move_group(g, code, src_name, best[1])
+                    for ev in g:
+                        ev.pop("loadWarning", None)
+                    moves += 1
+                    improved = True
                     logger.info(
-                        "Backtrack: resolved TBA %s block %s → %s",
-                        code, tba_group[0].get("block", "?"), name,
+                        "Rebalance: %s block %s  %s -> %s (excess %+.1f, inside-excess %+.1f)",
+                        code, g[0].get("block", "?"), src_name, best[1], best[0][0], best[0][1],
                     )
-                    break
+                    if moves >= MAX_REBALANCE_MOVES:
+                        break
+        return moves
 
-            if not resolved:
-                remaining_tba.append(tba_group)
+    def _clear_stale_load_warnings(self, groups: list[list[dict]]) -> None:
+        """Drop a soft-fallback loadWarning once its faculty is back within the inside allowance."""
+        by_name = {f["name"]: f for f in self.faculty_list}
+        for g in groups:
+            if not any(ev.get("loadWarning") for ev in g):
+                continue
+            f = by_name.get(g[0].get("faculty"))
+            if f is None:
+                continue
+            _, inside_over = self._load_penalty(f)
+            if inside_over <= FULLTIME_INSIDE_EXCESS_ALLOWANCE + 1e-6:
+                for ev in g:
+                    ev.pop("loadWarning", None)
 
-        return remaining_tba
+    def _enforce_no_double_booking(self, groups: list[list[dict]]) -> list[list[dict]]:
+        """
+        Final hard guarantee: no faculty teaches two overlapping slots, and none
+        is booked over a slot already taken by an approved schedule.
+
+        Reads the FINAL events (not the tracking state), keeps the first group
+        in line for every slot, and for any group that overlaps: un-assigns it,
+        tries to re-home it (same hard rules as the greedy pass), and otherwise
+        leaves it TBA. Returns the groups that ended up TBA.
+        """
+        known = {f["name"] for f in self.faculty_list}
+        kept: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for name, intervals in (self._pre_booked_faculty or {}).items():
+            kept[name].extend(intervals)
+
+        clashes: list[list[dict]] = []
+        for g in groups:
+            name = g[0].get("faculty")
+            if name in (None, "TBA") or name not in known:
+                continue
+            slots = [(s, s + d) for (s, d) in self._unique_slots(g)]
+            if any(self._overlaps(kept[name], s, e) for (s, e) in slots):
+                clashes.append(g)
+            else:
+                kept[name].extend(slots)
+
+        still_tba: list[list[dict]] = []
+        for g in clashes:
+            name = g[0].get("faculty")
+            code = g[0].get("courseCode", "")
+            logger.error(
+                "DOUBLE BOOKING prevented: %s block %s was on %s with an overlapping slot",
+                code, g[0].get("block", "?"), name,
+            )
+            self._undo_assignment(name, code, g)
+            best = self._find_best(code, g)
+            if best:
+                self._apply_assignment(best, code, g)
+                for ev in g:
+                    ev.pop("loadWarning", None)
+                logger.warning("  re-homed %s block %s -> %s", code, g[0].get("block", "?"), best)
+            else:
+                self._mark_tba(g, code)
+                still_tba.append(g)
+        return still_tba
+
+    def _enforce_part_time_cap(self, groups: list[list[dict]]) -> list[list[dict]]:
+        """
+        Safety net. Part-time total (including approved schedules) must never
+        exceed 15 + 3. If anything slipped through, unassign the lowest scored
+        groups until the cap holds. Returns groups that were un-assigned.
+        """
+        freed: list[list[dict]] = []
+        by_name = {f["name"]: f for f in self.faculty_list}
+        for name, f in by_name.items():
+            if not self._is_part_time(f):
+                continue
+            limit = compute_load_limits(f.get("status", "part-time"), 0, deload_total(f))["teach_max"]
+            mine = sorted(
+                (g for g in groups if g[0].get("faculty") == name),
+                key=lambda g: (g[0].get("assignmentScore") is not None, g[0].get("assignmentScore") or 0),
+            )
+            while self._assigned_units.get(name, 0.0) > limit + 1e-6 and mine:
+                g = mine.pop(0)
+                self._undo_assignment(name, g[0].get("courseCode", ""), g)
+                freed.append(g)
+                logger.error("PART-TIME CAP: unassigned %s block %s from %s",
+                             g[0].get("courseCode", ""), g[0].get("block", "?"), name)
+        return freed
+
+    def _tba_reason(self, group: list[dict]) -> str:
+        """Plain language reason a group could not get a faculty."""
+        code = group[0].get("courseCode", "")
+        slots = self._unique_slots(group)
+        minor = is_minor_course(code)
+        spec_holders = [f for f in self.faculty_list if self._has_specialization(f, code)]
+        if minor and not spec_holders:
+            return "No faculty has this course as a specialization"
+        pool = spec_holders or self.faculty_list
+        pref = load_blocked = time_blocked = 0
+        for f in pool:
+            if not self._respects_preferences(f, group):
+                pref += 1
+            elif not self._fits_load(f, code, group):
+                load_blocked += 1
+            elif any(self._overlaps(self._faculty_slots[f["name"]], s, s + d) for (s, d) in slots):
+                time_blocked += 1
+        parts = []
+        if time_blocked: parts.append(f"{time_blocked} busy at that time")
+        if load_blocked: parts.append(f"{load_blocked} at their load limit")
+        if pref:         parts.append(f"{pref} outside part time days or hours")
+        return f"{len(pool)} qualified: " + ", ".join(parts) if parts else f"{len(pool)} qualified but none fit"
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -896,15 +1355,17 @@ class FacultyAssigner:
             )
 
         # ── Sort groups: fewest qualified faculty first (hardest to satisfy) ──
-        def _rarity(group: list[dict]) -> tuple[int, int]:
+        def _rarity(group: list[dict]) -> tuple[int, int, int]:
             code = group[0].get("courseCode", "")
+            has_priority = any(self._spec_priority(f, code) for f in self.faculty_list)
             qualified_count = sum(
                 1 for f in self.faculty_list
                 if self._has_specialization(f, code)
                 and self._respects_preferences(f, group)
             )
             # Secondary sort: larger groups (more slots) are harder to satisfy
-            return (qualified_count, -len(self._unique_slots(group)))
+            # Priority courses are placed first so their faculty still have room
+            return (0 if has_priority else 1, qualified_count, -len(self._unique_slots(group)))
 
         groups.sort(key=_rarity)
 
@@ -937,7 +1398,7 @@ class FacultyAssigner:
                     if pref_blocked else "",
                 )
 
-        # ── Backtracking pass ─────────────────────────────────────────────────
+        # ── Backtracking pass (ejection chain, capped by CHAIN_TIME_BUDGET) ───
         if tba_groups:
             logger.info(
                 "Starting backtracking pass for %d TBA group(s)…",
@@ -945,7 +1406,55 @@ class FacultyAssigner:
             )
             tba_groups = self._backtrack_tba_groups(tba_groups, groups)
 
+            if tba_groups and ALLOW_FULLTIME_SOFT_FALLBACK:
+                tba_groups = self._soft_place_fulltime(tba_groups)
+
+        # ── Rebalance pass: lower total excess after the greedy decisions ─────
+        moved = self._rebalance_load(groups)
+        if moved:
+            logger.info("FacultyAssigner: rebalance moved %d group(s)", moved)
+        self._clear_stale_load_warnings(groups)
+
+        # ── Exact re-optimisation (CP-SAT) ────────────────────────────────────
+        # Starts from the complete plan above and only replaces it with a better
+        # one (fewer TBA, less excess, fewer full-timers pushed into 3+/5+ preps).
+        # Skipped automatically when there is nothing to improve.
+        self.cpsat_report = None
+        if USE_CPSAT_ASSIGNMENT:
+            try:
+                from app.core.faculty_cpsat import optimize_assignment
+                self.cpsat_report = optimize_assignment(
+                    self, groups,
+                    time_limit=CPSAT_TIME_LIMIT,
+                    allow_soft=CPSAT_ALLOW_SOFT,
+                )
+                if self.cpsat_report.applied:
+                    # the earlier TBA list is stale now
+                    tba_groups = [g for g in groups if g[0].get("faculty") in (None, "TBA")]
+            except Exception:
+                logger.exception("CP-SAT assignment failed; keeping the previous result")
+
+        # Hard guarantee: never leave a faculty double booked
+        tba_groups = list(tba_groups) + self._enforce_no_double_booking(groups)
+
+        # Part-time hard cap safety net (counts load from approved schedules too)
+        freed = self._enforce_part_time_cap(groups)
+        tba_groups = list(tba_groups) + freed
+
         # ── Final summary ─────────────────────────────────────────────────────
+        self.tba_report = []
+        for g in tba_groups:
+            reason = self._tba_reason(g)
+            for ev in g:
+                ev["tbaReason"] = reason
+            self.tba_report.append({
+                "courseCode": g[0].get("courseCode", ""),
+                "block":      g[0].get("block", ""),
+                "program":    g[0].get("program", ""),
+                "reason":     reason,
+            })
+            logger.warning("TBA: %s block %s: %s", g[0].get("courseCode", ""), g[0].get("block", ""), reason)
+
         if tba_groups:
             tba_codes = sorted(set(
                 g[0].get("courseCode", "") for g in tba_groups
@@ -1032,18 +1541,33 @@ class FacultyAssigner:
         """
         rows = []
         for f in self.faculty_list:
-            name   = f["name"]
-            status = f.get("status", "full-time")
-            used   = self._assigned_units.get(name, 0.0)
-            n_courses = len(self._faculty_courses.get(name, set()))
-            cap    = compute_effective_max_units(status, n_courses)
+            name    = f["name"]
+            status  = f.get("status", "full-time")
+            used    = self._assigned_units.get(name, 0.0)
+            preps   = len(self._faculty_preps.get(name, {}))
+            deload  = deload_total(f)
+            limits  = compute_load_limits(status, preps, deload)
+            total   = used + deload
+            excess  = max(0.0, total - limits["regular_cap"])
+            inside_over = (
+                max(0.0, self._inside_units.get(name, 0.0) - limits["teach_regular"])
+                if limits["excess_outside_only"] else 0.0
+            )
             rows.append({
                 "name":           name,
                 "status":         status,
                 "assigned_units": round(used, 2),
-                "course_count":   n_courses,
-                "effective_max":  cap,
-                "overloaded":     used > cap,
+                "deload_units":   round(deload, 2),
+                "inside_units":   round(self._inside_units.get(name, 0.0), 2),
+                "outside_units":  round(self._outside_units.get(name, 0.0), 2),
+                "course_count":   preps,
+                "prep_count":     preps,
+                "effective_max":  limits["regular_cap"],
+                "max_total":      None if math.isinf(limits["max_total"]) else limits["max_total"],
+                "excess_units":   round(excess, 2),
+                "inside_excess_units": round(inside_over, 2),
+                "overloaded":     total > limits["max_total"]
+                                  or inside_over > FULLTIME_INSIDE_EXCESS_ALLOWANCE + 1e-6,
             })
         rows.sort(key=lambda r: (-r["assigned_units"], r["name"]))
         return rows

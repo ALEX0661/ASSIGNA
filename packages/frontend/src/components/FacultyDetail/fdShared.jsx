@@ -40,7 +40,7 @@ export const SPECS_PREVIEW = 4
 export const EMPTY_FACULTY = {
   name:'', firstName:'', lastName:'', email:'', status:'full-time', AcademicRank:'',
   Department:'CCS', Educational_attainment:'', SexAtBirth:'', units:0,
-  specializations:[], preferredDays:['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'],
+  specializations:[], deloading:[], preferredDays:['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'],
   preferredTimeStart:7, preferredTimeEnd:21, panelColor: null,
 }
 
@@ -88,11 +88,36 @@ export function getEffectiveMaxUnits(status, count) {
 }
 
 export function getTierLabel(status, count) {
-  if (status === 'part-time') return 'Part-Time · max 15 units'
-  if (count >= 5) return 'Full-Time · 5+ courses · max 18 units'
-  if (count >= 3) return 'Full-Time · 3-4 courses · max 21 units'
-  if (count >= 1) return 'Full-Time · 1-2 courses · max 24 units'
-  return 'Full-Time · no assignments yet · max 24 units'
+  if (status === 'part-time') return 'Part-Time · 15 units + 3 buffer'
+  if (count >= 5) return 'Full-Time · 5+ preps · regular 18 units'
+  if (count >= 3) return 'Full-Time · 3-4 preps · regular 21 units'
+  if (count >= 1) return 'Full-Time · 1-2 preps · regular 24 units'
+  return 'Full-Time · no assignments yet · regular 24 units'
+}
+
+// Must match unit_balancing.py (PARTTIME_BUFFER)
+export const PARTTIME_BUFFER = 3
+
+// Full-time: how many EXCESS units (above the regular cap) may sit INSIDE 8 AM-5 PM.
+// Anything beyond this must be outside the window. Must match
+// FULLTIME_INSIDE_EXCESS_ALLOWANCE in faculty_assigner.py.
+export const FULLTIME_INSIDE_EXCESS_ALLOWANCE = 6
+
+/** Absolute ceiling. Part-time: strict 15 + 3. Full-time: no maximum. */
+export function getMaxTotal(status, preps) {
+  if (status === 'part-time') return 15 + PARTTIME_BUFFER
+  return Infinity
+}
+
+export function sumDeload(items) {
+  return (items || []).reduce((n, d) => n + Math.max(0, Number(d?.units) || 0), 0)
+}
+
+/** Drop blank rows and normalise before saving or comparing. */
+export function cleanDeloading(items) {
+  return (items || [])
+    .map(d => ({ label: (d?.label || '').trim(), units: Math.max(0, Number(d?.units) || 0) }))
+    .filter(d => d.label || d.units > 0)
 }
 
 export function getAvatarParts(name, firstName, lastName) {

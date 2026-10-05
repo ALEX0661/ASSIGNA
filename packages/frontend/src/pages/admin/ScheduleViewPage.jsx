@@ -3,7 +3,7 @@ import { useParams, useLocation, useNavigate } from 'react-router-dom'
 import { useScheduleStore } from '../../store/scheduleStore'
 import { getSchedules, getRooms, getFaculty, saveSchedule, finalizeSchedule, unfinalizeSchedule, updateScheduleMeta, getSubmittedSchedule, getMasterSchedule, deleteSaved, getTime, getResult, renameAdminSchedule } from '../../services/api'
 import PublishModal, { usePublishImpact, clearPublishImpactCache } from '../../components/ScheduleView/PublishModal'
-import { buildConflictMap, DAYS, getEventId, getMergedIds } from '../../components/ScheduleView/svHelpers'
+import { buildConflictMap, DAYS, getEventId, getMergedIds, svIsOtherDept } from '../../components/ScheduleView/svHelpers'
 import { TV, ConflictSummaryBar, Toast, FilterButton, FilterRow, PendingChangesBar, PendingChangesModal, ProgramLegend, ModalOverlay, ModalHeader } from '../../components/ScheduleView/svPrimitives'
 import { useFilters, useDragDrop } from '../../components/ScheduleView/svHooks'
 import { FilterModal, FacultyFilterModal, RoomFilterModal, OverrideConfirmModal, DeleteScheduleModal } from '../../components/ScheduleView/FilterModals'
@@ -660,14 +660,6 @@ function ExportMenuButton({ onExportSchedule, onExportRooms, onExportSchedulePdf
   )
 }
 
-/* ── Other-dept course filter ───────────────────────────────────────────────────────────────────────────── */
-// GEC, MAT, NSTP, PATHFIT, PE sessions are managed by other departments and
-// will always be TBA — exclude them from unassigned counts to avoid false alarms.
-const _SV_OTHER_PREFIXES = ["GEC", "MAT", "MATH", "NSTP", "PATHFIT", "PE"]
-function svIsOtherDept(courseCode = "") {
-  const upper = courseCode.toUpperCase().trim()
-  return _SV_OTHER_PREFIXES.some(p => upper.startsWith(p))
-}
 // True when a session has no instructor yet (blank or TBA)
 const svIsTBA = ev => !ev.faculty || ev.faculty === 'TBA'
 
@@ -1244,9 +1236,15 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
     setDeletingState('working')
     try {
       await deleteSaved(activeName)
-      setDeletingState('idle')
-      setShowDeleteModal(false)
-      // Reset active view completely or load another schedule if available
+      setDeletingState('success')
+    } catch {
+      setDeletingState('error')
+      setTimeout(() => setDeletingState('idle'), 2200)
+    }
+  }
+
+  function handleCloseDeleteModal() {
+    if (deletingState === 'success') {
       const remaining = schedulesMeta.filter(s => (s.id || s.name) !== activeName)
       setSchedulesMeta(remaining)
       if (remaining.length > 0) {
@@ -1256,10 +1254,9 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
         setActiveName('')
         setSchedFinalized(false)
       }
-    } catch {
-      setDeletingState('error')
-      setTimeout(() => setDeletingState('idle'), 2200)
     }
+    setShowDeleteModal(false)
+    setDeletingState('idle')
   }
 
   /* ── Rename ─────────────────────────────────────────────────────────────── */
@@ -2778,7 +2775,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           scheduleName={activeName}
           isMaster={true}
           onConfirm={confirmDeleteAdminSchedule}
-          onCancel={() => setShowDeleteModal(false)}
+          onCancel={handleCloseDeleteModal}
           deletingState={deletingState}
         />
       )}

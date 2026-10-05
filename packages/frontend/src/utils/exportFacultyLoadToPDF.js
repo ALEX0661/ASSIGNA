@@ -170,8 +170,8 @@ function getEventPeriodStr(ev) {
 export function computeCorrectUnits(ev) {
   const hours = getPeriodHours(getEventPeriodStr(ev))
   const multiplier = Math.max(1, splitDayTokens(ev.day).length)
-  // 1 hour = 1 unit regardless of lecture or lab
-  return hours * multiplier
+  // Lecture: 1 hour = 1 unit. Laboratory: 3 hours = 1 unit.
+  return (isLab(ev.session) ? hours / 3 : hours) * multiplier
 }
 
 function minutesToTime(mins) {
@@ -304,6 +304,161 @@ function loadImage(src) {
   })
 }
 
+/* ── Load model (mirrors ScheduleSection.jsx / fdShared.jsx) ──────────────────
+   Inlined on purpose so this util has no UI imports. Keep in sync with
+   getEffectiveMaxUnits / sumDeload in fdShared.jsx.
+   • Regular cap by prep count (24 / 21 / 18, part-time 15) minus deloading.
+   • Excess = teaching units above that cap. Full-time only. Which classes carry
+     it: fully outside 8 AM-5 PM first (latest first), then crossing, then inside.
+   • Merged sections (same day/room/time/course) count their units once.        */
+const REGULAR_START = 8 * 60
+const REGULAR_END   = 17 * 60
+const FULL_DAY = { M: 'Monday', T: 'Tuesday', W: 'Wednesday', Th: 'Thursday', F: 'Friday', Sat: 'Saturday', Sun: 'Sunday' }
+const DAY_ORDER = ['M', 'T', 'W', 'Th', 'F', 'Sat', 'Sun']
+
+const round2 = n => Math.round(n * 100) / 100
+const fmtUnits = n => String(round2(n))
+const fmtHours = n => (Math.round(n * 10) / 10).toFixed(1)
+
+function capForPreps(status, preps) {
+  if (status === 'part-time') return 15
+  if (preps >= 5) return 18
+  if (preps >= 3) return 21
+  return 24
+}
+const sumDeloadUnits = items => (items || []).reduce((n, d) => n + Math.max(0, Number(d?.units) || 0), 0)
+
+function rangeOf(ev) {
+  const p = getEventPeriodStr(ev).split(' - ')
+  if (p.length !== 2) return null
+  const start = toMinutes(p[0]), end = toMinutes(p[1])
+  return end > start ? { start, end } : null
+}
+
+// 0 = fully outside 8-5, 1 = crosses 8 AM / 5 PM, 2 = fully inside (or unknown)
+function windowRank(range) {
+  if (!range) return 2
+  if (range.end <= REGULAR_START || range.start >= REGULAR_END) return 0
+  if (range.start < REGULAR_START || range.end > REGULAR_END) return 1
+  return 2
+}
+
+function prepKey(ev) {
+  return String(ev.courseTitle || ev.title || ev.course_title || ev.courseCode || '')
+    .trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+function buildLoadModel(mergedEvents, faculty) {
+  const status   = faculty.status || faculty.Status || 'full-time'
+  const partTime = status === 'part-time'
+
+  const seen = new Set()
+  const rows = mergedEvents.map(ev => {
+    const room = (ev.room || '').trim()
+    const ts   = getEventPeriodStr(ev).trim()
+    const key  = room && room.toUpperCase() !== 'TBA' ? `${ev.day}|${room}|${ts}|${ev.courseCode || ''}` : null
+    let counted = true
+    if (key) { if (seen.has(key)) counted = false; else seen.add(key) }
+    const days = Math.max(1, splitDayTokens(ev.day).length)
+    return {
+      ev, key, counted,
+      units: counted ? computeCorrectUnits(ev) : 0,
+      hours: counted ? getPeriodHours(ts) * days : 0,
+      range: rangeOf(ev),
+    }
+  })
+
+  const prepSet = new Set(mergedEvents.map(prepKey).filter(Boolean))
+  const preps = prepSet.size || mergedEvents.length
+
+  const deloadUnits  = sumDeloadUnits(faculty.deloading)
+  const teachRegular = Math.max(0, capForPreps(status, preps) - deloadUnits)
+  const totalUnits   = rows.reduce((n, r) => n + r.units, 0)
+  const excessTarget = partTime ? 0 : round2(Math.max(0, totalUnits - teachRegular))
+
+  // Hand the excess to classes in order: outside 8-5 first, latest first
+  const take = new Array(rows.length).fill(0)
+  const order = rows.map((_, i) => i).filter(i => rows[i].counted && rows[i].units > 0)
+  order.sort((a, b) => {
+    const ra = windowRank(rows[a].range), rb = windowRank(rows[b].range)
+    if (ra !== rb) return ra - rb
+    return (rows[b].range?.start ?? -1) - (rows[a].range?.start ?? -1)
+  })
+  let remaining = excessTarget
+  for (const i of order) {
+    if (remaining <= 1e-9) break
+    take[i] = Math.min(rows[i].units, remaining)
+    remaining -= take[i]
+  }
+
+  const fracByKey = new Map()
+  const regularRows = [], excessRows = []
+  const regular = { units: 0, hours: 0 }
+  const excess  = { units: 0, hours: 0, inside: 0, outside: 0 }
+  rows.forEach((r, i) => {
+    let f = r.counted ? (r.units > 0 ? take[i] / r.units : 0) : (fracByKey.get(r.key) ?? 0)
+    if (f < 1e-9) f = 0
+    if (f > 1 - 1e-9) f = 1
+    if (r.counted && r.key) fracByKey.set(r.key, f)
+    if (f < 1) {
+      const row = { ...r, units: r.units * (1 - f), hours: r.hours * (1 - f) }
+      regularRows.push(row); regular.units += row.units; regular.hours += row.hours
+    }
+    if (f > 0) {
+      const row = { ...r, units: r.units * f, hours: r.hours * f }
+      excessRows.push(row); excess.units += row.units; excess.hours += row.hours
+      if (windowRank(r.range) === 0) excess.outside += row.units; else excess.inside += row.units
+    }
+  })
+
+  return { rows, regularRows, excessRows, regular, excess, preps, deloadUnits, partTime }
+}
+
+/* ── Text helpers for the info block ──────────────────────────────────────── */
+// "9:00 AM - 10:00 AM" -> "9:00AM-10:00AM" (as on the printed form)
+function compactTime(ev) {
+  return getEventPeriodStr(ev).replace(/\s*-\s*/, '-').replace(/\s+(AM|PM)/gi, '$1')
+}
+
+const hhmm = mins => `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
+
+// Earliest class start to latest class end for each day worked
+function officialTimeText(rows) {
+  const span = {}
+  rows.forEach(r => {
+    if (!r.range) return
+    splitDayTokens(r.ev.day).forEach(d => {
+      const c = span[d]
+      span[d] = c ? { s: Math.min(c.s, r.range.start), e: Math.max(c.e, r.range.end) } : { s: r.range.start, e: r.range.end }
+    })
+  })
+  return DAY_ORDER.filter(d => span[d]).map(d => `${FULL_DAY[d]}: ${hhmm(span[d].s)}-${hhmm(span[d].e)}`).join('; ')
+}
+
+// Accepts a string, or an array of strings / { day, start, end } objects
+function consultationText(faculty) {
+  const raw = faculty.consultationHours ?? faculty.consultation_hours ?? faculty.consultation
+  if (!raw) return ''
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) {
+    return raw.map(c => {
+      if (typeof c === 'string') return c
+      const d = FULL_DAY[normalizeDayToken(String(c?.day || ''))] || c?.day || ''
+      return `${d}: ${c?.start || c?.from || ''}-${c?.end || c?.to || ''}`
+    }).join('; ')
+  }
+  return ''
+}
+
+// Deloading rows are the designation / other assignments
+function designationText(faculty) {
+  const items = (faculty.deloading || [])
+    .filter(d => d?.label || Number(d?.units) > 0)
+    .map(d => `${d.label || 'Designation'}${Number(d.units) > 0 ? ` (${fmtUnits(Number(d.units))} units)` : ''}`)
+  if (faculty.designation) items.unshift(String(faculty.designation))
+  return items.join('; ')
+}
+
 /**
  * Builds the "Individual Faculty Load and Schedule" PDF and returns it as a
  * blob instead of downloading it. Used directly by the single-faculty export
@@ -335,123 +490,172 @@ export async function buildFacultyLoadPDFBlob(events, faculty, scheduleMeta = {}
   const semester = rawSem || parsed.semester || ''
   const academicYear = rawAY || parsed.academicYear || ''
 
-  // Always use our internal computeCorrectUnits for accurate calculation based on merged times and days.
-  const unitsFor = computeCorrectUnits
-
   // Combine rows that share the same course/section/room/time but differ
   // only in which day of the week they occur on.
   const mergedEvents = mergeAndSortEvents(events)
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'letter' })
   const w = doc.internal.pageSize.getWidth()
+  const pageH = doc.internal.pageSize.getHeight()
   const m = 12
+  const model = buildLoadModel(mergedEvents, faculty)
 
   // ── Letterhead ────────────────────────────────────────────────────────
   try {
     const [leftData, rightData] = await Promise.all([loadImage(gcLogo), loadImage(cssLogo)])
-    doc.addImage(leftData, 'PNG', m, m, 30, 30)
-    doc.addImage(rightData, 'PNG', w - m - 30, m, 30, 30)
+    doc.addImage(leftData, 'PNG', m, m, 28, 28)
+    doc.addImage(rightData, 'PNG', w - m - 28, m, 28, 28)
   } catch (e) {
     console.warn('Logo load failed', e)
   }
 
   doc.setFont('helvetica', 'bold').setFontSize(12)
-    .text('City of Olongapo', w / 2, m + 6, { align: 'center' })
+    .text('City of Olongapo', w / 2, m + 5, { align: 'center' })
     .setFont('helvetica', 'bold').setFontSize(14)
-    .text('GORDON COLLEGE', w / 2, m + 13, { align: 'center' })
+    .text('GORDON COLLEGE', w / 2, m + 12, { align: 'center' })
     .setFont('helvetica', 'bold').setFontSize(12)
-    .text('College of Computer Studies', w / 2, m + 19, { align: 'center' })
+    .text('College of Computer Studies', w / 2, m + 18, { align: 'center' })
   doc.setFont('helvetica', 'normal').setFontSize(9)
-    .text('Olongapo City Sports Complex, East Tapinac, Olongapo City', w / 2, m + 26, { align: 'center' })
-    .text('Tel. No. (047) 224-2089 loc. 314', w / 2, m + 31, { align: 'center' })
-    .text('www.gordoncollege.edu.ph', w / 2, m + 36, { align: 'center' })
-  doc.setDrawColor(0).setLineWidth(0.4).line(m, m + 40, w - m, m + 40)
+    .text('Olongapo City Sports Complex, Donor St., East Tapinac, Olongapo City', w / 2, m + 24, { align: 'center' })
+    .text('Tel. No. (047) 224-2089 loc. 314', w / 2, m + 28.5, { align: 'center' })
+    .text('www.gordoncollege.edu.ph', w / 2, m + 33, { align: 'center' })
+  doc.setDrawColor(0).setLineWidth(0.4).line(m, m + 37, w - m, m + 37)
 
   // ── Title ─────────────────────────────────────────────────────────────
-  let y = m + 48
-  doc.setFont('helvetica', 'bold').setFontSize(16)
+  let y = m + 44
+  doc.setFont('helvetica', 'bold').setFontSize(14)
     .text('INDIVIDUAL FACULTY LOAD AND SCHEDULE', w / 2, y, { align: 'center' })
-  doc.setFont('helvetica', 'normal').setFontSize(11)
-    .text(`Semester: ${semester || 'N/A'} | AY: ${academicYear || 'N/A'}`, w / 2, y + 7, { align: 'center' })
+  doc.setFont('helvetica', 'bold').setFontSize(10.5)
+    .text(`Semester: ${semester || 'N/A'}, Academic Year: ${academicYear || 'N/A'}`, w / 2, y + 6, { align: 'center' })
 
-  // ── Faculty info block ────────────────────────────────────────────────
-  // Label stays plain/normal weight; the value is bold. The gap between
-  // label and value is measured per-label (not a fixed offset), so a long
-  // label like "Educational Attainment:" can never run into its own value.
+  // ── Faculty info block (label column, bold value column) ──────────────
   y += 15
-  const infoX = m
-  const colGap = 95
-
-  const gridFields = [
-    ['Name of Professor:', faculty.name || 'N/A'],
-    ['Sex:', faculty.SexAtBirth || faculty.Sex || 'N/A'],
-    ['Status:', formatStatus(faculty.status || faculty.Status)],
-    ['Educational Attainment:', faculty.Educational_attainment || 'N/A'],
-    ['Academic Rank:', faculty.AcademicRank || 'N/A'],
-    ['Department:', faculty.Department || 'N/A'],
+  const valueX = m + 62
+  const rowH = 5.2
+  const specField = faculty.FieldOfSpecialization || faculty.fieldOfSpecialization || faculty.Field_of_specialization || faculty.field_of_specialization || 'N/A'
+  const leftRows = [
+    ['Name of Professor/Instructor', faculty.name || 'N/A'],
+    ['Field of Specialization',      specField],
+    ['Educational Attainment',       faculty.Educational_attainment || 'N/A'],
+    ['Academic Rank',                faculty.AcademicRank || 'N/A'],
+    ['College/Department',           faculty.Department || 'N/A'],
   ]
-
-  doc.setFontSize(10)
-  gridFields.forEach(([label, value], idx) => {
-    const colX = infoX + (idx % 2) * colGap
-    const rowY = y + Math.floor(idx / 2) * 6
-    doc.setFont('helvetica', 'normal')
-    doc.text(label, colX, rowY)
-    const labelW = doc.getTextWidth(label)
-    doc.setFont('helvetica', 'bold')
-    doc.text(String(value), colX + labelW + 4, rowY)
+  doc.setFontSize(9.5)
+  leftRows.forEach(([label, value], i) => {
+    doc.setFont('helvetica', 'normal').text(label, m, y + i * rowH)
+    doc.setFont('helvetica', 'bold').text(String(value), valueX, y + i * rowH)
   })
-  y += Math.ceil(gridFields.length / 2) * 6 + 8
+  // Sex / Status sit on the right of the first two rows
+  const rightLabelX = 140, rightValueX = 156
+  ;[
+    ['Sex',    faculty.SexAtBirth || faculty.Sex || 'N/A'],
+    ['Status', formatStatus(faculty.status || faculty.Status)],
+  ].forEach(([label, value], i) => {
+    doc.setFont('helvetica', 'normal').text(label, rightLabelX, y + i * rowH)
+    doc.setFont('helvetica', 'bold').text(String(value), rightValueX, y + i * rowH)
+  })
+  y += leftRows.length * rowH
 
-  // ── Course table ──────────────────────────────────────────────────────
-  const assignedUnits = mergedEvents.reduce((acc, ev) => acc + unitsFor(ev), 0)
-  const tableW = w - 2 * m
+  // Wrapped rows: designation, consultation hours, official time in/out
+  const wrapW = w - m - valueX
+  ;[
+    ['Designation and Other Assignments', designationText(faculty)],
+    ['Consultation Hours for Students',   consultationText(faculty)],
+    ['Official Time In and Out',          officialTimeText(model.rows)],
+  ].forEach(([label, value]) => {
+    doc.setFont('helvetica', 'normal').setFontSize(9.5).text(label, m, y)
+    doc.setFont('helvetica', 'bold').setFontSize(8.5)
+    const lines = doc.splitTextToSize(value || '', wrapW)
+    if (lines.length) doc.text(lines, valueX, y)
+    y += Math.max(1, lines.length) * 4.2 + 1
+  })
+  y += 3
 
-  autoTable(doc, {
-    head: [['Course Code', 'Course Title', 'Section', 'Session', 'Day', 'Time', 'Room', 'Units']],
-    body: mergedEvents.map(ev => [
-      formatCourseCode(ev),
-      formatCourseTitle(ev),
-      formatSection(ev),
-      ev.session || '',
-      formatDays(ev.day),
-      getEventPeriodStr(ev),
-      ev.room || 'TBA',
-      unitsFor(ev).toFixed(1).replace(/\.0$/, ''),
-    ]),
-    foot: [[
-      {
-        content: 'Total Units:',
-        colSpan: 7,
-        styles: { halign: 'right' },
-      },
-      assignedUnits.toFixed(1).replace(/\.0$/, ''),
-    ]],
-    startY: y,
+  // ── Tables ────────────────────────────────────────────────────────────
+  const head = [['Course\nCode', 'Course Title', 'Section', 'Day', 'Time', 'Room', 'Units', 'Hours']]
+  const toBody = r => [
+    formatCourseCode(r.ev),
+    formatCourseTitle(r.ev),
+    formatSection(r.ev),
+    formatDays(r.ev.day),
+    compactTime(r.ev),
+    r.ev.room || 'TBA',
+    fmtUnits(r.units),
+    fmtHours(r.hours),
+  ]
+  const totalFoot = tot => [[
+    { content: 'Total', colSpan: 6, styles: { halign: 'right' } },
+    fmtUnits(tot.units), fmtHours(tot.hours),
+  ]]
+  const tableOpts = {
     theme: 'grid',
+    showFoot: 'lastPage',
     styles: {
-      fontSize: 8,
-      textColor: [0, 0, 0],
-      cellPadding: { top: 1.6, right: 2.2, bottom: 1.6, left: 2.2 },
-      lineColor: [0, 0, 0],
-      lineWidth: 0.15,
-      valign: 'middle',
+      fontSize: 8, textColor: [0, 0, 0],
+      cellPadding: { top: 1.5, right: 1.8, bottom: 1.5, left: 1.8 },
+      lineColor: [0, 0, 0], lineWidth: 0.15, valign: 'middle',
     },
-    tableWidth: tableW,
+    tableWidth: w - 2 * m,
     margin: { left: m, right: m },
-    headStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'center', fontSize: 8.5, overflow: 'visible' },
-    footStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'left', fontSize: 8.5 },
+    headStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'center', fontSize: 8.5 },
+    footStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0], fontStyle: 'bold', halign: 'center', fontSize: 8.5 },
     columnStyles: {
-      0: { cellWidth: 22 },                              // Course Code
-      1: { cellWidth: 'auto' },                          // Course Title (gets remaining room)
-      2: { cellWidth: 26 },                              // Section
-      3: { cellWidth: 19, halign: 'center' },            // Session
-      4: { cellWidth: 11, halign: 'center' },            // Day
-      5: { cellWidth: 34, halign: 'center', overflow: 'visible' }, // Time — wide enough for one line
-      6: { cellWidth: 13, halign: 'center' },            // Room
-      7: { cellWidth: 14, halign: 'center' },            // Units
+      0: { cellWidth: 19, halign: 'center' },   // Course Code
+      1: { cellWidth: 'auto' },                 // Course Title
+      2: { cellWidth: 26 },                     // Section
+      3: { cellWidth: 13, halign: 'center' },   // Day
+      4: { cellWidth: 33, halign: 'center' },   // Time
+      5: { cellWidth: 12, halign: 'center' },   // Room
+      6: { cellWidth: 12, halign: 'center' },   // Units
+      7: { cellWidth: 13, halign: 'center' },   // Hours
     },
+  }
+
+  autoTable(doc, { ...tableOpts, head, body: model.regularRows.map(toBody), foot: totalFoot(model.regular), startY: y })
+  y = doc.lastAutoTable.finalY + 6
+
+  // Excess load is its own table, below the regular load
+  if (model.excessRows.length) {
+    if (y + 30 > pageH - m) { doc.addPage(); y = m }
+    doc.setFont('helvetica', 'bold').setFontSize(10).text('EXCESS LOAD', m, y)
+    autoTable(doc, { ...tableOpts, head, body: model.excessRows.map(toBody), foot: totalFoot(model.excess), startY: y + 2 })
+    y = doc.lastAutoTable.finalY + 6
+  }
+
+  // ── Summary of academic load ──────────────────────────────────────────
+  const designationHours = model.deloadUnits   // deloading counts 1 unit = 1 hour
+  const regularTotalUnits = model.regular.units + model.deloadUnits
+  const regularTotalHours = model.regular.hours + designationHours
+  const lh = (u, h) => `${fmtUnits(u)} units/${fmtUnits(h)} hours`
+  const summaryRows = [
+    ['Designation/Assignments',        model.deloadUnits > 0 ? lh(model.deloadUnits, designationHours) : ''],
+    ['Teaching Load',                  lh(model.regular.units, model.regular.hours)],
+    ['TOTAL REGULAR LOAD',             lh(regularTotalUnits, regularTotalHours)],
+    ['Excess Teaching Load',           lh(model.excess.units, model.excess.hours)],
+    ['Total Number of Preparations',   String(model.preps)],
+  ]
+  const summaryH = 8 + summaryRows.length * 5 + (model.excess.units > 0 ? 4 : 0)
+  if (y + summaryH + 32 > pageH - m) { doc.addPage(); y = m }
+
+  doc.setFont('helvetica', 'bold').setFontSize(10).text('SUMMARY OF ACADEMIC LOAD', m, y)
+  let sy = y + 6
+  summaryRows.forEach(([label, value]) => {
+    doc.setFont('helvetica', 'normal').setFontSize(9).text(label, m + 3, sy)
+    doc.setFont('helvetica', 'bold').text(value, m + 62, sy)
+    sy += 5
+    if (label === 'Excess Teaching Load' && model.excess.units > 0) {
+      // Where the excess sits relative to the regular 8 AM-5 PM window
+      doc.setFont('helvetica', 'normal').setFontSize(7.5)
+        .text(`${fmtUnits(model.excess.outside)} units outside 8 AM-5 PM, ${fmtUnits(model.excess.inside)} units inside`, m + 62, sy - 1.2)
+      sy += 3
+    }
   })
+
+  // Professor's signature, to the right of the summary
+  const sigX = w - m - 38
+  doc.setFont('helvetica', 'bold').setFontSize(10).text(faculty.name || '', sigX, y + 24, { align: 'center' })
+  doc.setDrawColor(0).setLineWidth(0.2).line(sigX - 36, y + 25.5, sigX + 36, y + 25.5)
+  doc.setFont('helvetica', 'normal').setFontSize(8).text('Signature of Professor/Instructor', sigX, y + 29.5, { align: 'center' })
 
   const safeSem  = (semester || 'schedule').toString().replace(/[^a-zA-Z0-9]+/g, '_')
   const safeAY   = (academicYear || '').toString().replace(/[^a-zA-Z0-9]+/g, '_')

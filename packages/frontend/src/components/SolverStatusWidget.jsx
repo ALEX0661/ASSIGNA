@@ -152,7 +152,9 @@ function PillModal({ status, label, onClose, onGoScheduler, onStopConfirm }) {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.5"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
             </div>
             <div>
-              <div style={{ fontSize:13, fontWeight:700, color: 'var(--meadow-text)' }}>Go to Scheduler</div>
+              <div style={{ fontSize:13, fontWeight:700, color: 'var(--meadow-text)' }}>
+                {isComplete ? 'View / Save Schedule' : isRunning ? 'Monitor Schedule' : 'Go to Scheduler'}
+              </div>
               <div style={{ fontSize:11, color:G.muted }}>
                 {isComplete ? 'View and save the completed schedule' : isRunning ? 'Monitor progress and save when done' : 'Retry generation from the wizard'}
               </div>
@@ -268,12 +270,11 @@ export default function SolverStatusWidget() {
   function handleGoScheduler() {
     setShowModal(false)
     
-    // If generation is complete, mark as dismissed (hides pill but keeps solver state)
     if (status === 'complete') {
-      setDismissed(true)  // Hide the pill without clearing the schedule data
-      navigate('/dashboard/scheduler#step3')  // Go directly to step 3
+      setDismissed(true)
+      const targetName = label || 'Generated Schedule'
+      navigate(`/dashboard/schedule/${encodeURIComponent(targetName)}`, { state: { isUnsaved: true, scheduleName: targetName } })
     } else {
-      // For running or failed, go to scheduler (will auto-advance to step 3 if running)
       navigate('/dashboard/scheduler')
     }
   }
@@ -307,7 +308,7 @@ export default function SolverStatusWidget() {
     : status === 'failed' ? 'Solve failed — click for options'
     : (label || 'Generating schedule…')
 
-  const subtitle = status === 'complete' ? (label || 'Click to go to Scheduler')
+  const subtitle = status === 'complete' ? (label || 'Click to view / save schedule')
     : status === 'failed' ? 'Click to retry'
     : `${PHASES[phaseIdx]} · ${progress}%`
 

@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import ImportFacultyModal from '../../components/ImportFacultyModal'
 import AddFacultyModal from '../../components/AddFacultyModal'
-import { getEffectiveMaxUnits } from '../../components/FacultyDetail/fdShared'
+import { getEffectiveMaxUnits, sumDeload } from '../../components/FacultyDetail/fdShared'
 import { generateExportWorkbook, downloadWorkbook } from '../../components/facultyExcelTemplate'
 import { getFaculty, getArchivedFaculty, deleteFaculty, archiveFaculty, unarchiveFaculty, getCourses, listSaved, loadSaved } from '../../services/api'
 import { useScheduleStore } from '../../store/scheduleStore'
@@ -305,13 +305,14 @@ function isAdmin(f) {
 
 
 function ActiveFilterChips({
-  statusFilter, rankFilter, educationFilter,
+  statusFilter, rankFilter, educationFilter, deloadFilter,
   coordinatorFilter, specializationFilter, specMinRating, unitRange,
-  onRemoveStatus, onRemoveRank, onRemoveEducation,
+  onRemoveStatus, onRemoveRank, onRemoveEducation, onClearDeload,
   onClearCoordinator, onRemoveSpec, onClearRating, onClearUnit,
 }) {
   const chips = [
     ...statusFilter.map(v => ({ label: v === 'full-time' ? 'Full-time' : 'Part-time', onRemove: () => onRemoveStatus(v), color: 'var(--meadow-text-hover)' })),
+    deloadFilter ? { label: 'With Deloading', onRemove: onClearDeload, color: 'var(--meadow-text-hover)' } : null,
     ...rankFilter.map(v => ({ label: v, onRemove: () => onRemoveRank(v), color: 'var(--meadow-text-hover)' })),
     ...educationFilter.map(v => ({ label: v, onRemove: () => onRemoveEducation(v), color: 'var(--meadow-text-hover)' })),
     unitRange ? { label: `${unitRange[0]}–${unitRange[1]} units`, onRemove: onClearUnit, color: 'var(--meadow-text-hover)' } : null,
@@ -409,6 +410,7 @@ function FacultyCard({ faculty, courseTitleMap, selected, onSelect, onClick, onA
   const unitCap    = getEffectiveMaxUnits(faculty.status, load ? load.courseCount : 0)
   const unitPct    = unitCap > 0 ? Math.min(100, (unitCount / unitCap) * 100) : 0
   const unitOver   = unitCount > unitCap
+  const deloadU    = sumDeload(faculty.deloading)
 
   const headerBg = isArchived
     ? 'linear-gradient(135deg, #7A9488, #5A7268)'
@@ -439,8 +441,8 @@ function FacultyCard({ faculty, courseTitleMap, selected, onSelect, onClick, onA
         <div style={{ position: 'absolute', top: -20, right: -20, width: 70, height: 70, borderRadius: '50%', background: 'rgba(255,255,255,0.06)', pointerEvents: 'none' }}/>
         <div style={{ position: 'absolute', bottom: -12, left: -8, width: 48, height: 48, borderRadius: '50%', background: 'rgba(255,255,255,0.04)', pointerEvents: 'none' }}/>
 
-        {/* Dean / Coordinator badges — wrapped together so both sit in one tidy row */}
-        {(isAdmin(faculty) || isCoord) && (
+        {/* Dean / Coordinator / Deload badges — wrapped together so both sit in one tidy row */}
+        {(isAdmin(faculty) || isCoord || deloadU > 0) && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 5, position: 'relative', zIndex: 1 }}>
             {isAdmin(faculty) && (
               <div style={{
@@ -465,6 +467,18 @@ function FacultyCard({ faculty, courseTitleMap, selected, onSelect, onClick, onA
                   <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
                 </svg>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Coord · {faculty.coordinatorProgram}</span>
+              </div>
+            )}
+
+            {deloadU > 0 && (
+              <div style={{
+                display: 'inline-flex', alignItems: 'center', gap: 3,
+                padding: '2px 6px', borderRadius: 99,
+                background: 'rgba(255,255,255,0.2)', fontSize: 8.5, fontWeight: 700,
+                color: '#fff', textTransform: 'uppercase', letterSpacing: '.5px', maxWidth: '100%',
+              }}>
+                <svg width="7" height="7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ flexShrink: 0 }}><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                {deloadU}u Deload
               </div>
             )}
           </div>
@@ -1061,6 +1075,7 @@ export default function FacultyListPage() {
   const [archivedFaculty,   setArchivedFaculty]   = useState([])
   const [search,            setSearch]            = useState('')
   const [statusFilter,      setStatusFilter]      = useState([])
+  const [deloadFilter,      setDeloadFilter]      = useState(false)
   const [viewTab,           setViewTab]           = useState('active')
   const [viewMode,          setViewMode]          = useState('grid')   // 'grid' | 'list'
   const [loading,           setLoading]           = useState(true)
@@ -1270,6 +1285,7 @@ export default function FacultyListPage() {
           )
 
       const matchStatus      = statusFilter.length === 0 || statusFilter.includes(f.status)
+      const matchDeload      = !deloadFilter || sumDeload(f.deloading) > 0
       const matchRank        = rankFilter.length === 0 || rankFilter.includes(f.AcademicRank || '')
       const matchEducation   = educationFilter.length === 0 || educationFilter.includes(f.Educational_attainment || '')
       const matchCoordinator = !coordinatorFilter
@@ -1292,7 +1308,7 @@ export default function FacultyListPage() {
 
       const matchUnit = !unitRange || (unitsFor(f) >= unitRange[0] && unitsFor(f) <= unitRange[1])
 
-      return matchSearch && matchStatus && matchRank && matchEducation && matchCoordinator && matchSpec && matchUnit
+      return matchSearch && matchStatus && matchDeload && matchRank && matchEducation && matchCoordinator && matchSpec && matchUnit
     })
 
     if (sortBy === 'name')             list = [...list].sort((a, b) => (a.name || '').localeCompare(b.name || ''))
@@ -1300,7 +1316,7 @@ export default function FacultyListPage() {
     else if (sortBy === 'units-desc')  list = [...list].sort((a, b) => unitsFor(b) - unitsFor(a))
     else if (sortBy === 'units-asc')   list = [...list].sort((a, b) => unitsFor(a) - unitsFor(b))
     return list
-  }, [tabFaculty, search, statusFilter, rankFilter, educationFilter, coordinatorFilter, specializationFilter, specMinRating, unitRange, sortBy, courseTitleMap, unitsFor])
+  }, [tabFaculty, search, statusFilter, deloadFilter, rankFilter, educationFilter, coordinatorFilter, specializationFilter, specMinRating, unitRange, sortBy, courseTitleMap, unitsFor])
 
   /* ── Selection ── */
   const filteredIds  = filtered.map(f => f.id)
@@ -1345,7 +1361,7 @@ export default function FacultyListPage() {
 
   /* ── Reset all filters ── */
   function resetAllFilters() {
-    setSearch(''); setStatusFilter([]); setRankFilter([])
+    setSearch(''); setStatusFilter([]); setRankFilter([]); setDeloadFilter(false)
     setEducationFilter([])
     setCoordinatorFilter('')
     setSpecializationFilter([]); setSpecQuery(''); setSpecMinRating(0)
@@ -1357,12 +1373,13 @@ export default function FacultyListPage() {
     specializationFilter.length + (coordinatorFilter ? 1 : 0) + (specMinRating > 0 ? 1 : 0) +
     (unitRange ? 1 : 0)
 
-  const hasAnyFilter = search || statusFilter.length > 0 || activeModalFilterCount > 0
+  const hasAnyFilter = search || statusFilter.length > 0 || deloadFilter || activeModalFilterCount > 0
 
   /* ── Human-readable summary of active filters (used by the batch export modal) ── */
   const activeFilterLabels = [
     viewTab === 'archived' ? 'Archived' : null,
     search ? `Search: "${search}"` : null,
+    deloadFilter ? 'With Deloading' : null,
     ...statusFilter.map(v => v === 'full-time' ? 'Full-time' : 'Part-time'),
     ...rankFilter,
     ...educationFilter,
@@ -1381,6 +1398,7 @@ export default function FacultyListPage() {
     const filterParts = []
 
     if (viewTab === 'archived') filterParts.push('Archived')
+    if (deloadFilter) filterParts.push('WithDeload')
 
     if (statusFilter.length > 0) {
       filterParts.push(statusFilter.map(s => s === 'full-time' ? 'FullTime' : 'PartTime').join('-'))
@@ -1590,6 +1608,7 @@ export default function FacultyListPage() {
         <div style={{ display: 'flex', gap: 5 }}>
           <TogglePill label="Full-time" active={statusFilter.includes('full-time')} onClick={() => setStatusFilter(p => p.includes('full-time') ? p.filter(x => x !== 'full-time') : [...p, 'full-time'])}/>
           <TogglePill label="Part-time" active={statusFilter.includes('part-time')} onClick={() => setStatusFilter(p => p.includes('part-time') ? p.filter(x => x !== 'part-time') : [...p, 'part-time'])}/>
+          <TogglePill label="With Deloading" active={deloadFilter} onClick={() => setDeloadFilter(p => !p)} />
         </div>
 
         <div style={{ width: 1, height: 20, background: G.border, flexShrink: 0 }}/>
@@ -1647,11 +1666,13 @@ export default function FacultyListPage() {
       {/* ── Active filter chips ── */}
       <ActiveFilterChips
         statusFilter={statusFilter} rankFilter={rankFilter}
+        deloadFilter={deloadFilter}
         educationFilter={educationFilter}
         coordinatorFilter={coordinatorFilter}
         specializationFilter={specializationFilter} specMinRating={specMinRating}
         unitRange={unitRange}
         onRemoveStatus={v => setStatusFilter(p => p.filter(x => x !== v))}
+        onClearDeload={() => setDeloadFilter(false)}
         onRemoveRank={v => setRankFilter(p => p.filter(x => x !== v))}
         onRemoveEducation={v => setEducationFilter(p => p.filter(x => x !== v))}
         onClearCoordinator={() => setCoordinatorFilter('')}
@@ -1845,7 +1866,7 @@ export default function FacultyListPage() {
             <div style={{ padding: '16px 24px', borderTop: `1px solid ${G.border}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg)' }}>
               <div style={{ fontSize: 12.5, color: G.muted2, fontWeight: 500 }}>
                 {(() => {
-                  const total = activeModalFilterCount + statusFilter.length
+                  const total = activeModalFilterCount + statusFilter.length + (deloadFilter ? 1 : 0)
                   return total === 0
                     ? 'No filters applied'
                     : <><strong style={{ color: G.ink }}>{total}</strong> filter{total > 1 ? 's' : ''} active · <strong style={{ color: G.ink }}>{filtered.length}</strong> result{filtered.length !== 1 ? 's' : ''}</>

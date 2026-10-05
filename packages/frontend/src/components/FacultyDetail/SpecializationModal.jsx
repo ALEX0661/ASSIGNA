@@ -434,7 +434,7 @@ export default function SpecializationModal({ specializations, onSave, onClose, 
   // ratings were edited, how many rows were removed, how many are new.
   const editedCount = useMemo(() => validSpecs.reduce((n, s) => {
     const b = baselineMap.get((s.courseCode || '').toLowerCase().trim())
-    return n + (b && (b.rating || 3) !== (s.rating || 3) ? 1 : 0)
+    return n + (b && ((b.rating || 3) !== (s.rating || 3) || !!b.priority !== !!s.priority) ? 1 : 0)
   }, 0), [validSpecs, baselineMap])
   const newCount = useMemo(
     () => validSpecs.filter(s => !baselineMap.has((s.courseCode || '').toLowerCase().trim())).length,
@@ -808,10 +808,11 @@ export default function SpecializationModal({ specializations, onSave, onClose, 
                         const origIdx = specs.indexOf(spec)
                         const title   = spec.title || courseTitleMap[(spec.courseCode || '').toLowerCase().trim()] || ''
                         const rating  = spec.rating || 3
+                        const isPriority = !!spec.priority
                         const lvl     = getLvl(rating)
                         const baselineSpec = baselineMap.get((spec.courseCode || '').toLowerCase().trim())
                         const isNewRow     = !baselineSpec
-                        const isEditedRow  = !!baselineSpec && (baselineSpec.rating || 3) !== rating
+                        const isEditedRow  = !!baselineSpec && ((baselineSpec.rating || 3) !== rating || !!baselineSpec.priority !== isPriority)
                         const changed      = isNewRow || isEditedRow
                         return (
                           <div key={spec.courseCode || `spec-${origIdx}`} className="spec-assigned-row" style={{
@@ -834,6 +835,9 @@ export default function SpecializationModal({ specializations, onSave, onClose, 
                                     <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink)', letterSpacing: '0.2px' }}>{spec.courseCode}</span>
                                   )}
                                   <LevelBadge rating={rating} />
+                                  {isPriority && (
+                                    <span title="The assigner will favor this faculty for this course" style={{ fontSize: 9.5, fontWeight: 700, color: '#B45309', background: 'rgba(245, 158, 11, 0.14)', padding: '1px 7px', borderRadius: 99, border: '1px solid rgba(245, 158, 11, 0.4)', flexShrink: 0, whiteSpace: 'nowrap' }}>Priority</span>
+                                  )}
                                   {isNewRow && (
                                     <span title="Not yet saved" style={{ fontSize: 9.5, fontWeight: 700, color: '#B45309', background: 'rgba(245, 158, 11, 0.12)', padding: '1px 7px', borderRadius: 99, border: '1px solid rgba(245, 158, 11, 0.35)', flexShrink: 0, whiteSpace: 'nowrap' }}>New</span>
                                   )}
@@ -854,6 +858,13 @@ export default function SpecializationModal({ specializations, onSave, onClose, 
                               </div>
                             </div>
                             <div className="spec-row-actions" style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+                              {/* Priority toggle */}
+                              <button type="button"
+                                title={isPriority ? 'Priority on: click to remove' : 'Mark as priority: the assigner gives this faculty this course first'}
+                                onClick={() => setSpecs(p => p.map((s, i) => i === origIdx ? { ...s, priority: !s.priority } : s))}
+                                style={{ width: 28, height: 28, borderRadius: 7, border: `1px solid ${isPriority ? 'rgba(245, 158, 11, 0.55)' : 'var(--border)'}`, background: isPriority ? 'rgba(245, 158, 11, 0.14)' : 'transparent', color: isPriority ? '#B45309' : 'var(--muted2)', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}>
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill={isPriority ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" /></svg>
+                              </button>
                               {/* Rating pips */}
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                 <span className="spec-row-actions-label" style={{ display: 'none', fontSize: 10.5, color: 'var(--muted2)', fontWeight: 600 }}>Rate:</span>

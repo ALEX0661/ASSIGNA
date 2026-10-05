@@ -1,12 +1,60 @@
 import { useEffect, useState, useMemo } from 'react'
 import { useScheduleStore } from '../../store/scheduleStore'
-import { listSaved, loadSaved } from '../../services/api'
+import { listSaved, loadSaved, getCourses } from '../../services/api'
 import { exportScheduleToExcel } from '../../utils/exportScheduleToExcel'
 import { exportScheduleToICS } from '../../utils/exportScheduleToICS'
 import { exportFacultyLoadToPDF, mergeAndSortEvents } from '../../utils/exportFacultyLoadToPDF'
 import FacultyEventsTable from '../../components/FacultyEventsTable'
+import { getEffectiveMaxUnits, sumDeload, FULLTIME_INSIDE_EXCESS_ALLOWANCE } from './fdShared'
 
-export default function ScheduleSection({ facultyName, faculty, initialSchedule, onUnitsLoaded, onAssignmentsLoaded }) {
+/* ── Regular load vs excess (full-time) ─────────────────────────────────────────
+   Excess = teaching units above the regular cap (cap minus deloading), whatever
+   time they are at. Which classes carry it doesn't matter for the totals, so we
+   pick classes outside 8 AM-5 PM first (latest first), then the rest. ───────── */
+const REGULAR_START = 8 * 60   // 8:00 AM
+const REGULAR_END   = 17 * 60  // 5:00 PM
+const round2 = n => Math.round(n * 100) / 100
+
+function getEventMinutes(ev) {
+  const src = String(ev.period || ev.timeSlot || ev.time || '')
+  const m = src.match(/(\d+):(\d+)\s*(AM|PM)?\s*-\s*(\d+):(\d+)\s*(AM|PM)?/i)
+  if (!m) return null
+  const to24 = (h, min, ap) => {
+    ap = (ap || '').toUpperCase()
+    if (ap === 'PM' && h !== 12) h += 12
+    if (ap === 'AM' && h === 12) h = 0
+    return h * 60 + min
+  }
+  const ap2 = (m[6] || '').toUpperCase()
+  let ap1 = (m[3] || '').toUpperCase()
+  const end = to24(parseInt(m[4]), parseInt(m[5]), ap2)
+  if (!ap1 && ap2) {   // "1:00 - 2:30 PM": borrow AM/PM from the second time
+    ap1 = ap2
+    if (to24(parseInt(m[1]), parseInt(m[2]), ap1) > end) ap1 = ap2 === 'PM' ? 'AM' : 'PM'
+  }
+  return { start: to24(parseInt(m[1]), parseInt(m[2]), ap1), end }
+}
+
+// 0 = fully outside 8-5, 1 = crosses 8 AM / 5 PM, 2 = fully inside (or unknown)
+function windowRank(ev) {
+  const t = getEventMinutes(ev)
+  if (!t) return 2
+  if (t.end <= REGULAR_START || t.start >= REGULAR_END) return 0
+  if (t.start < REGULAR_START || t.end > REGULAR_END) return 1
+  return 2
+}
+
+// Same "one physical class" key used for the unit totals (merged blocks count once)
+function eventKey(ev) {
+  const room = (ev.room||'').trim()
+  if (!room || room.toUpperCase() === 'TBA') return null
+  const ts   = (ev.timeSlot||ev.time||ev.period||'').trim()
+  const code = (ev.courseCode||ev.course_code||ev.subject||ev.course||'').trim()
+  const day  = (ev.day||'').trim()
+  return `${day}|${room}|${ts}|${code}`
+}
+
+export default function ScheduleSection({ facultyName, faculty, initialSchedule, onUnitsLoaded, onAssignmentsLoaded, onExcessSplitLoaded }) {
   const storeEvents      = useScheduleStore(s => s.events)
   const scheduleName     = useScheduleStore(s => s.scheduleName)
   const storeAcademicYear = useScheduleStore(s => s.academicYear)
@@ -32,6 +80,7 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
   const [exportingIcs,     setExportingIcs]      = useState(false)
   const [exportingPdf,     setExportingPdf]      = useState(false)
   const [showExportMenu,   setShowExportMenu]    = useState(false)
+  const [separateExcess,   setSeparateExcess]    = useState(false) // false = one list; true = regular load, then excess underneath
 
   useEffect(() => {
     listSaved()
@@ -86,28 +135,118 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
 
   const mergedAllEvents = useMemo(() => mergeAndSortEvents(allEvents), [allEvents])
 
-  const { totalUnits, physicalClassCount } = useMemo(() => {
-    const seen = new Set(); let units = 0, count = 0
-    mergedAllEvents.forEach(ev => {
-      const room = (ev.room||'').trim(), ts = (ev.timeSlot||ev.time||ev.period||'').trim()
-      const code = (ev.courseCode||ev.course_code||ev.subject||ev.course||'').trim(), day = (ev.day||'').trim()
-      if (room && room.toUpperCase() !== 'TBA') {
-        const key = `${day}|${room}|${ts}|${code}`
-        if (seen.has(key)) return; seen.add(key)
-      }
-      const u = computeUnits(ev); if (typeof u === 'number') units += u; count++
+  // One row per event; merged-block duplicates count 0 (same de-dupe as before).
+  const loadRows = useMemo(() => {
+    const seen = new Set()
+    return mergedAllEvents.map(ev => {
+      const key = eventKey(ev)
+      let counted = true
+      if (key) { if (seen.has(key)) counted = false; else seen.add(key) }
+      const u = counted ? computeUnits(ev) : 0
+      return { ev, key, counted, units: typeof u === 'number' ? u : 0 }
     })
-    return { totalUnits: units, physicalClassCount: count }
   }, [mergedAllEvents])
 
+  const { totalUnits, physicalClassCount } = useMemo(() => ({
+    totalUnits: round2(loadRows.reduce((n, r) => n + r.units, 0)),
+    physicalClassCount: loadRows.filter(r => r.counted).length,
+  }), [loadRows])
+
+  // Preps = unique course TITLES (CS101 and ITE101 both "Programming 1" = 1 prep).
+  const [titleByCode, setTitleByCode] = useState({})
+  useEffect(() => {
+    getCourses().then(list => {
+      const m = {}
+      ;(list || []).forEach(c => {
+        const k = (c.courseCode || '').trim().toLowerCase()
+        if (k && c.title) m[k] = c.title.trim().toLowerCase().replace(/\s+/g, ' ')
+      })
+      setTitleByCode(m)
+    }).catch(() => {})
+  }, [])
+
   const distinctCourseCount = useMemo(() => {
-    const codes = new Set()
-    mergedAllEvents.forEach(e => { const c = e.courseCode||e.course_code||e.subject||e.course||''; if(c) codes.add(c.trim().toLowerCase()) })
-    return codes.size > 0 ? codes.size : mergedAllEvents.length
-  }, [mergedAllEvents])
+    const preps = new Set()
+    mergedAllEvents.forEach(e => {
+      const c = (e.courseCode||e.course_code||e.subject||e.course||'').trim().toLowerCase()
+      if (c) preps.add(titleByCode[c] || c)
+    })
+    return preps.size > 0 ? preps.size : mergedAllEvents.length
+  }, [mergedAllEvents, titleByCode])
+
+  /* ── Regular load vs excess (full-time only; part-time has no 8-5 rule) ──── */
+  const canSplitLoad  = !!faculty && faculty.status !== 'part-time'
+  const regularCap    = getEffectiveMaxUnits(faculty?.status || 'full-time', distinctCourseCount)
+  const deloadUnits   = sumDeload(faculty?.deloading)
+  const teachRegular  = Math.max(0, regularCap - deloadUnits)
+  const excessTarget  = canSplitLoad ? round2(Math.max(0, totalUnits - teachRegular)) : 0
+
+  const split = useMemo(() => {
+    const take = new Array(loadRows.length).fill(0)
+    const order = loadRows.map((_, i) => i).filter(i => loadRows[i].counted && loadRows[i].units > 0)
+    order.sort((a, b) => {
+      const ra = windowRank(loadRows[a].ev), rb = windowRank(loadRows[b].ev)
+      if (ra !== rb) return ra - rb
+      return (getEventMinutes(loadRows[b].ev)?.start ?? -1) - (getEventMinutes(loadRows[a].ev)?.start ?? -1)
+    })
+    let remaining = excessTarget
+    for (const i of order) {
+      if (remaining <= 1e-9) break
+      take[i] = Math.min(loadRows[i].units, remaining)
+      remaining -= take[i]
+    }
+    const frac = new Map(), fracByKey = new Map()
+    const regularEvents = [], excessEvents = []
+    const excessOutsideEvents = [], excessInsideEvents = []   // excess classes, by where they sit vs 8-5
+    let eOutCount = 0, eInCount = 0
+    let rUnits = 0, eUnits = 0, rCount = 0, eCount = 0
+    let eOutside = 0, eInside = 0   // excess units fully outside 8-5 vs. inside/crossing 8-5
+    loadRows.forEach((r, i) => {
+      let f = r.counted ? (r.units > 0 ? take[i] / r.units : 0) : (fracByKey.get(r.key) ?? 0)
+      if (f < 1e-9) f = 0; if (f > 1 - 1e-9) f = 1
+      frac.set(r.ev, f)
+      if (r.counted && r.key) fracByKey.set(r.key, f)
+      if (f < 1) regularEvents.push(r.ev)
+      if (f > 0) {
+        excessEvents.push(r.ev)
+        const out = windowRank(r.ev) === 0
+        ;(out ? excessOutsideEvents : excessInsideEvents).push(r.ev)
+        if (r.counted) { if (out) eOutCount++; else eInCount++ }
+      }
+      eUnits += r.units * f; rUnits += r.units * (1 - f)
+      if (f > 0) { if (windowRank(r.ev) === 0) eOutside += r.units * f; else eInside += r.units * f }
+      if (r.counted) { if (f > 0) eCount++; if (f < 1) rCount++ }
+    })
+    return {
+      frac, fracByKey, regularEvents, excessEvents, excessOutsideEvents, excessInsideEvents,
+      excessOutsideCount: eOutCount, excessInsideCount: eInCount,
+      regularStats: { units: round2(rUnits), count: rCount },
+      excessStats:  { units: round2(eUnits), count: eCount },
+      excessOutside: round2(eOutside),
+      excessInside:  round2(eInside),
+    }
+  }, [loadRows, excessTarget])
+
+  // Toggle only applies to full-time faculty that actually have excess
+  const showSplit = canSplitLoad && excessTarget > 0 && separateExcess
+  // Per-part units: a class that carries part of the excess shows its regular part in
+  // the regular table and its excess part in the excess table.
+  const partComputeUnits = isExcess => (ev => {
+    const base = computeUnits(ev)
+    if (typeof base !== 'number') return base
+    const k = eventKey(ev)
+    const f = split.frac.get(ev) ?? (k ? split.fracByKey.get(k) : undefined) ?? 0
+    return round2(base * (isExcess ? f : 1 - f))
+  })
+  const regularComputeUnits = useMemo(() => partComputeUnits(false), [split])
+  const excessComputeUnits  = useMemo(() => partComputeUnits(true),  [split])
 
   useEffect(() => { onUnitsLoaded?.(totalUnits) },            [totalUnits])
   useEffect(() => { onAssignmentsLoaded?.(distinctCourseCount) }, [distinctCourseCount])
+  // Tell the parent how the excess splits so the Unit Load card can show it
+  useEffect(() => {
+    onExcessSplitLoaded?.({ excess: excessTarget, inside: split.excessInside, outside: split.excessOutside })
+  }, [excessTarget, split.excessInside, split.excessOutside])
 
   /* ── Export ─────────────────────────────────────────────────────────────── */
   async function handleExport(eventsToExport) {
@@ -200,6 +339,14 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
                   <span style={{ width:3, height:3, borderRadius:'50%', background:'var(--meadow-border)', display:'inline-block' }}/>
                   <span style={{ fontSize:11, color: 'var(--muted)', fontWeight:500 }}>
                     <strong style={{ color: 'var(--meadow-text)' }}>{totalUnits}</strong> units
+                  </span>
+                </>
+              )}
+              {canSplitLoad && excessTarget > 0 && (
+                <>
+                  <span style={{ width:3, height:3, borderRadius:'50%', background:'var(--meadow-border)', display:'inline-block' }}/>
+                  <span style={{ fontSize:11, fontWeight:700, color:'#B45309' }}>
+                    {excessTarget} excess · {split.excessOutside} outside 8-5 · <span style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : '#B45309' }}>{split.excessInside} inside</span>
                   </span>
                 </>
               )}
@@ -303,6 +450,36 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
         </div>
       </div>
 
+      {/* Separate-excess toggle (full-time only, only when there is excess) */}
+      {!loading && !fetchError && canSplitLoad && mergedAllEvents.length > 0 && (
+        <div style={{ padding: '10px 20px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {excessTarget > 0 && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={separateExcess}
+              onClick={() => setSeparateExcess(v => !v)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 8, padding: '4px 4px 4px 12px', borderRadius: 99, cursor: 'pointer',
+                fontSize: 12, fontWeight: 600, fontFamily: "'Inter', sans-serif",
+                border: `1.5px solid ${separateExcess ? '#F59E0B' : 'var(--border)'}`,
+                background: separateExcess ? 'rgba(245, 158, 11, 0.12)' : 'var(--surface)',
+                color: separateExcess ? '#B45309' : 'var(--muted)', transition: 'all 0.15s' }}
+            >
+              Separate excess
+              <span style={{ width: 34, height: 20, borderRadius: 99, position: 'relative', background: separateExcess ? '#F59E0B' : 'var(--border)', transition: 'background 0.15s' }}>
+                <span style={{ position: 'absolute', top: 2, left: separateExcess ? 16 : 2, width: 16, height: 16, borderRadius: '50%', background: '#fff', transition: 'left 0.15s' }}/>
+              </span>
+            </button>
+          )}
+          <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--muted)', fontWeight: 500 }}>
+            Regular cap {teachRegular} units
+            {excessTarget > 0
+              ? <> · Excess {excessTarget}: <strong>{split.excessOutside}</strong> outside 8 AM – 5 PM + <strong style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : 'inherit' }}>{split.excessInside}</strong> inside (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</>
+              : ' · no excess'}
+          </span>
+        </div>
+      )}
+
       {/* Main content */}
       <div>
         {loading ? (
@@ -319,6 +496,46 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
             <span style={{ fontSize: 15, fontWeight: 600, color: 'var(--ink2)' }}>No classes found</span>
             <span style={{ fontSize: 13, marginTop: 4, color: 'var(--muted)' }}>There are no events in the selected schedule.</span>
           </div>
+        ) : showSplit ? (
+          <>
+            {split.regularEvents.length > 0 && (
+              <>
+                <div style={{ padding: '10px 20px', fontSize: 12, fontWeight: 700, color: 'var(--meadow-text)', background: 'var(--meadow-soft)', borderBottom: '1px solid var(--border)' }}>
+                  Regular load · {split.regularStats.count} {split.regularStats.count === 1 ? 'class' : 'classes'} · {split.regularStats.units} units
+                </div>
+                <FacultyEventsTable
+                  events={split.regularEvents}
+                  computeUnits={regularComputeUnits}
+                  fetchError={fetchError}
+                  onExport={handleExport}
+                />
+              </>
+            )}
+            <div style={{ padding: '10px 20px', fontSize: 12, fontWeight: 700, color: '#B45309', background: 'rgba(245, 158, 11, 0.12)', borderTop: '1px solid var(--border)', borderBottom: '1px solid var(--border)', display: 'flex', flexWrap: 'wrap', gap: '4px 10px' }}>
+              <span>Excess · {split.excessStats.count} {split.excessStats.count === 1 ? 'class' : 'classes'} · {split.excessStats.units} units</span>
+              <span style={{ fontWeight: 500 }}>
+                {split.excessOutside} outside 8 AM – 5 PM · <span style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : 'inherit' }}>{split.excessInside} inside (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</span>
+              </span>
+            </div>
+            {/* Excess groups: inside 8-5 first, then outside */}
+            {[
+              { key: 'inside',  label: 'Inside 8 AM – 5 PM',  events: split.excessInsideEvents,  count: split.excessInsideCount,  units: split.excessInside,  note: `max ${FULLTIME_INSIDE_EXCESS_ALLOWANCE}`, over: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE },
+              { key: 'outside', label: 'Outside 8 AM – 5 PM', events: split.excessOutsideEvents, count: split.excessOutsideCount, units: split.excessOutside },
+            ].filter(g => g.events.length > 0).map((g, i) => (
+              <div key={g.key}>
+                <div style={{ padding: '7px 20px', fontSize: 11.5, fontWeight: 600, color: g.over ? '#DC2626' : 'var(--muted)', borderTop: i > 0 ? '2px solid var(--border)' : 'none', borderBottom: '1px solid var(--border)', background: 'var(--surface)' }}>
+                  <strong style={{ color: g.over ? '#DC2626' : '#B45309' }}>{g.label}</strong>
+                  {' · '}{g.count} {g.count === 1 ? 'class' : 'classes'} · {g.units} units{g.note ? ` (${g.note})` : ''}
+                </div>
+                <FacultyEventsTable
+                  events={g.events}
+                  computeUnits={excessComputeUnits}
+                  fetchError={fetchError}
+                  onExport={handleExport}
+                />
+              </div>
+            ))}
+          </>
         ) : (
           <FacultyEventsTable
             events={mergedAllEvents}

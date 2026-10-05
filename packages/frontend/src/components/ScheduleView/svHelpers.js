@@ -438,3 +438,9 @@ export {
   HOME_DEPT, MINOR_ALLOW_HOME, isMinorCode, isHomeFaculty, isOtherDept,
   eligiblePool, eligiblePoolInfo,
 } from '../../utils/departments'
+
+const _SV_OTHER_PREFIXES = ["GEC", "MAT", "MATH", "NSTP", "PATHFIT", "PE"]
+export function svIsOtherDept(courseCode = "") {
+  const upper = courseCode.toUpperCase().trim()
+  return _SV_OTHER_PREFIXES.some(p => upper.startsWith(p))
+}
