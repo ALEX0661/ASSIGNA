@@ -11,7 +11,7 @@
  * Requires: npm install exceljs
  */
 import ExcelJS from 'exceljs'
-import { DAYS } from '../components/ScheduleView/svHelpers'
+import { DAYS } from '../components/schedule-view/svHelpers'
 import { computeRoomAvailability, formatFreeSlots, totalFreeMinutes } from './roomAvailability'
 
 // ── Brand palette (matches the app's green theme — see svPrimitives.TV) ────────

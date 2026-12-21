@@ -6,19 +6,21 @@ import {
   getMasterSchedule, finalizeMasterSchedule, unfinalizeMasterSchedule, getCourses, adminEditSchedule, adminEditMasterSchedule
 } from '../../services/api'
 import ScheduleViewPage from './ScheduleViewPage'
-import { ProgramLegend } from '../../components/ScheduleView/svPrimitives'
+import { ProgramLegend } from '../../components/schedule-view/svPrimitives'
 import { useTour } from '../../hooks/useTour.jsx'
-import QueueAuditTrail from '../../components/QueueAuditTrail'
-import G from '../../components/admin/ApprovalDashboard/tokens'
-import { DEFAULT_PROGRAMS, POLL_MS } from '../../components/admin/ApprovalDashboard/constants'
-import { useToast } from '../../components/admin/ApprovalDashboard/hooks'
-import { Skel, ToastContainer } from '../../components/admin/ApprovalDashboard/primitives'
-import CreateQueueModal from '../../components/admin/ApprovalDashboard/CreateQueueModal'
-import RejectModal from '../../components/admin/ApprovalDashboard/RejectModal'
-import QueueTab from '../../components/admin/ApprovalDashboard/QueueTab'
-import SubmissionsTab from '../../components/admin/ApprovalDashboard/SubmissionsTab'
-import MasterTab from '../../components/admin/ApprovalDashboard/MasterTab'
-import ActivityTab from '../../components/admin/ApprovalDashboard/ActivityTab'
+import QueueAuditTrail from '../../components/queue/QueueAuditTrail'
+import ReadinessInfoBadge from '../../components/common/ReadinessInfoBadge'
+import G from '../../components/admin/approval-dashboard/tokens'
+import { DEFAULT_PROGRAMS, POLL_MS } from '../../components/admin/approval-dashboard/constants'
+import { useDepartment } from '../../hooks/useDepartment'
+import { useToast } from '../../components/admin/approval-dashboard/hooks'
+import { Skel, ToastContainer } from '../../components/admin/approval-dashboard/primitives'
+import CreateQueueModal from '../../components/admin/approval-dashboard/CreateQueueModal'
+import RejectModal from '../../components/admin/approval-dashboard/RejectModal'
+import QueueTab from '../../components/admin/approval-dashboard/QueueTab'
+import SubmissionsTab from '../../components/admin/approval-dashboard/SubmissionsTab'
+import MasterTab from '../../components/admin/approval-dashboard/MasterTab'
+import ActivityTab from '../../components/admin/approval-dashboard/ActivityTab'
 
 const TOUR_SEEN_KEY = 'adminApprovalDashboard_tourSeen'
 function isOnboardingCompleted() {
@@ -54,7 +56,7 @@ export default function ApprovalDashboardPage() {
     {
       target: '#tour-create-queue',
       title: 'Start with a Scheduling Queue',
-      content: 'A queue decides which programs get to build their schedule first, and in what order. Create one here whenever a new semester or scheduling round begins — coordinators can\'t submit a draft until their program has a turn.',
+      content: 'A queue decides which programs get to build their schedule first, and in what order. Create one here whenever a new semester or scheduling round begins — program chairs can\'t submit a draft until their program has a turn.',
       disableBeacon: true,
     },
     {
@@ -65,7 +67,7 @@ export default function ApprovalDashboardPage() {
     {
       target: '#tour-submissions-tab',
       title: 'Reviewing submissions',
-      content: 'Once a coordinator submits their draft, it lands here for your review. Open a submission to inspect it in detail, then approve it (which merges it into the Master Schedule) or reject it with feedback so the coordinator can revise and resubmit. The badge shows how many are waiting on you right now.',
+      content: 'Once a program chair submits their draft, it lands here for your review. Open a submission to inspect it in detail, then approve it (which merges it into the Master Schedule) or reject it with feedback so the program chair can revise and resubmit. The badge shows how many are waiting on you right now.',
     },
     {
       target: '#tour-master-tab',
@@ -169,13 +171,17 @@ export default function ApprovalDashboardPage() {
     refreshMaster(activeQueueId)
   }, [activeQueueId, refreshMaster])
 
+  const { department } = useDepartment()
+  const deptDefaultPrograms = department?.programs?.length
+    ? department.programs
+    : (department?.code && department.code !== 'CCS' ? [] : DEFAULT_PROGRAMS)
+
   const programs = useMemo(() => {
     const fromCourses = new Set(courses.map(c => c.program).filter(Boolean))
-    if (fromCourses.size === 0) return DEFAULT_PROGRAMS
+    if (fromCourses.size === 0) return deptDefaultPrograms
     
-    // Sort such that DEFAULT_PROGRAMS are exactly in that order first, then anything else alphabetically
     const orderMap = {}
-    DEFAULT_PROGRAMS.forEach((p, i) => orderMap[p] = i)
+    deptDefaultPrograms.forEach((p, i) => orderMap[p] = i)
     
     return [...fromCourses].sort((a, b) => {
       const idxA = orderMap[a] ?? 999
@@ -183,7 +189,7 @@ export default function ApprovalDashboardPage() {
       if (idxA !== idxB) return idxA - idxB
       return a.localeCompare(b)
     })
-  }, [courses])
+  }, [courses, deptDefaultPrograms])
 
   const pendingList = useMemo(
     () => submitted.filter(s => s.status === 'submitted').sort((a, b) => new Date(a.submittedAt || 0) - new Date(b.submittedAt || 0)),
@@ -265,7 +271,7 @@ export default function ApprovalDashboardPage() {
   async function handleUnpublish(qId) {
     try {
       await unfinalizeMasterSchedule(qId)
-      toast('Unpublished. Coordinator schedules reset to draft and the queue stays closed.', 'info')
+      toast('Unpublished. Program chair schedules reset to draft and the queue stays closed.', 'info')
       loadAll()
       refreshMaster(qId)
     } catch (e) { toast(e?.response?.data?.detail || 'Unpublish failed', 'error') }
@@ -290,12 +296,12 @@ export default function ApprovalDashboardPage() {
   ]
 
   return (
-    <div className="ap-root" style={{ padding: '20px 28px 60px', display: 'flex', flexDirection: 'column', gap: 16, minHeight: '100%' }}>
+    <div className="ap-root" style={{ padding: 'clamp(12px, 3vw, 20px) clamp(12px, 3vw, 28px) 24px', display: 'flex', flexDirection: 'column', gap: 14, minHeight: '100%' }}>
       {TourElement}
 
       {/* Tabs + toolbar, one row */}
       {loading ? (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div className="ap-toolbar-row">
           <div style={{ display: 'flex', gap: 6 }}>
             {[72, 96, 108, 70].map((w, i) => <Skel key={i} w={w} h={32} r={9} />)}
           </div>
@@ -305,24 +311,36 @@ export default function ApprovalDashboardPage() {
           </div>
         </div>
       ) : (
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {TABS.map(t => (
-              <button key={t.id} id={`tour-${t.id}-tab`} className={`ap-tab${tab === t.id ? ' active' : ''}`} onClick={() => setTab(t.id)}>
-                {t.label}
-                {t.badge && <span className="ap-tab-count">{t.badge}</span>}
-              </button>
-            ))}
+        <div className="ap-toolbar-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <div className="ap-tabs-bar">
+              {TABS.map(t => (
+                <button key={t.id} id={`tour-${t.id}-tab`} className={`ap-tab${tab === t.id ? ' active' : ''}`} onClick={() => setTab(t.id)}>
+                  {t.label}
+                  {t.badge && <span className="ap-tab-count">{t.badge}</span>}
+                </button>
+              ))}
+            </div>
+            <ReadinessInfoBadge
+              label="About scheduling queues and approvals"
+              title="Queue & approval workflow"
+              items={[
+                { key: 'queue', label: 'Turn-based queue', text: 'Programs build and submit schedules one at a time so shared rooms and faculty never double-book.' },
+                { key: 'approve', label: 'Approve & Finalize', text: 'Approving merges a program into the Master Schedule. Finalizing publishes it to the Faculty Portal.' },
+              ]}
+            />
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+          <div className="ap-toolbar-right">
             {lastUpdated && <span style={{ fontSize: 11, color: G.muted2, fontWeight: 500 }}>Updated {lastUpdated.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
-            <button onClick={() => loadAll(true)} disabled={refreshing || loading} className="ap-icon-btn" title="Refresh">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className={refreshing ? 'ap-spin' : undefined}><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-            </button>
-            <button id="tour-create-queue" onClick={() => setShowCreate(true)} className="btn-primary" style={{ padding: '9px 18px', fontSize: 12.5 }}>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              New Queue
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button onClick={() => loadAll(true)} disabled={refreshing || loading} className="ap-icon-btn" title="Refresh">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className={refreshing ? 'ap-spin' : undefined}><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              </button>
+              <button id="tour-create-queue" onClick={() => setShowCreate(true)} className="btn-primary" style={{ padding: '8px 14px', fontSize: 12 }}>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                New Queue
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -456,17 +474,17 @@ export default function ApprovalDashboardPage() {
       )}
 
       {unapproveTarget && createPortal(
-        <div style={{ position: 'fixed', inset: 0, zIndex: 11000, background: 'rgba(10,30,18,0.55)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }} onClick={() => setUnapproveTarget(null)}>
-          <div style={{ background: 'var(--surface)', borderRadius: 18, padding: '28px 28px 24px', maxWidth: 400, width: '100%', boxShadow: '0 20px 60px rgba(10,30,18,0.22)' }} onClick={e => e.stopPropagation()}>
+        <div style={{ position: 'fixed', inset: 0, zIndex: 11000, background: 'var(--backdrop)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }} onClick={() => setUnapproveTarget(null)}>
+          <div style={{ background: 'var(--surface)', borderRadius: 18, padding: 'clamp(18px, 4vw, 28px) clamp(16px, 4vw, 28px) 20px', maxWidth: 400, width: '100%', maxHeight: '92dvh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(15,23,42,0.22)' }} onClick={e => e.stopPropagation()}>
             <div style={{ width: 52, height: 52, borderRadius: '50%', background: 'rgba(245, 158, 11, 0.1)', margin: '0 auto 16px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F59E0B" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
             </div>
             <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--ink)', marginBottom: 8, fontFamily: 'Inter,sans-serif', textAlign: 'center' }}>Unapprove Schedule?</div>
             <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16, lineHeight: 1.5, fontFamily: 'Inter,sans-serif', textAlign: 'center' }}>
-              This will remove the schedule from the master list and return it to a "Draft" state so the coordinator can edit it.
+              This will remove the schedule from the master list and return it to a "Draft" state so the program chair can edit it.
             </div>
             <div style={{ marginBottom: 20 }}>
-              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 6 }}>Reason / Note for Coordinator:</label>
+              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 6 }}>Reason / Note for Program Chair:</label>
               <textarea 
                 id="unapprove-feedback"
                 placeholder="e.g. Please fix the overlap in Room 402 before I can finalize this."

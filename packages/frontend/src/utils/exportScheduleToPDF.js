@@ -18,6 +18,7 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import gcLogo  from '../assets/GClogo.png'
 import cssLogo from '../assets/CSSlogo.png'
+import { getCachedDepartment } from '../hooks/useDepartment'
 import { computeScheduleRows, formatTime } from './exportScheduleToExcel'
 
 function getDataUrl(img) {
@@ -55,8 +56,11 @@ export async function exportScheduleToPDF(events, name = 'schedule', meta = {}) 
   const m = 12
 
   // ── Letterhead ────────────────────────────────────────────────────────
+  const dept = getCachedDepartment()
+  const deptName = dept?.name || 'College of Computer Studies'
   try {
-    const [leftData, rightData] = await Promise.all([loadImage(gcLogo), loadImage(cssLogo)])
+    const deptLogo = dept?.logoDataUrl || (dept?.code === 'CCS' ? cssLogo : gcLogo)
+    const [leftData, rightData] = await Promise.all([loadImage(gcLogo), loadImage(deptLogo)])
     doc.addImage(leftData, 'PNG', m, m, 30, 30)
     doc.addImage(rightData, 'PNG', w - m - 30, m, 30, 30)
   } catch (e) {
@@ -68,7 +72,7 @@ export async function exportScheduleToPDF(events, name = 'schedule', meta = {}) 
     .setFont('helvetica', 'bold').setFontSize(14)
     .text('GORDON COLLEGE', w / 2, m + 13, { align: 'center' })
     .setFont('helvetica', 'bold').setFontSize(12)
-    .text('College of Computer Studies', w / 2, m + 19, { align: 'center' })
+    .text(deptName, w / 2, m + 19, { align: 'center' })
   doc.setFont('helvetica', 'normal').setFontSize(9)
     .text('Olongapo City Sports Complex, East Tapinac, Olongapo City', w / 2, m + 26, { align: 'center' })
     .text('Tel. No. (047) 224-2089 loc. 314', w / 2, m + 31, { align: 'center' })
@@ -88,17 +92,20 @@ export async function exportScheduleToPDF(events, name = 'schedule', meta = {}) 
   // ── Schedule table ────────────────────────────────────────────────────
   autoTable(doc, {
     head: [['Course Code', 'Course Description', 'Section', 'Session', 'Day', 'Start Time', 'End Time', 'Room', 'FACULTY']],
-    body: rows.map(ev => [
-      ev.courseCode,
-      ev.description,
-      ev.section,
-      ev.session,
-      ev.day,
-      ev.startMin !== undefined && ev.startMin !== null && ev.startMin !== 0 ? formatTime(ev.startMin) : (ev.period?.split(' - ')[0] || ''),
-      ev.endMin   !== undefined && ev.endMin !== null && ev.endMin !== 0 ? formatTime(ev.endMin)   : (ev.period?.split(' - ')[1] || ''),
-      ev.room,
-      ev.faculty,
-    ]),
+    body: [
+      ...rows.map(ev => [
+        ev.courseCode,
+        ev.description,
+        ev.section,
+        ev.session,
+        ev.day,
+        ev.startMin !== undefined && ev.startMin !== null && ev.startMin !== 0 ? formatTime(ev.startMin) : (ev.period?.split(' - ')[0] || ''),
+        ev.endMin   !== undefined && ev.endMin !== null && ev.endMin !== 0 ? formatTime(ev.endMin)   : (ev.period?.split(' - ')[1] || ''),
+        ev.room,
+        ev.faculty,
+      ]),
+      [{ content: '*** NOTHING FOLLOWS ***', colSpan: 9, styles: { halign: 'center', fontStyle: 'bolditalic', fillColor: [243, 248, 244], textColor: [21, 128, 61] } }],
+    ],
     startY: y + 10,
     theme: 'grid',
     styles: {

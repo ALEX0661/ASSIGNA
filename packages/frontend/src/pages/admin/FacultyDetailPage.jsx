@@ -6,14 +6,18 @@ import {
   dedupeSpecs, getEffectiveMaxUnits, getTierLabel, getAvatarParts, getMaxTotal, sumDeload, cleanDeloading,
   useToast, useFacultyLoader,
   ToastContainer, DeleteConfirmModal, PageSkeleton,
-} from '../../components/FacultyDetail/fdShared'
+} from '../../components/faculty-detail/fdShared'
 
-import { ProfileCard, UnitLoadCard, DeloadingCard, BasicInfoCard, SchedulePrefsCard, CredentialsCard } from '../../components/FacultyDetail/FacultyCards'
-import SpecializationModal from '../../components/FacultyDetail/SpecializationModal'
-import ScheduleSection     from '../../components/FacultyDetail/ScheduleSection'
+import { ProfileCard, UnitLoadCard, DeloadingCard, BasicInfoCard, SchedulePrefsCard, CredentialsCard } from '../../components/faculty-detail/FacultyCards'
+import SpecializationModal from '../../components/faculty-detail/SpecializationModal'
+import ScheduleSection     from '../../components/faculty-detail/ScheduleSection'
 import { useTour } from '../../hooks/useTour.jsx'
 import { useUnsavedChangesGuard } from '../../hooks/useUnsavedChangesGuard'
-import UnsavedChangesModal from '../../components/UnsavedChangesModal'
+import UnsavedChangesModal from '../../components/common/UnsavedChangesModal'
+import ActivityHistoryModal from '../../components/common/ActivityHistoryModal'
+import { compressAvatarImage } from '../../utils/compressImage'
+import { useAuth } from '../../hooks/useAuth'
+import { useIsMobile } from '../../hooks/useIsMobile'
 
 const TOUR_SEEN_KEY = 'adminFacultyDetail_tourSeen'
 function isOnboardingCompleted() {
@@ -27,6 +31,8 @@ const FACULTY_STYLE = ``;
 
 export default function FacultyDetailPage() {
   const { id }   = useParams()
+  const { user } = useAuth()
+  const isMobile = useIsMobile()
   const isNew    = false
   const navigate = useNavigate()
   const location = useLocation()
@@ -94,9 +100,48 @@ export default function FacultyDetailPage() {
   const [archiving,        setArchiving]        = useState(false)
   const [showArchiveModal, setShowArchiveModal] = useState(false)
   const [showDeleteModal,  setShowDeleteModal]  = useState(false)
+  const [showHistoryModal, setShowHistoryModal] = useState(false)
   const [showSpecModal,    setShowSpecModal]    = useState(false)
   const [createdPassword,  setCreatedPassword]  = useState('')
   const [passwordCopied,   setPasswordCopied]   = useState(false)
+  const [photoSaving,      setPhotoSaving]      = useState(false)
+
+  async function handleUploadPhoto(file) {
+    if (!id || !file) return
+    setPhotoSaving(true)
+    try {
+      const compressed = await compressAvatarImage(file, 256)
+      setForm(f => ({ ...f, photoDataUrl: compressed }))
+      await updateFaculty(id, { photoDataUrl: compressed })
+      if (user?.uid && user.uid === id) {
+        try { localStorage.setItem('facultyPhotoDataUrl', compressed) } catch {}
+        window.dispatchEvent(new Event('facultyPhotoChanged'))
+      }
+      toast('Profile photo updated', 'success')
+    } catch (err) {
+      toast(err?.response?.data?.detail || err?.message || 'Failed to upload photo', 'error')
+    } finally {
+      setPhotoSaving(false)
+    }
+  }
+
+  async function handleRemovePhoto() {
+    if (!id) return
+    setPhotoSaving(true)
+    try {
+      setForm(f => ({ ...f, photoDataUrl: null }))
+      await updateFaculty(id, { photoDataUrl: '' })
+      if (user?.uid && user.uid === id) {
+        try { localStorage.removeItem('facultyPhotoDataUrl') } catch {}
+        window.dispatchEvent(new Event('facultyPhotoChanged'))
+      }
+      toast('Profile photo removed', 'info')
+    } catch {
+      toast('Failed to remove photo', 'error')
+    } finally {
+      setPhotoSaving(false)
+    }
+  }
 
   const [infoSaving,   setInfoSaving]   = useState(false)
   const [infoSaved,    setInfoSaved]    = useState(false)
@@ -152,7 +197,8 @@ export default function FacultyDetailPage() {
   const prefsChanged = savedPrefs != null && (
     form.preferredTimeStart !== savedPrefs.preferredTimeStart ||
     form.preferredTimeEnd   !== savedPrefs.preferredTimeEnd   ||
-    JSON.stringify([...(form.preferredDays || [])].sort()) !== JSON.stringify([...(savedPrefs.preferredDays || [])].sort())
+    JSON.stringify([...(form.preferredDays || [])].sort()) !== JSON.stringify([...(savedPrefs.preferredDays || [])].sort()) ||
+    JSON.stringify(form.preferredDayTimes || {}) !== JSON.stringify(savedPrefs.preferredDayTimes || {})
   )
   const deloadingChanged = savedDeloading !== null && JSON.stringify(cleanDeloading(form.deloading)) !== savedDeloading
   const hasUnsavedChanges = infoChanged || prefsChanged || deloadingChanged || Boolean(credPassword) || Boolean(credConfirm)
@@ -182,9 +228,15 @@ export default function FacultyDetailPage() {
   async function handleSavePrefs() {
     setPrefError(''); setPrefSaving(true)
     try {
-      const { preferredDays, preferredTimeStart, preferredTimeEnd } = form
-      await updateFaculty(id, { preferredDays, preferredTimeStart, preferredTimeEnd })
-      setSavedPrefs({ preferredDays: [...(preferredDays || [])], preferredTimeStart, preferredTimeEnd })
+      const { preferredDays, preferredTimeStart, preferredTimeEnd, preferredDayTimes } = form
+      const cleanDayTimes = {}
+      Object.entries(preferredDayTimes || {}).forEach(([day, val]) => {
+        if ((preferredDays || []).includes(day) && val && Number(val.end) > Number(val.start)) {
+          cleanDayTimes[day] = { start: Number(val.start), end: Number(val.end) }
+        }
+      })
+      await updateFaculty(id, { preferredDays, preferredTimeStart, preferredTimeEnd, preferredDayTimes: cleanDayTimes })
+      setSavedPrefs({ preferredDays: [...(preferredDays || [])], preferredTimeStart, preferredTimeEnd, preferredDayTimes: cleanDayTimes })
       setPrefSaved(true); setTimeout(() => setPrefSaved(false), 2500)
     } catch (err) { setPrefError(err.response?.data?.detail || 'Save failed.') }
     finally { setPrefSaving(false) }
@@ -277,7 +329,7 @@ export default function FacultyDetailPage() {
 
   // ── Main render ───────────────────────────────────────────────────────────────
   return (
-    <div className="page" style={{ padding:'28px 32px 200px 32px', fontFamily:"'Inter',sans-serif" }}>
+    <div className="page" style={{ padding: isMobile ? '14px 12px 96px' : '28px 32px 200px 32px', fontFamily:"'Inter',sans-serif" }}>
       {TourElement}
       <style>{FACULTY_STYLE}</style>
       
@@ -295,6 +347,18 @@ export default function FacultyDetailPage() {
         </div>
 
         <div id="tour-fac-actions" style={{ display:'flex', alignItems:'center', gap:6 }}>
+          {id && (
+            <button
+              type="button"
+              onClick={() => setShowHistoryModal(true)}
+              style={{ display:'inline-flex', alignItems:'center', gap:6, padding:'6px 12px', borderRadius:8, border:'1.5px solid var(--border)', background:'var(--surface)', color:'var(--muted)', fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'Inter',sans-serif" }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+              </svg>
+              History
+            </button>
+          )}
           {form.archived ? (
             <button type="button" onClick={handleUnarchive} disabled={archiving} style={{ display:'inline-flex', alignItems:'center', gap:6, padding:'6px 12px', borderRadius:8, border:'1.5px solid var(--meadow-border)', background:'var(--meadow-soft)', color: 'var(--meadow-text)', fontSize:12, fontWeight:600, cursor: archiving ? 'default' : 'pointer', fontFamily:"'Inter',sans-serif", opacity: archiving ? 0.7 : 1 }}>
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.5"/></svg>
@@ -327,16 +391,19 @@ export default function FacultyDetailPage() {
         <div style={{ display:'flex', flexDirection:'column', gap:16 }}>
 
           {/* Two-column layout */}
-          <div style={{ display:'flex', gap:24, flexWrap:'wrap', alignItems:'stretch' }}>
+          <div style={{ display:'flex', gap: isMobile ? 16 : 24, flexWrap:'wrap', alignItems:'stretch' }}>
 
             {/* Left column */}
-            <div style={{ flex:'0 0 300px', minWidth:260, display:'flex', flexDirection:'column', gap:16 }}>
+            <div style={{ flex: isMobile ? '1 1 100%' : '0 0 300px', minWidth:0, display:'flex', flexDirection:'column', gap:16 }}>
               <div id="tour-fac-profile">
                 <ProfileCard
                   form={form} isNew={isNew} isOverloaded={isOverloaded}
                   avInitials={avInitials} avFg={avFg} avBg={avBg}
                   statusBg={statusBg} statusCl={statusCl}
                   specCount={specCount} onOpenSpecModal={() => setShowSpecModal(true)}
+                  onUploadPhoto={handleUploadPhoto}
+                  onRemovePhoto={handleRemovePhoto}
+                  photoSaving={photoSaving}
                 />
               </div>
               {!isNew && (
@@ -356,7 +423,7 @@ export default function FacultyDetailPage() {
             </div>
 
             {/* Right column */}
-            <div style={{ flex:1, minWidth:280, display:'flex', flexDirection:'column', gap:16 }}>
+            <div style={{ flex:1, minWidth:0, display:'flex', flexDirection:'column', gap:16 }}>
               <div id="tour-fac-basic-info">
                 <BasicInfoCard
                   form={form} setForm={setForm} isNew={isNew}
@@ -429,6 +496,8 @@ export default function FacultyDetailPage() {
       {showSpecModal && (
         <SpecializationModal
           specializations={form.specializations}
+          facultyId={id}
+          facultyName={form.name}
           onSave={isNew
             ? specs => { setForm(f => ({ ...f, specializations: dedupeSpecs(specs) })); setShowSpecModal(false) }
             : handleSaveSpecs
@@ -438,9 +507,22 @@ export default function FacultyDetailPage() {
         />
       )}
 
+      {id && (
+        <ActivityHistoryModal
+          isOpen={showHistoryModal}
+          onClose={() => setShowHistoryModal(false)}
+          role="dean"
+          targetUid={id}
+          limit={60}
+          title="Faculty Change History"
+          subtitle="Audit trail of every edit to this faculty member's rank, profile, specializations, deloading, preferences, and role."
+          emptyMessage={`No changes recorded yet${form.name ? ` for ${form.name}` : ''}.`}
+        />
+      )}
+
       {showArchiveModal && (
-        <div style={{ position:'fixed', inset:0, zIndex:1100, background:'rgba(10,30,18,0.55)', backdropFilter:'blur(4px)', display:'flex', alignItems:'center', justifyContent:'center', padding:24 }}>
-          <div style={{ background: 'var(--surface)', borderRadius:18, padding:'28px 28px 24px', maxWidth:400, width:'100%', boxShadow:'0 20px 60px rgba(10,30,18,0.22)', border:'1px solid var(--border)', textAlign:'center' }}>
+        <div style={{ position:'fixed', inset:0, zIndex:1100, background:'var(--backdrop)', backdropFilter:'blur(4px)', display:'flex', alignItems:'center', justifyContent:'center', padding: isMobile ? 12 : 24 }}>
+          <div style={{ background: 'var(--surface)', borderRadius:18, padding: isMobile ? '22px 18px 18px' : '28px 28px 24px', maxWidth:400, width:'100%', maxHeight:'92dvh', overflowY:'auto', boxShadow:'0 20px 60px rgba(15,23,42,0.22)', border:'1px solid var(--border)', textAlign:'center' }}>
             <div style={{ width:52, height:52, borderRadius:'50%', background:'rgba(217, 119, 6, 0.1)', margin:'0 auto 16px', display:'flex', alignItems:'center', justifyContent:'center' }}>
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke='#F59E0B' strokeWidth="2"><path d="M21 8v13H3V8"/><path d="M23 3H1v5h22z"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
             </div>
@@ -463,8 +545,8 @@ export default function FacultyDetailPage() {
       )}
 
       {credActivated && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)', padding: 20 }}>
-          <div style={{ background: 'var(--surface)', borderRadius: 18, border: '1px solid var(--border)', overflow: 'hidden', boxShadow: '0 10px 40px rgba(0,0,0,0.2)', width: '100%', maxWidth: 460, animation: 'fadeIn 0.2s ease-out' }}>
+        <div style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)', padding: isMobile ? 12 : 20 }}>
+          <div style={{ background: 'var(--surface)', borderRadius: 18, border: '1px solid var(--border)', overflow: 'hidden', overflowY: 'auto', maxHeight: '92dvh', boxShadow: '0 10px 40px rgba(0,0,0,0.2)', width: '100%', maxWidth: 460, animation: 'fadeIn 0.2s ease-out' }}>
             <div style={{ padding: '24px 28px', borderBottom: '1px solid var(--hover)', display: 'flex', gap: 14, alignItems: 'center' }}>
               <div style={{ width: 44, height: 44, borderRadius: '50%', background: 'var(--meadow-soft)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--meadow)" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>

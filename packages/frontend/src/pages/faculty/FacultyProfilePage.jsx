@@ -1,11 +1,15 @@
 import { useEffect, useState, useMemo, useRef } from 'react'
 import { useAuth } from '../../hooks/useAuth'
-import { getFaculty, updateFaculty, updatePreferences, getCourses, updateCredentials } from '../../services/api'
-import SpecializationModal from '../../components/FacultyDetail/SpecializationModal'
-import { PANEL_COLOR_PRESETS } from '../../components/FacultyDetail/fdShared'
+import { getMyFacultyProfile, updateFaculty, updatePreferences, getCourses, updateCredentials } from '../../services/api'
+import SpecializationModal from '../../components/faculty-detail/SpecializationModal'
+import { PANEL_COLOR_PRESETS } from '../../components/faculty-detail/fdShared'
 import { useTour } from '../../hooks/useTour'
 import { useUnsavedChangesGuard } from '../../hooks/useUnsavedChangesGuard'
-import UnsavedChangesModal from '../../components/UnsavedChangesModal'
+import UnsavedChangesModal from '../../components/common/UnsavedChangesModal'
+import { compressAvatarImage } from '../../utils/compressImage'
+import PhotoLightbox from '../../components/common/PhotoLightbox'
+import ActivityHistoryModal from '../../components/common/ActivityHistoryModal'
+import ReadinessInfoBadge from '../../components/common/ReadinessInfoBadge'
 
 // ─── Theme — matches FacultyCards/FacultyDetailPage exactly ──────────────────
 const T = {
@@ -79,7 +83,7 @@ function Skel({ w = '100%', h = 14, r = 8 }) {
 }
 
 // ─── Card Header — matches FacultyCards CardHeader exactly ───────────────────
-function CardHeader({ title, sub, right }) {
+function CardHeader({ title, sub, right, info }) {
   return (
     <div className="fp-card-header" style={{
       padding: '14px 20px',
@@ -88,7 +92,10 @@ function CardHeader({ title, sub, right }) {
       display: 'flex', alignItems: 'center', gap: 12,
     }}>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <span style={{ fontSize: 13.5, fontWeight: 700, color: T.textMain, display: 'block', fontFamily: "'Sora',sans-serif" }}>{title}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 13.5, fontWeight: 700, color: T.textMain, fontFamily: "'Sora',sans-serif" }}>{title}</span>
+          {info}
+        </div>
         {sub && <span style={{ fontSize: 11, color: T.textMuted, marginTop: 1, display: 'block' }}>{sub}</span>}
       </div>
       {right && <div style={{ flexShrink: 0 }}>{right}</div>}
@@ -175,6 +182,7 @@ export default function FacultyProfilePage() {
   const [facultyId,  setFacultyId]  = useState(null)
   const [loading,    setLoading]    = useState(true)
   const [error,      setError]      = useState('')
+  const [showHistoryModal, setShowHistoryModal] = useState(false)
   const [isDarkMode, setIsDarkMode] = useState(() => document.documentElement.getAttribute('data-mode') === 'dark')
 
   function handleModeChange() {
@@ -208,16 +216,20 @@ export default function FacultyProfilePage() {
   const [prefDays,     setPrefDays]     = useState(['Monday','Tuesday','Wednesday','Thursday','Friday'])
   const [prefStart,    setPrefStart]    = useState(7)
   const [prefEnd,      setPrefEnd]      = useState(17)
+  const [prefDayTimes, setPrefDayTimes] = useState({})
   const [originalPrefs,setOriginalPrefs]= useState(null)
   const [prefSaving,   setPrefSaving]   = useState(false)
   const [prefSaved,    setPrefSaved]    = useState(false)
   const [prefError,    setPrefError]    = useState('')
 
-  // Panel color state
+  // Panel color & photo state
   const [panelColor,         setPanelColor]         = useState(null)
   const [originalPanelColor, setOriginalPanelColor] = useState(null)
   const [colorSaving,        setColorSaving]        = useState(false)
   const [colorSaved,         setColorSaved]         = useState(false)
+  const [photoDataUrl,       setPhotoDataUrl]       = useState(null)
+  const [photoSaving,        setPhotoSaving]        = useState(false)
+  const [photoPreviewOpen,   setPhotoPreviewOpen]   = useState(false)
 
   const timeOptions = Array.from({ length: 31 }, (_, i) => 6 + i * 0.5)
 
@@ -232,23 +244,26 @@ export default function FacultyProfilePage() {
 
   useEffect(() => {
     if (!user) return
-    getFaculty()
-      .then(list => {
-        const me = list.find(f => f.email === user.email || f.id === user.uid) || list[0]
+    getMyFacultyProfile()
+      .then(me => {
         if (!me) { setError('Profile not found. Contact your admin.'); setLoading(false); return }
         setFacultyId(me.id)
         const fetched = { firstName: me.firstName||'', lastName: me.lastName||'', name: me.name||'', AcademicRank: me.AcademicRank||'', Department: me.Department||'', Educational_attainment: me.Educational_attainment||'', SexAtBirth: me.SexAtBirth||'', email: me.email||'', status: me.status||'full-time' }
         setForm(fetched); setOriginalForm(fetched)
         setCredEmail(fetched.email)
         setSpecs(Array.isArray(me.specializations) ? me.specializations : [])
-        const prefs = { days: me.preferredDays?.length > 0 ? me.preferredDays : ['Monday','Tuesday','Wednesday','Thursday','Friday'], start: me.preferredTimeStart ?? 7, end: me.preferredTimeEnd ?? 17 }
-        setPrefDays(prefs.days); setPrefStart(prefs.start); setPrefEnd(prefs.end); setOriginalPrefs(prefs)
+        const prefs = { days: me.preferredDays?.length > 0 ? me.preferredDays : ['Monday','Tuesday','Wednesday','Thursday','Friday'], start: me.preferredTimeStart ?? 7, end: me.preferredTimeEnd ?? 17, dayTimes: me.preferredDayTimes || {} }
+        setPrefDays(prefs.days); setPrefStart(prefs.start); setPrefEnd(prefs.end); setPrefDayTimes(prefs.dayTimes); setOriginalPrefs(prefs)
         setPanelColor(me.panelColor || null); setOriginalPanelColor(me.panelColor || null)
+        setPhotoDataUrl(me.photoDataUrl || null)
         
         // Sync to layout
         if (me.panelColor) localStorage.setItem('facultyPanelColor', me.panelColor)
         else localStorage.removeItem('facultyPanelColor')
         window.dispatchEvent(new Event('facultyColorChanged'))
+        if (me.photoDataUrl) localStorage.setItem('facultyPhotoDataUrl', me.photoDataUrl)
+        else localStorage.removeItem('facultyPhotoDataUrl')
+        window.dispatchEvent(new Event('facultyPhotoChanged'))
         setLoading(false)
         getCourses().then(courses => {
           if (!Array.isArray(courses)) return
@@ -265,7 +280,12 @@ export default function FacultyProfilePage() {
   const isPartTime  = form.status === 'part-time'
 
   const isInfoChanged  = useMemo(() => originalForm && JSON.stringify(form) !== JSON.stringify(originalForm), [form, originalForm])
-  const isPrefsChanged = useMemo(() => originalPrefs && (JSON.stringify([...prefDays].sort()) !== JSON.stringify([...originalPrefs.days].sort()) || prefStart !== originalPrefs.start || prefEnd !== originalPrefs.end), [prefDays, prefStart, prefEnd, originalPrefs])
+  const isPrefsChanged = useMemo(() => originalPrefs && (
+    JSON.stringify([...prefDays].sort()) !== JSON.stringify([...originalPrefs.days].sort()) ||
+    prefStart !== originalPrefs.start ||
+    prefEnd !== originalPrefs.end ||
+    JSON.stringify(prefDayTimes || {}) !== JSON.stringify(originalPrefs.dayTimes || {})
+  ), [prefDays, prefStart, prefEnd, prefDayTimes, originalPrefs])
   const isColorChanged = useMemo(() => panelColor !== originalPanelColor, [panelColor, originalPanelColor])
 
   // Panel color auto-saves on change, so it's excluded here — only fields
@@ -293,6 +313,37 @@ export default function FacultyProfilePage() {
   // skipped it yet. Don't call startTour() here: that ignored the saved
   // state and replayed the tour on every reload.
   const { TourElement } = useTour('facultyProfile', tourSteps, !loading)
+
+  async function handleUploadPhoto(file) {
+    if (!facultyId || !file) return
+    setPhotoSaving(true)
+    try {
+      const compressed = await compressAvatarImage(file, 256)
+      setPhotoDataUrl(compressed)
+      localStorage.setItem('facultyPhotoDataUrl', compressed)
+      window.dispatchEvent(new Event('facultyPhotoChanged'))
+      await updateFaculty(facultyId, { photoDataUrl: compressed })
+    } catch (err) {
+      alert(err?.response?.data?.detail || err?.message || 'Failed to upload profile photo.')
+    } finally {
+      setPhotoSaving(false)
+    }
+  }
+
+  async function handleRemovePhoto() {
+    if (!facultyId) return
+    setPhotoSaving(true)
+    try {
+      setPhotoDataUrl(null)
+      localStorage.removeItem('facultyPhotoDataUrl')
+      window.dispatchEvent(new Event('facultyPhotoChanged'))
+      await updateFaculty(facultyId, { photoDataUrl: '' })
+    } catch {
+      alert('Failed to remove profile photo.')
+    } finally {
+      setPhotoSaving(false)
+    }
+  }
 
   async function handlePanelColorChange(newColor) {
     if (!facultyId || newColor === panelColor) return
@@ -337,8 +388,15 @@ export default function FacultyProfilePage() {
     if (!facultyId) return
     setPrefSaving(true); setPrefError('')
     try {
-      await updatePreferences(facultyId, { preferredDays: prefDays, preferredTimeStart: Number(prefStart), preferredTimeEnd: Number(prefEnd) })
-      setOriginalPrefs({ days: prefDays, start: prefStart, end: prefEnd })
+      const cleanDayTimes = {}
+      Object.entries(prefDayTimes || {}).forEach(([day, val]) => {
+        if (prefDays.includes(day) && val && Number(val.end) > Number(val.start)) {
+          cleanDayTimes[day] = { start: Number(val.start), end: Number(val.end) }
+        }
+      })
+      await updatePreferences(facultyId, { preferredDays: prefDays, preferredTimeStart: Number(prefStart), preferredTimeEnd: Number(prefEnd), preferredDayTimes: cleanDayTimes })
+      setPrefDayTimes(cleanDayTimes)
+      setOriginalPrefs({ days: prefDays, start: prefStart, end: prefEnd, dayTimes: cleanDayTimes })
       setPrefSaved(true); setTimeout(() => setPrefSaved(false), 2500)
     } catch { setPrefError('Failed to save preferences.') }
     finally { setPrefSaving(false) }
@@ -380,7 +438,7 @@ export default function FacultyProfilePage() {
   function toggleDay(day) { setPrefDays(d => d.includes(day) ? d.filter(x => x !== day) : [...d, day]) }
 
   return (
-    <div className="fp-page-wrap" style={{ fontFamily: "'Inter',sans-serif", color: T.textMain, background: T.bgPage, padding: '20px 20px 48px', minHeight: '100vh' }}>
+    <div className="fp-page-wrap" style={{ fontFamily: "'Inter',sans-serif", color: T.textMain, background: T.bgPage, padding: '20px 20px 48px', minHeight: '100%' }}>
       {TourElement}
       <style>{`
         @keyframes fp-shimmer { 0%{background-position:200% 0} 100%{background-position:-200% 0} }
@@ -454,8 +512,29 @@ export default function FacultyProfilePage() {
             )}
           </div>
           {!loading && (
-            <div className="fp-hero-badge" style={{ padding: '6px 16px', borderRadius: 99, fontSize: 11, fontWeight: 700, alignSelf: 'center', background: isPartTime ? 'rgba(255,255,255,0.08)' : 'rgba(110,231,183,0.15)', color: isPartTime ? 'rgba(255,255,255,0.65)' : 'var(--mint)', border: `1px solid ${isPartTime ? 'rgba(255,255,255,0.15)' : 'rgba(110,231,183,0.30)'}`, textTransform: 'uppercase', letterSpacing: '.5px' }}>
-              {isPartTime ? 'Part-Time' : 'Full-Time'}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, alignSelf: 'center', flexWrap: 'wrap' }}>
+              <div className="fp-hero-badge" style={{ padding: '6px 16px', borderRadius: 99, fontSize: 11, fontWeight: 700, background: isPartTime ? 'rgba(255,255,255,0.08)' : 'rgba(110,231,183,0.15)', color: isPartTime ? 'rgba(255,255,255,0.65)' : 'var(--mint)', border: `1px solid ${isPartTime ? 'rgba(255,255,255,0.15)' : 'rgba(110,231,183,0.30)'}`, textTransform: 'uppercase', letterSpacing: '.5px' }}>
+                {isPartTime ? 'Part-Time' : 'Full-Time'}
+              </div>
+              {facultyId && (
+                <button
+                  type="button"
+                  onClick={() => setShowHistoryModal(true)}
+                  title="View your profile change history"
+                  style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 6,
+                    padding: '6px 14px', borderRadius: 99, fontSize: 11.5, fontWeight: 700,
+                    background: 'rgba(255,255,255,0.14)', color: '#fff',
+                    border: '1px solid rgba(255,255,255,0.28)',
+                    cursor: 'pointer', fontFamily: "'Inter', sans-serif",
+                  }}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+                  </svg>
+                  History
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -480,11 +559,58 @@ export default function FacultyProfilePage() {
               <div style={{ position: 'absolute', top: -30, right: -30, width: 100, height: 100, borderRadius: '50%', background: 'rgba(255,255,255,0.05)', pointerEvents: 'none' }} />
               <div style={{ position: 'absolute', bottom: -20, left: -14, width: 72, height: 72, borderRadius: '50%', background: 'rgba(255,255,255,0.04)', pointerEvents: 'none' }} />
               {loading ? (
-                <Skel w={72} h={72} r={36} className="fp-sidebar-avatar" />
+                <Skel w={76} h={76} r={38} className="fp-sidebar-avatar" />
               ) : (
-                <div className="fp-sidebar-avatar" style={{ width: 72, height: 72, borderRadius: '50%', background: `linear-gradient(135deg,${avatarColor.bg},${avatarColor.bg}bb)`, color: avatarColor.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 24, fontWeight: 700, border: '3px solid rgba(255,255,255,0.3)', fontFamily: "'Sora',sans-serif", position: 'relative', zIndex: 1, boxShadow: '0 4px 16px rgba(0,0,0,0.2)' }}>
-                  {initials}
+                <div style={{ position: 'relative', zIndex: 1 }}>
+                  <div
+                    className="fp-sidebar-avatar"
+                    onClick={() => { if (photoDataUrl) setPhotoPreviewOpen(true) }}
+                    title={photoDataUrl ? 'Click to view full photo' : undefined}
+                    style={{ width: 76, height: 76, borderRadius: '50%', background: `linear-gradient(135deg,${avatarColor.bg},${avatarColor.bg}bb)`, color: avatarColor.fg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 24, fontWeight: 700, border: '3px solid rgba(255,255,255,0.35)', fontFamily: "'Sora',sans-serif", boxShadow: '0 4px 16px rgba(0,0,0,0.2)', overflow: 'hidden', cursor: photoDataUrl ? 'zoom-in' : 'default' }}
+                  >
+                    {photoDataUrl ? (
+                      <img src={photoDataUrl} alt={form.name || 'Profile'} className="no-theme-filter" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    ) : initials}
+                  </div>
+                  <label
+                    title="Upload profile photo"
+                    style={{
+                      position: 'absolute', right: -2, bottom: -2,
+                      width: 26, height: 26, borderRadius: '50%',
+                      background: '#fff', color: 'var(--meadow-deep)',
+                      border: '2px solid var(--meadow-deep)',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      cursor: photoSaving ? 'default' : 'pointer',
+                      boxShadow: '0 2px 8px rgba(0,0,0,0.22)', opacity: photoSaving ? 0.6 : 1,
+                    }}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
+                      <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                      <circle cx="12" cy="13" r="4"/>
+                    </svg>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      disabled={photoSaving}
+                      onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) handleUploadPhoto(f) }}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
                 </div>
+              )}
+              {!loading && photoDataUrl && (
+                <button
+                  type="button"
+                  disabled={photoSaving}
+                  onClick={handleRemovePhoto}
+                  style={{
+                    background: 'none', border: 'none', padding: 0, marginTop: -6,
+                    color: 'rgba(255,255,255,0.75)', fontSize: 10.5, fontWeight: 600,
+                    cursor: 'pointer', textDecoration: 'underline', position: 'relative', zIndex: 1,
+                  }}
+                >
+                  Remove photo
+                </button>
               )}
               <div style={{ textAlign: 'center', position: 'relative', zIndex: 1, maxWidth: '100%' }}>
                 {loading ? (
@@ -597,6 +723,16 @@ export default function FacultyProfilePage() {
             <div id="tour-fp-profile">
               <CardHeader
                 title="Basic Information"
+                info={(
+                  <ReadinessInfoBadge
+                    label="About employment status and specializations"
+                    title="How your profile affects scheduling"
+                    items={[
+                      { key: 'status', label: 'Employment Status', text: 'Full-Time vs. Part-Time determines your unit cap and whether Schedule Preferences apply.' },
+                      { key: 'specs', label: 'Specializations', text: 'Your 1–5 star ratings tell the scheduler which courses you prefer to teach.' },
+                    ]}
+                  />
+                )}
                 right={<SaveBtn dirty={isInfoChanged} saving={infoSaving} saved={infoSaved} onClick={handleSaveInfo} />}
               />
             </div>
@@ -677,6 +813,14 @@ export default function FacultyProfilePage() {
           <CardHeader
             title="Schedule Preferences"
             sub="Preferred teaching days and time window"
+            info={(
+              <ReadinessInfoBadge
+                label="About schedule preferences"
+                title="Schedule Preferences"
+              >
+                Your preferred days and time window guide the scheduler for Part-Time faculty. Changes take effect on the next schedule generation.
+              </ReadinessInfoBadge>
+            )}
             right={<SaveBtn dirty={isPrefsChanged} saving={prefSaving} saved={prefSaved} onClick={handleSavePrefs} />}
           />
           <div className="fp-prefs-body fp-card-body" style={{ padding: '20px 24px', display: 'flex', gap: 32, flexWrap: 'wrap', alignItems: 'flex-start' }}>
@@ -739,6 +883,62 @@ export default function FacultyProfilePage() {
             </div>
           </div>
 
+          {/* Per-day custom time overrides */}
+          {!loading && prefDays.length > 0 && (
+            <div style={{ padding: '16px 24px 20px', borderTop: `1px solid ${T.borderLight}` }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: T.textMuted, textTransform: 'uppercase', letterSpacing: '.6px' }}>
+                    Per-Day Availability Hours (Optional)
+                  </div>
+                  <div style={{ fontSize: 11.5, color: T.textLight, marginTop: 2 }}>
+                    Customize your available hours for individual days (leave unchanged to use your default window).
+                  </div>
+                </div>
+                {Object.keys(prefDayTimes || {}).length > 0 && (
+                  <button type="button" onClick={() => setPrefDayTimes({})} style={{ fontSize: 11.5, fontWeight: 600, color: T.textMuted, background: 'none', border: `1px solid ${T.border}`, borderRadius: 7, padding: '4px 10px', cursor: 'pointer' }}>
+                    Reset all to default
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))', gap: 10 }}>
+                {DAYS.filter(d => prefDays.includes(d)).map(day => {
+                  const custom = prefDayTimes?.[day]
+                  const startVal = custom ? custom.start : prefStart
+                  const endVal = custom ? custom.end : prefEnd
+                  const updateDay = (field, val) => setPrefDayTimes(prev => {
+                    const cur = prev?.[day] || { start: prefStart, end: prefEnd }
+                    return { ...(prev || {}), [day]: { ...cur, [field]: Number(val) } }
+                  })
+                  const resetDay = () => setPrefDayTimes(prev => {
+                    const next = { ...(prev || {}) }
+                    delete next[day]
+                    return next
+                  })
+                  return (
+                    <div key={day} style={{
+                      display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderRadius: 10,
+                      background: custom ? T.greenSoft : T.bgAlt,
+                      border: `1px solid ${custom ? T.greenBorder : T.border}`,
+                    }}>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: custom ? 'var(--meadow-text)' : T.textMain, minWidth: 36 }}>{day.slice(0, 3)}</span>
+                      <select aria-label={`${day} start time`} value={startVal} onChange={e => updateDay('start', e.target.value)} style={{ flex: 1, padding: '5px 8px', borderRadius: 6, border: `1px solid ${T.border}`, fontSize: 11.5, fontWeight: 600, background: T.bg, color: T.textMain }}>
+                        {timeOptions.filter(h => h < endVal).map(h => <option key={h} value={h}>{fmtTime(h)}</option>)}
+                      </select>
+                      <span style={{ fontSize: 11, color: T.textLight }}>–</span>
+                      <select aria-label={`${day} end time`} value={endVal} onChange={e => updateDay('end', e.target.value)} style={{ flex: 1, padding: '5px 8px', borderRadius: 6, border: `1px solid ${T.border}`, fontSize: 11.5, fontWeight: 600, background: T.bg, color: T.textMain }}>
+                        {timeOptions.filter(h => h > startVal).map(h => <option key={h} value={h}>{fmtTime(h)}</option>)}
+                      </select>
+                      {custom && (
+                        <button type="button" onClick={resetDay} title="Use default hours" style={{ padding: '2px 6px', borderRadius: 6, border: 'none', background: 'transparent', color: T.textMuted, fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>×</button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {prefError && (
             <div style={{ margin: '0 24px 20px', padding: '10px 14px', borderRadius: 8, background: T.dangerSoft, border: '1px solid #FECACA', display: 'flex', gap: 8, alignItems: 'center' }}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={T.danger} strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/></svg>
@@ -771,9 +971,9 @@ export default function FacultyProfilePage() {
           <div className="fp-cred-grid fp-card-body" style={{ padding: '24px 20px', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '20px 24px', alignItems: 'start' }}>
             <FormField label="Login Email" hint={form.email ? 'Change the email used to sign in' : 'Required — will be used as login'}>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                <input type="text" value={credEmail} onChange={e => setCredEmail(e.target.value)} autoComplete="off" style={{ ...inputStyle, paddingRight: !credEmail.includes('@') && credEmail.length > 0 ? 170 : 14 }} />
+                <input type="text" value={credEmail} onChange={e => setCredEmail(e.target.value)} autoComplete="off" style={{ ...inputStyle, paddingRight: !credEmail.includes('@') && credEmail.length > 0 ? 148 : 14 }} />
                 {!credEmail.includes('@') && credEmail.length > 0 && (
-                  <span style={{ position: 'absolute', right: 14, color: '#9CA3AF', fontSize: 13, pointerEvents: 'none' }}>
+                  <span style={{ position: 'absolute', right: 12, color: '#9CA3AF', fontSize: 11.5, pointerEvents: 'none' }}>
                     @gordoncollege.edu.ph
                   </span>
                 )}
@@ -818,12 +1018,32 @@ export default function FacultyProfilePage() {
         </div>
       )}
 
+      {facultyId && (
+        <ActivityHistoryModal
+          isOpen={showHistoryModal}
+          onClose={() => setShowHistoryModal(false)}
+          role="faculty"
+          targetUid={facultyId}
+          limit={50}
+          title="Profile Change History"
+          subtitle="See when and who updated your academic rank, profile, specializations, deloading, or availability preferences."
+          emptyMessage="No changes recorded yet."
+        />
+      )}
+
       {showSpecModal && (
-        <SpecializationModal specializations={specs} onSave={handleSaveSpecs} onClose={() => setShowSpecModal(false)} isSaving={specSaving} />
+        <SpecializationModal specializations={specs} facultyId={facultyId} facultyName={form.name} onSave={handleSaveSpecs} onClose={() => setShowSpecModal(false)} isSaving={specSaving} />
       )}
 
       {pendingLeaveAction && (
         <UnsavedChangesModal subject="your profile" onConfirm={confirmLeave} onCancel={cancelLeave} />
+      )}
+      {photoPreviewOpen && (
+        <PhotoLightbox
+          src={photoDataUrl}
+          name={form.name || `${form.firstName} ${form.lastName}`.trim()}
+          onClose={() => setPhotoPreviewOpen(false)}
+        />
       )}
     </div>
   )

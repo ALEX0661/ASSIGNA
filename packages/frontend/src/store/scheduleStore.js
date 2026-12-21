@@ -30,22 +30,37 @@ export const useScheduleStore = create((set) => ({
 export const useSolverStore = create((set) => ({
   processId: null,
   progress:  0,
+  phaseIndex: 0,     // 1-based phase number from backend (0 = preparing)
+  totalPhases: 7,
+  phaseName: null,   // dynamically reported phase name from backend
+  phaseKey:  null,   // e.g. 'MAJORS_Y4' | 'FACULTY' | 'REPAIR'
+  phaseDetail: null, // live sub-step description from backend
   status:    'idle',   // idle | running | complete | failed
   label:     null,     // name of the schedule currently solving — shown in the floating pill
   originalName: null,  // the name that was being generated when solve started — preserved during navigation
   dismissed: false,    // whether the complete pill has been dismissed by user
   error:     null,     // backend error message/diagnostic when status is 'failed'
+  loadPlanReport: null, // optional fulfillment report when assignment_strategy === 'load_first'
+  pendingApproval: null, // active relaxation approval prompt while solver is paused
   setProcessId: (id)   => set({ processId: id }),
   setProgress:  (p)    => set({ progress: p }),
+  setPhaseName: (n)    => set({ phaseName: n }),
+  setPhaseInfo: ({ phase, totalPhases, phaseName, phaseKey, detail }) => set((state) => ({
+    phaseIndex: typeof phase === 'number' ? phase : state.phaseIndex,
+    totalPhases: typeof totalPhases === 'number' ? totalPhases : state.totalPhases,
+    phaseName: phaseName ?? state.phaseName,
+    phaseKey: phaseKey !== undefined ? phaseKey : state.phaseKey,
+    phaseDetail: detail !== undefined ? detail : state.phaseDetail,
+  })),
   setStatus:    (s)    => set({ status: s }),
   setLabel:     (l)    => set({ label: l }),
   setOriginalName: (name) => set({ originalName: name }),
   setDismissed: (dismissed) => set({ dismissed }),
   setError:     (error) => set({ error }),
-  reset:        ()     => set({ processId: null, progress: 0, status: 'idle', label: null, originalName: null, dismissed: false, error: null }),
-  // Cancel stops the frontend polling and resets state. The backend task
-  // finishes on its own but the result is simply never used.
-  cancelSolve: ()      => set({ processId: null, progress: 0, status: 'idle', label: null, originalName: null, dismissed: false, error: null }),
+  setLoadPlanReport: (loadPlanReport) => set({ loadPlanReport }),
+  setPendingApproval: (pendingApproval) => set({ pendingApproval }),
+  reset:        ()     => set({ processId: null, progress: 0, phaseIndex: 0, totalPhases: 7, phaseName: null, phaseKey: null, phaseDetail: null, status: 'idle', label: null, originalName: null, dismissed: false, error: null, loadPlanReport: null, pendingApproval: null }),
+  cancelSolve: ()      => set({ processId: null, progress: 0, phaseIndex: 0, totalPhases: 7, phaseName: null, phaseKey: null, phaseDetail: null, status: 'idle', label: null, originalName: null, dismissed: false, error: null, loadPlanReport: null, pendingApproval: null }),
 }))
 
 /**

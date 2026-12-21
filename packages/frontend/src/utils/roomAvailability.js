@@ -9,7 +9,7 @@
  * active program/year/faculty/etc. filters. Filters narrow what's
  * *shown*; they should never change what actually counts as "free".
  */
-import { isOnlineRoom, parsePeriodRange, minutesToTimeLabel, DAY_START_HOUR, DAY_END_HOUR } from '../components/ScheduleView/svHelpers'
+import { isOnlineRoom, parsePeriodRange, minutesToTimeLabel, DAY_START_HOUR, DAY_END_HOUR } from '../components/schedule-view/svHelpers'
 
 /**
  * @param {object[]} allEvents   – full unfiltered event list

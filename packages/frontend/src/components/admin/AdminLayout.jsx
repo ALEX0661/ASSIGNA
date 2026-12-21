@@ -1,10 +1,14 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../../hooks/useAuth'
-import icon1Img from '../../assets/ASSIGNAV1.png'
-import UnsavedChangesModal from '../UnsavedChangesModal' // adjust path to match your project structure
+import { useDepartment } from '../../hooks/useDepartment'
+import { useUserPhoto } from '../../hooks/useUserPhoto'
+import { useThemeLogo } from '../../hooks/useThemeLogo'
+import UnsavedChangesModal from '../common/UnsavedChangesModal' // adjust path to match your project structure
 import { getUnsavedFlag } from '../../utils/unsavedChangesRegistry' // adjust path to match your project structure
 import { maskEmail } from '../../utils/demoMode'
+import { DeanNotificationBell, DeanWelcomeWizard } from './DeanOnboardingAndNotifs'
+import FaqModal from '../common/FaqModal'
 
 const NAV_SECTIONS = [
   {
@@ -12,6 +16,8 @@ const NAV_SECTIONS = [
     links: [
       { to: '/dashboard', label: 'Dashboard',
         icon: <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg> },
+      { to: '/dashboard/activity', label: 'Activity Log',
+        icon: <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> },
     ],
   },
   {
@@ -82,6 +88,39 @@ export default function AdminLayout() {
   )
   const currentPageLabel = activeLink?.label ?? 'Dashboard'
   const [showLogoutModal, setShowLogoutModal] = useState(false)
+  const [showWelcomeWizard, setShowWelcomeWizard] = useState(false)
+  const [showFaq, setShowFaq] = useState(false)
+  const { department } = useDepartment()
+  const userPhoto = useUserPhoto(user)
+  const themeLogo = useThemeLogo()
+  const welcomeKey = `assigna_dean_welcome_v1_${user?.uid || 'default'}`
+  useEffect(() => {
+    if (!user?.uid) return
+    try {
+      if (!localStorage.getItem(welcomeKey)) {
+        window.__ASSIGNA_WELCOME_WIZARD_OPEN = true
+        setShowWelcomeWizard(true)
+      }
+    } catch {}
+  }, [welcomeKey, user?.uid])
+  useEffect(() => {
+    window.__ASSIGNA_WELCOME_WIZARD_OPEN = showWelcomeWizard
+    if (!showWelcomeWizard) {
+      window.dispatchEvent(new Event('assigna-welcome-closed'))
+    }
+    return () => {
+      if (showWelcomeWizard) {
+        window.__ASSIGNA_WELCOME_WIZARD_OPEN = false
+        window.dispatchEvent(new Event('assigna-welcome-closed'))
+      }
+    }
+  }, [showWelcomeWizard])
+  const handleCloseWelcome = useCallback(() => {
+    window.__ASSIGNA_WELCOME_WIZARD_OPEN = false
+    setShowWelcomeWizard(false)
+    try { localStorage.setItem(welcomeKey, '1') } catch {}
+    window.dispatchEvent(new Event('assigna-welcome-closed'))
+  }, [welcomeKey])
   // If the page currently mounted under this layout has unsaved work
   // (tracked via useUnsavedChangesGuard), warn about losing it before
   // even offering the normal "confirm logout" step.
@@ -113,6 +152,19 @@ export default function AdminLayout() {
     return () => window.removeEventListener('start-tour', handleTourStart)
   }, [isMobile])
 
+  useEffect(() => {
+    if (isMobile) setCollapsed(true)
+  }, [location.pathname, isMobile])
+
+  useEffect(() => {
+    if (!isMobile || collapsed) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setCollapsed(true)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isMobile, collapsed])
+
   const [now, setNow] = useState(new Date())
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000)
@@ -121,23 +173,24 @@ export default function AdminLayout() {
   const timeStr = now.toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })
   const dateStr = now.toLocaleDateString([], { weekday:'short', month:'short', day:'numeric' })
 
-  async function handleLogout() { await logout(); navigate('/login') }
+  async function handleLogout() { await logout(); navigate('/login/dean') }
 
   const initials = user?.email ? maskEmail(user.email).slice(0, 2).toUpperCase() : 'AD'
   const sidebarWidth = collapsed ? 58 : 220
 
   return (
-    <div style={{ display:'flex', minHeight:'100vh', fontFamily:"'Inter',sans-serif" }}>
+    <div style={{ display:'flex', minHeight:'100dvh', fontFamily:"'Inter',sans-serif" }}>
 
       {/* ── Sidebar ── */}
       <aside style={{
-        width: isMobile ? 240 : sidebarWidth,
-        background: 'linear-gradient(180deg, var(--meadow-mid) 0%, var(--meadow-deep) 100%)',
+        width: isMobile ? 248 : sidebarWidth,
+        background: 'var(--sb-bg)',
         display:'flex', flexDirection:'column', flexShrink:0,
-        boxShadow:'4px 0 20px rgba(10,40,20,0.22)', zIndex:100,
-        position: isMobile ? 'fixed' : 'sticky', top:0, left:0, height:'100vh', overflow:'visible',
+        boxShadow:'4px 0 20px rgba(15,23,42,0.22)', zIndex:110,
+        position: isMobile ? 'fixed' : 'sticky', top:0, left:0, height:'100dvh', overflow:'visible',
+        paddingBottom: isMobile ? 'env(safe-area-inset-bottom, 0px)' : 0,
         transition:'transform 0.25s cubic-bezier(0.4,0,0.2,1), width 0.25s cubic-bezier(0.4,0,0.2,1)',
-          transform: isMobile ? (collapsed ? 'translateX(-100%)' : 'translateX(0)') : 'none',
+        transform: isMobile ? (collapsed ? 'translateX(-100%)' : 'translateX(0)') : 'none',
       }}>
 
         {/* subtle texture */}
@@ -163,11 +216,22 @@ export default function AdminLayout() {
 
           {/* Logo */}
           <div className="sidebar-logo-area" style={{ justifyContent: collapsed ? 'center' : 'flex-start' }}>
-            <img src={icon1Img} alt="Assigna" className="sidebar-logo-img" />
+            <span className="sidebar-logo-wrap">
+              <img src={themeLogo} alt="Assigna" className="sidebar-logo-img no-theme-filter" />
+            </span>
             {!collapsed && (
-              <div>
-                <span className="sidebar-logo-name">Assigna</span>
-                <span className="sidebar-logo-sub">Academic Scheduler</span>
+              <div style={{ minWidth: 0 }}>
+                <span className="sidebar-logo-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  Assigna
+                  {(department?.displayCode || department?.code) && (
+                    <span style={{ fontSize: 9.5, fontWeight: 800, padding: '1px 6px', borderRadius: 5, background: 'var(--sb-badge-bg, rgba(255,255,255,0.16))', color: 'var(--sb-badge-text, inherit)', letterSpacing: '0.05em' }}>
+                      {department.displayCode || department.code}
+                    </span>
+                  )}
+                </span>
+                <span className="sidebar-logo-sub" title={department?.name || 'Academic Scheduler'}>
+                  {department?.name || 'Academic Scheduler'}
+                </span>
               </div>
             )}
           </div>
@@ -196,7 +260,11 @@ export default function AdminLayout() {
 
           {/* User row */}
           <div className="sidebar-user" style={{ justifyContent: collapsed ? 'center' : 'flex-start' }}>
-            <div className="sidebar-avatar">{initials}</div>
+            <div className="sidebar-avatar" style={userPhoto ? { padding: 0, overflow: 'hidden' } : undefined}>
+              {userPhoto ? (
+                <img src={userPhoto} alt={user?.displayName || user?.email || 'Profile'} className="no-theme-filter" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+              ) : initials}
+            </div>
             {!collapsed && (
               <>
                 <div style={{ flex:1, minWidth:0 }}>
@@ -219,27 +287,29 @@ export default function AdminLayout() {
       {isMobile && !collapsed && (
         <div 
           onClick={() => setCollapsed(true)}
-          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 90, backdropFilter: 'blur(2px)' }} 
+          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 105, backdropFilter: 'blur(2px)' }} 
         />
       )}
 
       {/* ── Right panel ── */}
-      <div style={{ flex:1, minWidth:0, display:'flex', flexDirection:'column', height:'100vh', background:'var(--bg)', overflow:'hidden', marginLeft: 0 }}>
+      <div style={{ flex:1, minWidth:0, display:'flex', flexDirection:'column', height:'100dvh', background:'var(--bg)', overflow:'hidden', marginLeft: 0 }}>
         <header className="topbar" style={{ position: 'relative' }}>
           <div className="topbar-left" style={{ display: 'flex', alignItems: 'center', gap: 24, minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
               {isMobile && (
               <button
+                className="topbar-menu-btn"
                 onClick={() => setCollapsed(false)}
+                aria-label="Open navigation menu"
                 style={{
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  background: "transparent", border: "none", cursor: "pointer",
-                  color: "var(--ink)", padding: "6px", marginRight: "4px",
-                  borderRadius: "8px"
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  background: 'transparent', border: 'none', cursor: 'pointer',
+                  color: 'var(--ink)', padding: '6px', marginRight: '2px',
+                  borderRadius: '8px', flexShrink: 0,
                 }}
                 title="Open Menu"
               >
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <line x1="3" y1="12" x2="21" y2="12"></line>
                   <line x1="3" y1="6" x2="21" y2="6"></line>
                   <line x1="3" y1="18" x2="21" y2="18"></line>
@@ -252,29 +322,52 @@ export default function AdminLayout() {
               <button 
                 onClick={() => window.dispatchEvent(new Event('start-tour'))}
                 title="Page Tour / Help"
+                aria-label="Page Tour and Help"
                 style={{ 
                   display:'flex', alignItems:'center', justifyContent:'center', 
                   width: 24, height: 24, borderRadius: '50%', border: '1.5px solid var(--border)', 
                   background: 'var(--surface)', color: 'var(--muted)', cursor: 'pointer', transition: 'all .15s', flexShrink: 0,
                   fontSize: 13, fontWeight: 800, fontFamily: "'Inter',sans-serif", padding: 0, lineHeight: 1
                 }}
-                onMouseEnter={e => { e.currentTarget.style.background = 'var(--meadowSoft)'; e.currentTarget.style.color = 'var(--meadowDeep)' }}
-                onMouseLeave={e => { e.currentTarget.style.background = 'var(--hover)'; e.currentTarget.style.color = 'var(--muted)' }}
+                onMouseEnter={e => { e.currentTarget.style.background = 'var(--meadow-soft)'; e.currentTarget.style.color = 'var(--meadow-text)' }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'var(--surface)'; e.currentTarget.style.color = 'var(--muted)' }}
               >
                 ?
               </button>
             </div>
             <span className="topbar-badge" style={{ display:'inline-flex', alignItems:'center', gap:5, padding:'3px 10px', borderRadius:99, background:'var(--hover)', border:'1px solid var(--border)', fontSize:10.5, fontWeight:700, color:'var(--muted)', letterSpacing:'.3px' }}>
-              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               Dean
             </span>
           </div>
 
           {/* TELEPORT DESTINATION: Absolutely centered in the middle of the header */}
-          <div id="header-stepper-portal" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)' }}></div>
+          <div id="header-stepper-portal" className="topbar-stepper-hide-mobile" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)' }}></div>
 
           <div style={{ flex:1 }} />
-          <div style={{ display:'flex', alignItems:'center', gap:16, marginLeft: 16 }}>
+          <div style={{ display:'flex', alignItems:'center', gap: isMobile ? 8 : 12, marginLeft: isMobile ? 8 : 16 }}>
+            <button
+              type="button"
+              onClick={() => setShowFaq(true)}
+              title="Frequently Asked Questions"
+              aria-label="Frequently Asked Questions"
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6,
+                padding: isMobile ? '7px 9px' : '6px 12px', borderRadius: 9,
+                border: '1.5px solid var(--meadow-border)',
+                background: 'var(--meadow-soft)', color: 'var(--meadow-text)',
+                fontSize: 12, fontWeight: 700, cursor: 'pointer', fontFamily: 'Inter,sans-serif',
+                whiteSpace: 'nowrap', transition: 'all 0.15s',
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+                <line x1="12" y1="17" x2="12.01" y2="17"/>
+              </svg>
+              {!isMobile && <span>FAQ</span>}
+            </button>
+            <DeanNotificationBell userUid={user?.uid} />
             <div className="topbar-time" style={{ display:'flex', flexDirection:'column', gap:1, textAlign:'right' }}>
               <span style={{ fontSize:11.5, fontWeight:700, color: 'var(--meadow-text)', fontVariantNumeric:'tabular-nums' }}>{timeStr}</span>
               <span style={{ fontSize:10.5, fontWeight:500, color:'var(--muted2)' }}>{dateStr}</span>
@@ -285,7 +378,7 @@ export default function AdminLayout() {
                 onMouseEnter={e => { e.currentTarget.style.background='rgba(239, 68, 68, 0.1)'; e.currentTarget.style.color='#EF4444'; }}
                 onMouseLeave={e => { e.currentTarget.style.background='var(--hover)'; e.currentTarget.style.color='var(--muted)'; }}
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                   <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
                   <polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>
                 </svg>
@@ -295,9 +388,66 @@ export default function AdminLayout() {
           </div>
         </header>
 
-        <main style={{ flex:1, minHeight: 0, overflowY:'auto', overflowX:'hidden', display:'flex', flexDirection:'column' }}>
+        <main className="app-main-scroll" style={{ flex:1, minHeight: 0, overflowY:'auto', overflowX:'hidden', display:'flex', flexDirection:'column' }}>
           <Outlet />
         </main>
+
+        {isMobile && (
+          <nav className="mobile-bottom-nav" aria-label="Primary navigation">
+            <NavLink to="/dashboard" end className={({ isActive }) => `mobile-bottom-nav-item${isActive ? ' active' : ''}`}>
+              <span className="mobile-bottom-nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+                  <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+                </svg>
+              </span>
+              <span className="mobile-bottom-nav-label">Home</span>
+            </NavLink>
+            <NavLink to="/dashboard/schedule" className={({ isActive }) => `mobile-bottom-nav-item${isActive ? ' active' : ''}`}>
+              <span className="mobile-bottom-nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+                  <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+                </svg>
+              </span>
+              <span className="mobile-bottom-nav-label">Schedules</span>
+            </NavLink>
+            <NavLink to="/dashboard/scheduler" className={({ isActive }) => `mobile-bottom-nav-item mobile-bottom-nav-center${isActive ? ' active' : ''}`}>
+              <span className="mobile-bottom-nav-fab" aria-hidden="true">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="4" width="18" height="17" rx="3"/>
+                  <line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/>
+                  <line x1="3" y1="9.5" x2="21" y2="9.5"/>
+                  <polyline points="12.5 12.5 10.5 15.5 13.5 15.5 11.5 18.5"/>
+                </svg>
+              </span>
+              <span className="mobile-bottom-nav-label">Scheduler</span>
+            </NavLink>
+            <NavLink to="/dashboard/faculty" className={({ isActive }) => `mobile-bottom-nav-item${isActive ? ' active' : ''}`}>
+              <span className="mobile-bottom-nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+                  <path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+                </svg>
+              </span>
+              <span className="mobile-bottom-nav-label">Faculty</span>
+            </NavLink>
+            <button
+              type="button"
+              className={`mobile-bottom-nav-item${!collapsed ? ' active' : ''}`}
+              onClick={() => setCollapsed(c => !c)}
+              aria-label="Open full navigation menu"
+              aria-expanded={!collapsed}
+            >
+              <span className="mobile-bottom-nav-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                  <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+                </svg>
+              </span>
+              <span className="mobile-bottom-nav-label">More</span>
+            </button>
+          </nav>
+        )}
       </div>
 
       {showLogoutModal && (
@@ -310,6 +460,14 @@ export default function AdminLayout() {
           onCancel={() => setUnsavedWarning(false)}
         />
       )}
+
+      <DeanWelcomeWizard open={showWelcomeWizard} onClose={handleCloseWelcome} />
+      <FaqModal
+        open={showFaq}
+        onClose={() => setShowFaq(false)}
+        role="dean"
+        onReplayGuide={() => setShowWelcomeWizard(true)}
+      />
     </div>
   )
 }

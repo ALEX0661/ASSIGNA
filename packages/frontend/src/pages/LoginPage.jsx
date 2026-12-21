@@ -1,10 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
 import { signInWithEmailAndPassword } from 'firebase/auth'
 import { auth } from '../services/firebase'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Navigate, Link } from 'react-router-dom'
+import { useAuth } from '../hooks/useAuth'
 import logoImg      from '../assets/ASSIGNAV2.png'
 import icon1Img     from '../assets/ASSIGNAV1.png'
 import buildingImg  from '../assets/gordon college building.png'
+import LegalModal   from '../components/common/LegalModal'
 
 /* ─── styles ────────────────────────────────────────────────────────────────── */
 {
@@ -38,7 +40,7 @@ import buildingImg  from '../assets/gordon college building.png'
       --danger:      #C0392B;
       --danger-bg:   #FDF1EF;
       --danger-line: #F3C8C0;
-      min-height: 100vh; height: 100vh;
+      min-height: 100dvh; height: 100dvh;
       display: flex; font-family: 'Inter', sans-serif;
       color: var(--ink); overflow: hidden;
       position: relative;
@@ -101,7 +103,12 @@ import buildingImg  from '../assets/gordon college building.png'
       100% { transform: translateY(-1200px) rotate(360deg); opacity: 0; }
     }
 
-    @media (max-width: 900px) { .login-panel { display: none; } }
+    @media (max-width: 900px) {
+      .login-panel { display: none; }
+      .login-root { height: 100dvh; min-height: 100dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+      .login-form-side { min-height: 100dvh; padding: 20px 14px; overflow-y: visible; }
+      .login-card { margin: auto; }
+    }
 
     .panel-inner {
       flex: 1; display: flex; flex-direction: column;
@@ -228,63 +235,62 @@ import buildingImg  from '../assets/gordon college building.png'
 
     .login-card {
       width: 100%; max-width: 340px;
-      background: #fff; border-radius: 16px;
-      padding: 28px;
-      box-shadow: 0 12px 40px rgba(0,0,0,0.06), 0 2px 10px rgba(0,0,0,0.02);
-      border: 1px solid rgba(0,0,0,0.04);
+      background: #fff; border-radius: 14px;
+      padding: 24px 24px 20px;
+      box-shadow: 0 10px 30px rgba(10,46,28,0.07), 0 1px 4px rgba(10,46,28,0.04);
+      border: 1px solid #E2EAE5;
       position: relative; z-index: 1;
     }
     @media (prefers-reduced-motion: reduce) { .login-card { animation: none; } }
-    .card-logo-wrap { display: flex; justify-content: center; margin-bottom: 14px; }
-    .card-logo-wrap img { width: 72px; height: auto; object-fit: contain; }
-    .card-heading { margin-bottom: 20px; text-align: center; }
+    .card-logo-wrap { display: flex; justify-content: center; margin-bottom: 10px; }
+    .card-logo-wrap img { width: 44px; height: auto; object-fit: contain; }
+    .card-heading { margin-bottom: 16px; text-align: center; }
+    .portal-eyebrow {
+      font-size: 9.5px; font-weight: 700; letter-spacing: 0.12em;
+      text-transform: uppercase; color: var(--meadow);
+      margin-bottom: 4px;
+    }
     .card-heading h1 {
       font-family: 'Sora', sans-serif;
-      font-size: 20px; font-weight: 800; color: var(--ink);
-      letter-spacing: -.5px; margin-bottom: 4px;
+      font-size: 18.5px; font-weight: 800; color: var(--ink);
+      letter-spacing: -.4px; margin-bottom: 4px;
     }
-    .card-heading p { font-size: 10.5px; color: var(--slate); font-weight: 500; }
+    .card-heading p { font-size: 11px; color: var(--slate); font-weight: 450; line-height: 1.45; max-width: 260px; margin: 0 auto; }
 
-    .role-selector-wrap { margin-bottom: 4px; }
-    .role-selector {
-      display: flex; gap: 4px; padding: 4px;
-      background: #F3F8F4; border-radius: 9px;
+    .portal-switch-row {
+      margin-top: 14px; padding-top: 11px;
+      border-top: 1px solid #EBF1ED;
+      display: flex; align-items: center; justify-content: center;
+      flex-wrap: wrap; gap: 5px;
+      font-size: 10.5px; color: var(--slate);
     }
-    .role-option {
-      flex: 1; padding: 8px 6px; border-radius: 6px;
-      background: transparent; border: none;
-      font-family: 'Inter', sans-serif; font-size: 10.5px; font-weight: 600;
-      color: var(--slate); cursor: pointer; transition: all 0.2s ease;
-      display: flex; align-items: center; justify-content: center; gap: 5px;
+    .portal-switch-link {
+      color: var(--meadow-deep); font-weight: 600;
+      text-decoration: none; transition: color 0.15s;
     }
-    .role-option svg { width: 12px; height: 12px; flex-shrink: 0; }
-    .role-option:hover:not(.role-option-active) { background: rgba(21,128,61,0.06); color: var(--ink); }
-    .role-option:focus-visible { outline: 2px solid var(--meadow); outline-offset: 2px; }
-    .role-option-active {
-      background: var(--meadow);
-      color: #fff; box-shadow: 0 4px 12px rgba(21,128,61,0.25);
+    .portal-switch-link:hover {
+      color: var(--meadow); text-decoration: underline;
     }
-    .role-option-active:hover { filter: brightness(1.1); }
 
-    .login-label { font-size: 10px; font-weight: 600; color: var(--ink); display: block; margin-bottom: 4px; }
+    .login-label { font-size: 10.5px; font-weight: 600; color: var(--ink); display: block; margin-bottom: 4px; }
     .login-field { position: relative; }
     .login-field-icon {
-      position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+      position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
       color: var(--slate-soft); pointer-events: none; display: flex; align-items: center;
       transition: color 0.15s;
     }
     .login-input {
-      width: 100%; padding: 10px 12px 10px 34px;
+      width: 100%; padding: 9px 11px 9px 33px;
       border-radius: 8px; border: 1px solid var(--line);
       font-family: 'Inter', sans-serif; font-size: 12px; color: var(--ink);
       background: #FBFDFC; outline: none;
-      transition: border-color 0.15s, box-shadow 0.15s;
+      transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
     }
-    .login-input:focus { border-color: var(--meadow); box-shadow: 0 0 0 3px rgba(21,128,61,0.13); background: #fff; }
+    .login-input:focus { border-color: var(--meadow); box-shadow: 0 0 0 3px rgba(21,128,61,0.12); background: #fff; }
     .login-field:focus-within .login-field-icon { color: var(--meadow-deep); }
-    .login-input::placeholder { color: #A9BDB1; }
+    .login-input::placeholder { color: #9BB0A4; }
     .pw-toggle {
-      position: absolute; right: 11px; top: 50%; transform: translateY(-50%);
+      position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
       background: none; border: none; cursor: pointer;
       color: var(--slate-soft); display: flex; align-items: center; padding: 3px;
       transition: color 0.15s;
@@ -292,38 +298,34 @@ import buildingImg  from '../assets/gordon college building.png'
     .pw-toggle:hover { color: var(--meadow-deep); }
 
     .login-btn {
-      width: 100%; padding: 11.5px; border-radius: 8px; border: none;
+      width: 100%; padding: 10px; border-radius: 8px; border: none;
       background: var(--meadow);
       color: #fff; font-family: 'Inter', sans-serif;
-      font-size: 13.5px; font-weight: 600; cursor: pointer;
-      display: flex; align-items: center; justify-content: center; gap: 8px;
-      transition: transform 0.12s, box-shadow 0.15s, filter 0.15s;
-      letter-spacing: .2px;
+      font-size: 12.5px; font-weight: 600; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 7px;
+      transition: background 0.15s, box-shadow 0.15s, transform 0.12s;
+      letter-spacing: .15px;
     }
     .login-btn:hover:not(:disabled) {
-      filter: brightness(1.1);
-      transform: translateY(-1px); box-shadow: 0 6px 20px rgba(21,128,61,0.35);
+      background: var(--meadow-deep);
+      transform: translateY(-1px); box-shadow: 0 6px 16px rgba(15,92,44,0.24);
     }
     .login-btn:active:not(:disabled) { transform: translateY(0); }
     .login-btn:disabled { opacity: .6; cursor: default; box-shadow: none; }
 
     .divider-or {
-      display: flex; align-items: center; gap: 8px;
-      margin: 12px 0 8px; color: var(--slate-soft);
-      font-size: 9px; font-weight: 700; letter-spacing: .5px;
+      display: flex; align-items: center; gap: 10px;
+      margin: 20px 0 12px; color: var(--slate-soft);
+      font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
     }
     .divider-or::before, .divider-or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
 
-    .forgot-btn {
-      width: 100%; padding: 8px; border-radius: 8px;
-      border: 1.5px solid var(--line); background: var(--mist);
-      color: var(--ink); font-family: 'Inter', sans-serif;
-      font-size: 11.5px; font-weight: 600; cursor: pointer;
-      display: flex; align-items: center; justify-content: center; gap: 7px;
-      transition: background 0.15s, border-color 0.15s;
+    .legal-link {
+      background: none; border: none; padding: 0;
+      color: var(--meadow-deep); font-weight: 600; cursor: pointer;
+      font-size: 11px; text-decoration: none; transition: color 0.15s;
     }
-    .forgot-btn:hover { background: rgba(21,128,61,0.06); border-color: var(--meadow); }
-    .forgot-btn svg { color: var(--meadow-deep); flex-shrink: 0; }
+    .legal-link:hover { color: var(--meadow); text-decoration: underline; }
 
     .login-error {
       display: flex; align-items: center; gap: 8px;
@@ -421,15 +423,106 @@ function ScheduleCard() {
   )
 }
 
+/* ─── Portal Configs ────────────────────────────────────────────────────────── */
+const PORTAL_META = {
+  faculty: {
+    id: 'faculty',
+    badge: 'Faculty Portal',
+    title: 'Welcome back',
+    subtitle: 'Sign in to view your teaching schedule, load, and availability.',
+    switchPrompt: 'Switch Portal',
+    path: '/login/faculty',
+    others: [
+      { id: 'coordinator', label: 'Program Chair', path: '/login/chair' },
+      { id: 'admin',       label: 'Dean',          path: '/login/dean' },
+    ],
+  },
+  coordinator: {
+    id: 'coordinator',
+    badge: 'Program Chair Portal',
+    title: 'Welcome back',
+    subtitle: 'Sign in to manage courses, rooms, and your scheduling queue.',
+    switchPrompt: 'Switch Portal',
+    path: '/login/chair',
+    others: [
+      { id: 'faculty', label: 'Faculty', path: '/login/faculty' },
+      { id: 'admin',   label: 'Dean',    path: '/login/dean' },
+    ],
+  },
+  admin: {
+    id: 'admin',
+    badge: 'Dean Portal',
+    title: 'Welcome back',
+    subtitle: 'Sign in to oversee department schedules, approvals, and workloads.',
+    switchPrompt: 'Switch Portal',
+    path: '/login/dean',
+    others: [
+      { id: 'faculty',     label: 'Faculty',       path: '/login/faculty' },
+      { id: 'coordinator', label: 'Program Chair', path: '/login/chair' },
+      { id: 'super_admin', label: 'System Admin',  path: '/login/super-admin' },
+    ],
+  },
+  super_admin: {
+    id: 'super_admin',
+    badge: 'System Administration',
+    title: 'System Admin Sign In',
+    subtitle: 'Manage all college departments, programs, and Dean accounts.',
+    switchPrompt: 'Switch Portal',
+    path: '/login/super-admin',
+    others: [
+      { id: 'admin',   label: 'Dean',    path: '/login/dean' },
+      { id: 'faculty', label: 'Faculty', path: '/login/faculty' },
+    ],
+  },
+}
+
+const PORTAL_ICONS = {
+  admin: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+      <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+    </svg>
+  ),
+  coordinator: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+      <path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+    </svg>
+  ),
+  faculty: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+      <path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>
+    </svg>
+  ),
+}
+
 /* ─── Main LoginPage ─────────────────────────────────────────────────────────── */
-export default function LoginPage() {
+export default function LoginPage({ portal = 'faculty' }) {
+  const activePortal = PORTAL_META[portal] || PORTAL_META.faculty
+  const selectedRole = activePortal.id
   const [email,        setEmail]        = useState('')
   const [password,     setPassword]     = useState('')
-  const [selectedRole, setSelectedRole] = useState('faculty')
   const [showPw,       setShowPw]       = useState(false)
   const [error,        setError]        = useState('')
   const [loading,      setLoading]      = useState(false)
+  const [legalType,    setLegalType]    = useState(null)
   const navigate = useNavigate()
+  const { user: authUser, role: authRole, isSuperAdmin: authIsSuperAdmin, isAdmin: authIsAdmin, isFaculty: authIsFaculty, isCoordinator: authIsCoordinator, loading: authLoading } = useAuth()
+
+  useEffect(() => {
+    setError('')
+  }, [portal])
+
+  if (!loading && !authLoading && authUser && (authRole || authIsSuperAdmin || authIsAdmin || authIsFaculty)) {
+    const savedPortal = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('assigna_portal_role') : null
+    if (savedPortal === 'super_admin' && authIsSuperAdmin) return <Navigate to="/super-admin" replace />
+    if (savedPortal === 'faculty' && authIsFaculty) return <Navigate to="/schedule" replace />
+    if (savedPortal === 'coordinator' && authIsFaculty && authIsCoordinator) return <Navigate to="/coordinator" replace />
+    if (savedPortal === 'admin' && authIsAdmin) return <Navigate to="/dashboard" replace />
+    if (authIsSuperAdmin) return <Navigate to="/super-admin" replace />
+    if (authIsAdmin) return <Navigate to="/dashboard" replace />
+    if (authIsFaculty && authIsCoordinator && savedPortal === 'coordinator') return <Navigate to="/coordinator" replace />
+    if (authIsFaculty) return <Navigate to="/schedule" replace />
+  }
 
   async function handleLogin(e) {
     e.preventDefault()
@@ -439,19 +532,30 @@ export default function LoginPage() {
     try {
       const finalEmail = email.includes('@') ? email.trim() : email.trim() + '@gordoncollege.edu.ph'
       const result = await signInWithEmailAndPassword(auth, finalEmail, password)
-      const token  = await result.user.getIdTokenResult()
-      const userRole      = token.claims.role
-      const isCoordinator = token.claims.isCoordinator || false
+      const token  = await result.user.getIdTokenResult(true)
+      const claims        = token.claims || {}
+      const userRole      = claims.role
+      const isSuperAdmin  = Boolean(claims.isSuperAdmin) || userRole === 'super_admin'
+      const isAdmin       = Boolean(claims.isAdmin) || userRole === 'admin'
+      const isFaculty     = 'isFaculty' in claims ? Boolean(claims.isFaculty) : (userRole === 'faculty' || userRole === 'admin')
+      const isCoordinator = Boolean(claims.isCoordinator)
 
-      if (selectedRole === 'admin') {
-        if (userRole !== 'admin') { setError('This account is not registered as a Dean.'); await auth.signOut(); setLoading(false); return }
-        navigate('/dashboard')
+      if (selectedRole === 'super_admin') {
+        if (!isSuperAdmin) { setError('This account does not have System Admin access.'); await auth.signOut(); setLoading(false); return }
+        try { sessionStorage.setItem('assigna_portal_role', 'super_admin') } catch {}
+        navigate('/super-admin', { replace: true })
+      } else if (selectedRole === 'admin') {
+        if (!isAdmin) { setError('This account is not registered as a Dean.'); await auth.signOut(); setLoading(false); return }
+        try { sessionStorage.setItem('assigna_portal_role', 'admin') } catch {}
+        navigate('/dashboard', { replace: true })
       } else if (selectedRole === 'coordinator') {
-        if (userRole !== 'faculty' || !isCoordinator) { setError('Your account does not have coordinator access.'); await auth.signOut(); setLoading(false); return }
-        navigate('/coordinator')
+        if (!isFaculty || !isCoordinator) { setError('Your account does not have Program Chair access.'); await auth.signOut(); setLoading(false); return }
+        try { sessionStorage.setItem('assigna_portal_role', 'coordinator') } catch {}
+        navigate('/coordinator', { replace: true })
       } else if (selectedRole === 'faculty') {
-        if (userRole !== 'faculty') { setError('Your account is not registered as Faculty.'); await auth.signOut(); setLoading(false); return }
-        navigate('/schedule')
+        if (!isFaculty) { setError('Your account is not registered as Faculty.'); await auth.signOut(); setLoading(false); return }
+        try { sessionStorage.setItem('assigna_portal_role', 'faculty') } catch {}
+        navigate('/schedule', { replace: true })
       } else {
         setError('Your account has no role assigned. Contact the dean.')
         await auth.signOut()
@@ -474,15 +578,6 @@ export default function LoginPage() {
       setLoading(false)
     }
   }
-
-  const ROLES = [
-    { id: 'admin',       label: 'Dean',
-      icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg> },
-    { id: 'coordinator', label: 'Coordinator',
-      icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg> },
-    { id: 'faculty',     label: 'Faculty',
-      icon: <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg> },
-  ]
 
   return (
     <div className="login-root">
@@ -542,28 +637,12 @@ export default function LoginPage() {
           </div>
 
           <div className="card-heading">
-            <h1>Welcome back</h1>
-            <p>Sign in to manage your schedules and faculty workloads.</p>
+            <div className="portal-eyebrow">{activePortal.badge}</div>
+            <h1>{activePortal.title}</h1>
+            <p>{activePortal.subtitle}</p>
           </div>
 
           <form onSubmit={handleLogin} style={{ display:'flex', flexDirection:'column', gap:14 }}>
-
-            <div className="role-selector-wrap">
-
-              <div className="role-selector">
-                {ROLES.map(r => (
-                  <button
-                    key={r.id} type="button"
-                    className={`role-option${selectedRole === r.id ? ' role-option-active' : ''}`}
-                    onClick={() => setSelectedRole(r.id)}
-                    aria-pressed={selectedRole === r.id}
-                    disabled={loading}
-                  >
-                    {r.icon}{r.label}
-                  </button>
-                ))}
-              </div>
-            </div>
 
             <div>
               <label className="login-label">Email address</label>
@@ -644,16 +723,28 @@ export default function LoginPage() {
 
           </form>
 
+          <div className="portal-switch-row">
+            <span>Not {activePortal.id === 'super_admin' ? 'System Admin' : activePortal.id === 'admin' ? 'a Dean' : activePortal.id === 'coordinator' ? 'a Program Chair' : 'Faculty'}?</span>
+            {activePortal.others.map((other, idx) => (
+              <span key={other.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {idx > 0 && <span style={{ color: 'var(--slate-soft)' }} aria-hidden="true">·</span>}
+                <Link to={other.path} className="portal-switch-link">{other.label}</Link>
+              </span>
+            ))}
+          </div>
 
-
-          <p style={{ marginTop:20, fontSize:9.5, color:'var(--slate-soft)', textAlign:'center', lineHeight:1.5, fontWeight:500 }}>
-            Contact your department administrator.
-          </p>
-          <p style={{ marginTop:2, fontSize:9, color:'var(--slate-soft)', textAlign:'center', lineHeight:1.5, fontWeight:500 }}>
-            Access is restricted to registered faculty and administrators.
-          </p>
+          <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7, fontSize: 10, color: 'var(--slate-soft)' }}>
+            <button type="button" className="legal-link" style={{ fontSize: 10 }} onClick={() => setLegalType('terms')}>
+              Terms &amp; Conditions
+            </button>
+            <span aria-hidden="true">·</span>
+            <button type="button" className="legal-link" style={{ fontSize: 10 }} onClick={() => setLegalType('privacy')}>
+              Data Privacy Policy
+            </button>
+          </div>
         </div>
       </div>
+      <LegalModal type={legalType} onClose={() => setLegalType(null)} />
     </div>
   )
 }

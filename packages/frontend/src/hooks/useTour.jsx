@@ -48,6 +48,15 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
   // Per-step flag: true when the step's target is too tall to fit on screen
   // with a tooltip beside it. Those steps get placement: 'center'.
   const [tallSteps, setTallSteps] = useState({})
+  const [vw, setVw] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1024))
+
+  useEffect(() => {
+    if (!run || typeof window === 'undefined') return undefined
+    const handleResize = () => setVw(window.innerWidth)
+    handleResize()
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [run])
 
   const tryStart = useCallback(() => {
     if (activeTourId && activeTourId !== tourId) return false
@@ -102,6 +111,7 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
     if (!isReady || !user?.uid) return
     let cancelled = false
     let timer = null
+    let welcomeListener = null
 
     const checkTour = async () => {
       // Fast path: this page's tour was already finished or skipped in this browser.
@@ -127,12 +137,20 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
 
       if (cancelled) return
 
-      // Start once the lock is free AND the first step's target is on screen.
-      // Before, a single tryStart() ran after 1s: if another tour held the
-      // lock, or the target hadn't rendered yet, it silently gave up and the
-      // tour never auto-started for that user.
       const attemptStart = (triesLeft) => {
         if (cancelled || runRef.current) return
+        // Never overlap the first-login Welcome Wizard modal; wait until it closes.
+        if (window.__ASSIGNA_WELCOME_WIZARD_OPEN) {
+          if (!welcomeListener) {
+            welcomeListener = () => {
+              window.removeEventListener('assigna-welcome-closed', welcomeListener)
+              welcomeListener = null
+              if (!cancelled) timer = setTimeout(() => attemptStart(25), 400)
+            }
+            window.addEventListener('assigna-welcome-closed', welcomeListener)
+          }
+          return
+        }
         const list = stepsRef.current || []
         const first = list[0]?.target
         const targetReady = list.length > 0 &&
@@ -144,7 +162,13 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
     }
 
     checkTour()
-    return () => { cancelled = true; clearTimeout(timer) }
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      if (welcomeListener) {
+        window.removeEventListener('assigna-welcome-closed', welcomeListener)
+      }
+    }
   }, [tourId, isReady, tryStart, storageKey, user])
 
   // Listen for the shared header trigger. The event can target a specific
@@ -249,7 +273,10 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
   useEffect(() => {
     if (!run) return
 
-    const blockWheelOrTouch = (e) => { e.preventDefault() }
+    const blockWheelOrTouch = (e) => {
+      if (e.target?.closest?.('.react-joyride__tooltip, [data-test-id="tooltip"]')) return
+      e.preventDefault()
+    }
     const scrollKeys = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']
     // Skip preventDefault when focus is on an interactive element (e.g. the
     // tour's own Back/Next/Skip buttons) so Space/Enter still activates
@@ -298,6 +325,9 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
     [stepsKey, tallSteps]
   )
 
+  const isNarrow = vw < 480
+  const tooltipWidth = Math.min(340, Math.max(250, vw - 24))
+
   const TourElement = (
     <Joyride
       steps={stepsWithoutBeacon}
@@ -309,10 +339,10 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
       options={{
         arrowColor: 'var(--surface)',
         backgroundColor: 'var(--surface)',
-        overlayColor: 'rgba(14, 42, 32, 0.55)',
+        overlayColor: 'rgba(15, 23, 42, 0.55)',
         primaryColor: 'var(--meadow)',
         textColor: 'var(--ink)',
-        width: 340,
+        width: tooltipWidth,
         zIndex: 10000,
         showProgress: true,
         spotlightRadius: 12,
@@ -325,7 +355,11 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
       styles={{
         tooltip: {
           borderRadius: 14,
-          padding: '20px 22px 16px',
+          padding: isNarrow ? '14px 16px 12px' : '20px 22px 16px',
+          maxWidth: 'calc(100dvw - 24px)',
+          maxHeight: 'calc(100dvh - 32px)',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
           fontFamily: "'Inter', sans-serif",
           boxShadow: '0 20px 50px rgba(0,0,0,0.28)',
         },
@@ -334,19 +368,19 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
         },
         tooltipTitle: {
           fontFamily: "'Sora', sans-serif",
-          fontSize: 16,
+          fontSize: isNarrow ? 15 : 16,
           fontWeight: 800,
           color: 'var(--ink)',
           marginBottom: 4,
         },
         tooltipContent: {
-          fontSize: 13.5,
+          fontSize: isNarrow ? 12.5 : 13.5,
           lineHeight: 1.55,
           color: 'var(--muted)',
           padding: '4px 0 0',
         },
         tooltipFooter: {
-          marginTop: 16,
+          marginTop: isNarrow ? 12 : 16,
           alignItems: 'center',
         },
         buttonPrimary: {
@@ -375,7 +409,7 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
         },
         buttonClose: {
           color: 'var(--muted2)',
-          padding: 14,
+          padding: isNarrow ? 10 : 14,
         },
         beaconInner: {
           backgroundColor: 'var(--meadow)',
@@ -390,7 +424,7 @@ export function useTour(tourId, steps, isReady = true, { isPrimary = true } = {}
 
   // Stable component wrapper — avoids creating a new function identity on
   // every render which would cause React to unmount/remount Joyride.
-  const TourComponent = useCallback(() => TourElement, [run, stepIndex, stepsWithoutBeacon])
+  const TourComponent = useCallback(() => TourElement, [run, stepIndex, stepsWithoutBeacon, vw])
 
   return { TourComponent, TourElement, run, startTour: tryStart }
 }

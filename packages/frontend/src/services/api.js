@@ -29,8 +29,79 @@ async function authHeaders() {
 export const checkHealth = () =>
   axios.get(`${BASE}/health`).then(r => r.data)
 
+export const getMyDepartment       = async ()        => axios.get(`${BASE}/departments/me`,             { headers: await authHeaders() }).then(r => r.data)
+export const updateMyDepartment    = async (d)       => axios.put(`${BASE}/departments/me`, d,          { headers: await authHeaders() }).then(r => r.data)
+export const listDepartments       = async ()        => axios.get(`${BASE}/departments/`,               { headers: await authHeaders() }).then(r => r.data)
+export const createDepartment      = async (d)       => axios.post(`${BASE}/departments/`, d,           { headers: await authHeaders() }).then(r => r.data)
+export const adminUpdateDepartment = async (code, d) => axios.put(`${BASE}/departments/${code}`, d,     { headers: await authHeaders() }).then(r => r.data)
+export const addDepartmentDean     = async (code, d) => axios.post(`${BASE}/departments/${code}/dean`, d, { headers: await authHeaders() }).then(r => r.data)
+export const deleteDepartment      = async (code, force = false) =>
+  axios.delete(`${BASE}/departments/${encodeURIComponent(code)}`, { headers: await authHeaders(), params: { force } }).then(r => r.data)
+
+// ── Super Admin Console ───────────────────────────────────────────────────────
+export const saListAccounts = async () =>
+  axios.get(`${BASE}/super-admin/accounts`, { headers: await authHeaders() }).then(r => r.data)
+
+export const saCreateAccount = async (d) =>
+  axios.post(`${BASE}/super-admin/accounts`, d, { headers: await authHeaders() }).then(r => r.data)
+
+export const saUpdateAccount = async (uid, d) =>
+  axios.patch(`${BASE}/super-admin/accounts/${encodeURIComponent(uid)}`, d, { headers: await authHeaders() }).then(r => r.data)
+
+export const saSetAccountStatus = async (uid, disabled) =>
+  axios.post(`${BASE}/super-admin/accounts/${encodeURIComponent(uid)}/status`, { disabled }, { headers: await authHeaders() }).then(r => r.data)
+
+export const saResetAccountPassword = async (uid, password = null) =>
+  axios.post(`${BASE}/super-admin/accounts/${encodeURIComponent(uid)}/reset-password`, { password }, { headers: await authHeaders() }).then(r => r.data)
+
+export const saRevokeAccountSessions = async (uid) =>
+  axios.post(`${BASE}/super-admin/accounts/${encodeURIComponent(uid)}/revoke-sessions`, {}, { headers: await authHeaders() }).then(r => r.data)
+
+export const saDeleteAccount = async (uid, deleteProfile = false) =>
+  axios.delete(`${BASE}/super-admin/accounts/${encodeURIComponent(uid)}`, { headers: await authHeaders(), params: { delete_profile: deleteProfile } }).then(r => r.data)
+
+export const saGetMonitor = async () =>
+  axios.get(`${BASE}/super-admin/monitor`, { headers: await authHeaders() }).then(r => r.data)
+
+export const saRefreshCaches = async () =>
+  axios.post(`${BASE}/super-admin/monitor/refresh-caches`, {}, { headers: await authHeaders() }).then(r => r.data)
+
+export const saClearEventCache = async () =>
+  axios.post(`${BASE}/super-admin/monitor/clear-event-cache`, {}, { headers: await authHeaders() }).then(r => r.data)
+
+export const saCancelSolve = async (processId) =>
+  axios.post(`${BASE}/super-admin/monitor/cancel-solve/${encodeURIComponent(processId)}`, {}, { headers: await authHeaders() }).then(r => r.data)
+
+export const saGetAuditLogs = async ({ limit = 80, category = '', department = '' } = {}) => {
+  const params = { limit }
+  if (category) params.category = category
+  if (department) params.department = department
+  return axios.get(`${BASE}/super-admin/audit-logs`, { headers: await authHeaders(), params }).then(r => r.data)
+}
+
+// ── Activity / Audit Trail (role-scoped for Dean, Program Chair, Faculty) ────
+export const getActivityLogs = async ({
+  limit = 120,
+  category = '',
+  department = '',
+  program = '',
+  entityType = '',
+  entityId = '',
+  targetUid = '',
+} = {}) => {
+  const params = { limit }
+  if (category) params.category = category
+  if (department) params.department = department
+  if (program) params.program = program
+  if (entityType) params.entity_type = entityType
+  if (entityId) params.entity_id = entityId
+  if (targetUid) params.target_uid = targetUid
+  return axios.get(`${BASE}/activity/logs`, { headers: await authHeaders(), params }).then(r => r.data)
+}
+
 // ── Faculty ───────────────────────────────────────────────────────────────────
 export const getFaculty         = async ()        => axios.get(`${BASE}/faculty/`,                  { headers: await authHeaders(), params: { include_archived: false } }).then(r => r.data)
+export const getMyFacultyProfile = async ()       => axios.get(`${BASE}/faculty/me`,                { headers: await authHeaders() }).then(r => r.data)
 export const getArchivedFaculty = async ()        => axios.get(`${BASE}/faculty/`,                  { headers: await authHeaders(), params: { include_archived: true  } }).then(r => r.data)
 export const addFaculty         = async (d)       => axios.post(`${BASE}/faculty/add`, d,           { headers: await authHeaders() }).then(r => r.data)
 export const updateFaculty      = async (id, d)   => axios.put(`${BASE}/faculty/update/${id}`, d,   { headers: await authHeaders() }).then(r => r.data)
@@ -115,15 +186,111 @@ export const bulkSetPreferredRooms = async (assignmentMap) => {
 // ── Settings ──────────────────────────────────────────────────────────────────
 export const getRooms  = async ()  => axios.get(`${BASE}/settings/rooms`,  { headers: await authHeaders() }).then(r => r.data)
 export const saveRooms = async (d) => axios.post(`${BASE}/settings/rooms`, d, { headers: await authHeaders() }).then(r => r.data)
+export const getRoomUsage = async (semester) =>
+  axios.get(`${BASE}/settings/rooms/usage`, {
+    headers: await authHeaders(),
+    params: semester && semester !== 'All' ? { semester } : {},
+  }).then(r => r.data)
 export const getDays   = async ()  => axios.get(`${BASE}/settings/days`,   { headers: await authHeaders() }).then(r => r.data)
 export const saveDays  = async (d) => axios.post(`${BASE}/settings/days`,  d, { headers: await authHeaders() }).then(r => r.data)
 export const getTime   = async ()  => axios.get(`${BASE}/settings/time`,   { headers: await authHeaders() }).then(r => r.data)
 export const saveTime  = async (d) => axios.post(`${BASE}/settings/time`,  d, { headers: await authHeaders() }).then(r => r.data)
+export const getSchedulingPolicy  = async ()  => axios.get(`${BASE}/settings/scheduling-policy`,  { headers: await authHeaders() }).then(r => r.data)
+export const saveSchedulingPolicy = async (d) => axios.post(`${BASE}/settings/scheduling-policy`, d, { headers: await authHeaders() }).then(r => r.data)
 
 // ── Schedule ──────────────────────────────────────────────────────────────────
-export const triggerSolve   = async (semester, phaseOrder) => axios.get(`${BASE}/schedule/generate`,        { headers: await authHeaders(), params: { ...(semester ? { semester } : {}), ...(phaseOrder ? { phase_order: phaseOrder.join(',') } : {}) } }).then(r => r.data)
+// resume = { from: processId, freePhases: [phaseKey] } continues a failed attempt: the classes it already
+// placed stay where they are, except the freePhases, which are solved again around the failed phase.
+export const triggerSolve = async (
+  semester,
+  phaseOrder,
+  lockedEvents = null,
+  resume = null,
+  assignmentStrategy = 'time_first',
+  strictLoadPlan = false,
+) => {
+  const headers = await authHeaders()
+  const useLoadFirst = assignmentStrategy === 'load_first'
+  const loadFirstPayload = useLoadFirst
+    ? { assignment_strategy: 'load_first', ...(strictLoadPlan ? { strict_load_plan: true } : {}) }
+    : {}
+  if (resume?.from) {
+    return axios.post(`${BASE}/schedule/generate`, {
+      ...(semester ? { semester } : {}),
+      resume: { from: resume.from, free_phases: resume.freePhases || [] },
+      // The full set of manual pins; the server swaps it in for the attempt's own.
+      ...(Array.isArray(lockedEvents) && lockedEvents.length > 0 ? { locked_events: lockedEvents } : {}),
+      ...loadFirstPayload,
+    }, { headers }).then(r => r.data)
+  }
+  if (useLoadFirst || (Array.isArray(lockedEvents) && lockedEvents.length > 0)) {
+    return axios.post(`${BASE}/schedule/generate`, {
+      ...(semester ? { semester } : {}),
+      ...(phaseOrder ? { phase_order: phaseOrder } : {}),
+      ...(Array.isArray(lockedEvents) && lockedEvents.length > 0 ? { locked_events: lockedEvents } : {}),
+      ...loadFirstPayload,
+    }, { headers }).then(r => r.data)
+  }
+  return axios.get(`${BASE}/schedule/generate`, {
+    headers,
+    params: {
+      ...(semester ? { semester } : {}),
+      ...(phaseOrder ? { phase_order: phaseOrder.join(',') } : {}),
+    },
+  }).then(r => r.data)
+}
+
+// ── Faculty Load Plan ("Plan loads first" strategy) ───────────────────────────
+export const getLoadPlan = async (semester) =>
+  axios.get(`${BASE}/load-plan`, {
+    headers: await authHeaders(),
+    params: semester ? { semester } : {},
+  }).then(r => r.data)
+
+export const saveLoadPlan = async ({ semester, target_preps = 2, entries = {} }) =>
+  axios.put(`${BASE}/load-plan`, {
+    semester: semester || null,
+    target_preps,
+    entries,
+  }, { headers: await authHeaders() }).then(r => r.data)
+
+export const suggestLoadPlan = async ({ semester, target_preps = 2, entries = {}, save = false }) =>
+  axios.post(`${BASE}/load-plan/suggest`, {
+    semester: semester || null,
+    target_preps,
+    entries,
+    save,
+  }, { headers: await authHeaders() }).then(r => r.data)
+
+export const deleteLoadPlan = async (semester) =>
+  axios.delete(`${BASE}/load-plan`, {
+    headers: await authHeaders(),
+    params: semester ? { semester } : {},
+  }).then(r => r.data)
+export const getManualRequirements = async (semester, phaseOrder) =>
+  axios.get(`${BASE}/schedule/manual/requirements`, {
+    headers: await authHeaders(),
+    params: {
+      ...(semester ? { semester } : {}),
+      ...(phaseOrder ? { phase_order: phaseOrder.join(',') } : {}),
+    },
+  }).then(r => r.data)
+// preBooked: read-only classes that still count as occupied (e.g. what a failed attempt had placed).
+export const getManualRecommendations = async ({ requirement, lockedEvents = [], preBooked = [], semester = null, includeCustom = false, faculty = null }) =>
+  axios.post(`${BASE}/schedule/manual/recommend`, {
+    requirement,
+    locked_events: lockedEvents,
+    ...(preBooked.length ? { pre_booked_events: preBooked } : {}),
+    semester,
+    include_custom: includeCustom,
+    ...(faculty ? { faculty } : {}),
+  }, { headers: await authHeaders() }).then(r => r.data)
 export const getSchedulePhases = async () => axios.get(`${BASE}/schedule/phases`,                           { headers: await authHeaders() }).then(r => r.data)
 export const getSolveStatus = async (pid)  => axios.get(`${BASE}/schedule/status/${pid}`,               { headers: await authHeaders() }).then(r => r.data)
+export const respondSolveApproval = async (pid, approvalId, decision) =>
+  axios.post(`${BASE}/schedule/approval/${pid}`, { approval_id: approvalId, decision }, { headers: await authHeaders() }).then(r => r.data)
+export const getAttemptEvents = async (pid) => axios.get(`${BASE}/schedule/attempt/${pid}`,                { headers: await authHeaders() }).then(r => r.data)
+export const getSolveFailure = async (pid) => axios.get(`${BASE}/schedule/failure/${pid}`,               { headers: await authHeaders() }).then(r => r.data)
 export const cancelSolve    = async (pid)  => axios.delete(`${BASE}/schedule/cancel/${pid}`,             { headers: await authHeaders() }).then(r => r.data)
 export const getDiagnostic  = async (semester) => axios.get(`${BASE}/schedule/diagnostic`,               { headers: await authHeaders(), params: semester ? { semester } : {} }).then(r => r.data)
 export const getResult      = async ()     => axios.get(`${BASE}/schedule/result`,                      { headers: await authHeaders() }).then(r => r.data)
@@ -222,8 +389,39 @@ export const applyBlockConfigs = async (semester) => axios.post(`${BASE}/block-c
 // Omit it (as CoordMySchedulePage does) to get the full list.
 export const coordListSchedules   = async (limit)  => axios.get(`${BASE}/coordinator/schedule/list`, { headers: await authHeaders(), params: limit ? { limit } : {} }).then(r => r.data)
 export const coordGetScheduleCounts = async ()     => axios.get(`${BASE}/coordinator/schedule/counts`, { headers: await authHeaders() }).then(r => r.data)
-export const coordGenerate        = async (sem, phaseOrder)  => axios.post(`${BASE}/coordinator/schedule/generate`,   { semester: sem, ...(phaseOrder ? { phase_order: phaseOrder } : {}) }, { headers: await authHeaders() }).then(r => r.data)
+// resume = { from, freePhases } continues a failed attempt; policyOverride = { GROUP: { setting: value } } changes the
+// placement rules for THIS generation only (the server never saves it).
+export const coordGenerate = async (sem, phaseOrder, lockedEvents = null, { resume = null, policyOverride = null, assignmentStrategy = 'time_first', strictLoadPlan = false } = {}) =>
+  axios.post(`${BASE}/coordinator/schedule/generate`, {
+    semester: sem,
+    ...(phaseOrder && !resume?.from ? { phase_order: phaseOrder } : {}),
+    ...(Array.isArray(lockedEvents) && lockedEvents.length > 0 ? { locked_events: lockedEvents } : {}),
+    ...(resume?.from ? { resume: { from: resume.from, free_phases: resume.freePhases || [] } } : {}),
+    ...(policyOverride && Object.keys(policyOverride).length > 0 ? { policy_override: policyOverride } : {}),
+    ...(assignmentStrategy && assignmentStrategy !== 'time_first' ? { assignment_strategy: assignmentStrategy } : {}),
+    ...(strictLoadPlan ? { strict_load_plan: true } : {}),
+  }, { headers: await authHeaders() }).then(r => r.data)
+export const coordGetManualRequirements = async (semester, phaseOrder) =>
+  axios.get(`${BASE}/coordinator/schedule/manual/requirements`, {
+    headers: await authHeaders(),
+    params: {
+      ...(semester ? { semester } : {}),
+      ...(phaseOrder ? { phase_order: phaseOrder.join(',') } : {}),
+    },
+  }).then(r => r.data)
+// preBooked: read-only classes that still count as occupied (what a failed attempt had placed).
+export const coordGetManualRecommendations = async ({ requirement, lockedEvents = [], preBooked = [], semester = null, includeCustom = false, faculty = null }) =>
+  axios.post(`${BASE}/coordinator/schedule/manual/recommend`, {
+    requirement,
+    locked_events: lockedEvents,
+    ...(preBooked.length ? { pre_booked_events: preBooked } : {}),
+    semester,
+    include_custom: includeCustom,
+    ...(faculty ? { faculty } : {}),
+  }, { headers: await authHeaders() }).then(r => r.data)
 export const getCoordSchedulePhases = async () => axios.get(`${BASE}/coordinator/schedule/phases`, { headers: await authHeaders() }).then(r => r.data)
+export const coordGetFailure = async (pid) => axios.get(`${BASE}/coordinator/schedule/failure/${pid}`, { headers: await authHeaders() }).then(r => r.data)
+export const coordGetAttemptEvents = async (pid) => axios.get(`${BASE}/coordinator/schedule/attempt/${pid}`, { headers: await authHeaders() }).then(r => r.data)
 export const coordSolveStatus     = async (pid)  => axios.get(`${BASE}/coordinator/schedule/status/${pid}`, { headers: await authHeaders() }).then(r => r.data)
 export const coordGetResult       = async ()     => axios.get(`${BASE}/coordinator/schedule/result`,      { headers: await authHeaders() }).then(r => r.data)
 export const coordCancelSolve     = async (pid)  => axios.delete(`${BASE}/coordinator/schedule/cancel/${pid}`, { headers: await authHeaders() }).then(r => r.data)
@@ -246,6 +444,17 @@ export const coordGetScheduleVersionDiff = async (scheduleId, version) =>
   axios.get(`${BASE}/coordinator/schedule/${scheduleId}/diff/${version}`, { headers: await authHeaders() }).then(r => r.data)
 export const coordGetRooms        = async ()     => axios.get(`${BASE}/coordinator/rooms`,                { headers: await authHeaders() }).then(r => r.data)
 export const coordGetFaculty      = async (includeArchived = false) => axios.get(`${BASE}/coordinator/faculty`, { headers: await authHeaders(), params: { include_archived: includeArchived } }).then(r => r.data)
+export const coordGetFacultyCommitments = async () => axios.get(`${BASE}/coordinator/faculty/commitments`, { headers: await authHeaders() }).then(r => r.data)
+export const coordGetSelectedFaculty = async () => axios.get(`${BASE}/coordinator/faculty/selected`, { headers: await authHeaders() }).then(r => r.data)
+export const coordSelectFaculty   = async (d) => axios.post(`${BASE}/coordinator/faculty/select`, d, { headers: await authHeaders() }).then(r => r.data)
+export const coordUpdateFaculty   = async (facultyId, d) => axios.put(`${BASE}/coordinator/faculty/${encodeURIComponent(facultyId)}`, d, { headers: await authHeaders() }).then(r => r.data)
+export const coordGetLoadPlan     = async (semester) => axios.get(`${BASE}/coordinator/load-plan`, { headers: await authHeaders(), params: semester ? { semester } : {} }).then(r => r.data)
+export const coordSaveLoadPlan    = async ({ semester, target_preps = 2, entries = {} }) =>
+  axios.put(`${BASE}/coordinator/load-plan`, { semester: semester || null, target_preps, entries }, { headers: await authHeaders() }).then(r => r.data)
+export const coordSuggestLoadPlan = async ({ semester, target_preps = 2, entries = {}, save = false }) =>
+  axios.post(`${BASE}/coordinator/load-plan/suggest`, { semester: semester || null, target_preps, entries, save }, { headers: await authHeaders() }).then(r => r.data)
+export const coordDeleteLoadPlan  = async (semester) =>
+  axios.delete(`${BASE}/coordinator/load-plan`, { headers: await authHeaders(), params: semester ? { semester } : {} }).then(r => r.data)
 export const coordSelectRooms     = async (d)    => axios.post(`${BASE}/coordinator/rooms/select`, d,     { headers: await authHeaders() }).then(r => r.data)
 export const coordGetSelectedRooms = async ()    => axios.get(`${BASE}/coordinator/rooms/selected`,       { headers: await authHeaders() }).then(r => r.data)
 export const coordGetCourses      = async ()     => axios.get(`${BASE}/coordinator/courses`,              { headers: await authHeaders() }).then(r => r.data)
@@ -293,3 +502,14 @@ export const postQueueMessage = async (queueId, message, sender) => {
 // ── Tours (seen state lives on the backend so it follows the account, not the browser) ──
 export const getTourStatus = async ()                  => axios.get(`${BASE}/tours/status`, { headers: await authHeaders() }).then(r => r.data)
 export const markTourSeen  = async (tourId, skipAll = false) => axios.post(`${BASE}/tours/seen`, { tourId, skipAll }, { headers: await authHeaders() }).then(r => r.data)
+
+// ── Manual plans (saved plans + savepoints, synced across devices) ────────────
+export const mpList           = async ()           => axios.get(`${BASE}/manual-plans/`,                         { headers: await authHeaders() }).then(r => r.data)
+export const mpCreate         = async (d)          => axios.post(`${BASE}/manual-plans/`, d,                     { headers: await authHeaders() }).then(r => r.data)
+export const mpGet            = async (id)         => axios.get(`${BASE}/manual-plans/${id}`,                    { headers: await authHeaders() }).then(r => r.data)
+export const mpPushState      = async (id, d)      => axios.put(`${BASE}/manual-plans/${id}/state`, d,           { headers: await authHeaders() }).then(r => r.data)
+export const mpRename         = async (id, name)   => axios.patch(`${BASE}/manual-plans/${id}`, { name },        { headers: await authHeaders() }).then(r => r.data)
+export const mpDelete         = async (id)         => axios.delete(`${BASE}/manual-plans/${id}`,                 { headers: await authHeaders() }).then(r => r.data)
+export const mpAddSavepoint   = async (id, d)      => axios.post(`${BASE}/manual-plans/${id}/savepoints`, d,     { headers: await authHeaders() }).then(r => r.data)
+export const mpGetSavepoint   = async (id, spId)   => axios.get(`${BASE}/manual-plans/${id}/savepoints/${spId}`, { headers: await authHeaders() }).then(r => r.data)
+export const mpDeleteSavepoint = async (id, spId)  => axios.delete(`${BASE}/manual-plans/${id}/savepoints/${spId}`, { headers: await authHeaders() }).then(r => r.data)

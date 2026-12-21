@@ -8,1277 +8,33 @@ import {
   coordSaveSchedule, coordListSchedules, coordDeleteSchedule,
   coordRenameSchedule, coordDuplicateSchedule, coordSubmitSchedule, coordUnsubmitSchedule,
   coordGetRooms, coordGetSelectedRooms, coordSelectRooms, coordGetCourses,
-  coordGetSettings, coordGetSubmittedSchedule, getCoordSchedulePhases
+  coordGetFaculty, coordGetFacultyCommitments, coordGetSelectedFaculty,
+  coordGetSettings, coordGetSubmittedSchedule, getCoordSchedulePhases,
+  coordGetManualRequirements, coordGetManualRecommendations,
+  coordGetLoadPlan, coordSaveLoadPlan, coordSuggestLoadPlan, coordDeleteLoadPlan,
+  getSchedulingPolicy, coordGetFailure, coordGetAttemptEvents,
 } from '../../services/api'
 import { useTour } from '../../hooks/useTour.jsx'
 import { useCoordSolverStore } from '../../store/scheduleStore'
 import ScheduleGeneratorLoader from '../admin/ScheduleGeneratorLoader'
-import TimeGrid from '../../components/ScheduleView/TimeGrid'
-import { buildConflictMap, isOnlineRoom } from '../../components/ScheduleView/svHelpers'
+import ManualPlacementModal, { MANUAL_TOUR_STEPS } from '../../components/manual-placement/ManualPlacementModal'
+import LoadPlanModal from '../admin/parts/LoadPlanModal'
+import ReadinessInfoBadge from '../../components/common/ReadinessInfoBadge'
+import SolveFailureModal from '../../components/solver/SolveFailureModal'
+import PerRunRulesModal, { describeOverride } from '../../components/solver/PerRunRulesModal'
+import ManualPlansPanel from '../../components/manual-placement/ManualPlansPanel'
+import {
+  listPlans, createPlan, updatePlan, renamePlan, deletePlan, defaultPlanName,
+  listSavepoints, createSavepoint, deleteSavepoint,
+} from '../../utils/manualPlans'
+import * as planSync from '../../utils/manualPlansSync'
+import TimeGrid from '../../components/schedule-view/TimeGrid'
+import { buildConflictMap, isOnlineRoom, joinAdjacentHalves } from '../../components/schedule-view/svHelpers'
 import roomsIcon from '../../assets/ROOMS.png'
+import { ALL_DAYS, CATEGORY_KEYS, CATEGORY_META, LUNCH_START, LUNCH_END, describeCategory, fmtHourSlot, timeWindow } from '../../components/admin/policyHelpers'
 
-/* ─────────────────────────── CONSTANTS & SETTINGS ─────────────────────────── */
 
-const G = {
-  meadow: 'var(--meadow, var(--meadow))', meadowDeep: 'var(--meadow-deep)', meadowMid: 'var(--meadow-mid)',
-  meadowSoft: 'var(--meadow-soft)', meadowBorder: 'var(--meadow-border)',
-  ink: 'var(--ink, #0E2A20)', inkMid: 'var(--ink2)', muted: 'var(--muted, #4B7060)', muted2: 'var(--muted2, #6B8C7A)',
-  border: 'var(--border)', borderLight: 'var(--hover)', bg: 'var(--bg, #F2F7F4)',
-  surface: 'var(--surface, #FFFFFF)', hover: 'var(--hover)', amber: '#F59E0B',
-  amberSoft: 'rgba(245, 158, 11, 0.1)', amberBorder: 'rgba(245, 158, 11, 0.25)',
-  blue: '#38BDF8', blueSoft: 'rgba(59, 130, 246, 0.1)', blueBorder: 'rgba(59, 130, 246, 0.25)',
-  red: '#EF4444', redSoft: 'rgba(239, 68, 68, 0.1)', redBorder: 'rgba(220, 38, 38, 0.25)',
-}
-
-const PHASES = [
-  { key: 'NSTP',       label: 'NSTP',         short: 'NSTP' },
-  { key: 'GEC_MAT',    label: 'GEC / MAT',    short: 'GEC'  },
-  { key: 'MAJORS_Y4',  label: 'Year 4',       short: 'Y4'   },
-  { key: 'MAJORS_Y3',  label: 'Year 3',       short: 'Y3'   },
-  { key: 'MAJORS_Y2',  label: 'Year 2',       short: 'Y2'   },
-  { key: 'MAJORS_Y1',  label: 'Year 1',       short: 'Y1'   },
-  { key: 'PE',         label: 'PE / PATHFIT', short: 'PE'   },
-]
-const PHASE_BY_KEY = Object.fromEntries(PHASES.map(p => [p.key, p]))
-const DEFAULT_PHASE_KEYS = PHASES.map(p => p.key)
-
-const VERDICT_META = {
-  feasible:        { color: 'var(--meadow-text)', bg: G.meadowSoft, border: G.meadowBorder, label: 'Feasible',           icon: '✓' },
-  likely_feasible: { color: '#38BDF8',    bg: 'rgba(59, 130, 246, 0.1)',    border: 'rgba(59, 130, 246, 0.25)',      label: 'Likely Feasible',    icon: '~' },
-  tight:           { color: '#F59E0B',    bg: 'rgba(245, 158, 11, 0.1)',    border: 'rgba(245, 158, 11, 0.25)',      label: 'Feasible but Tight', icon: '⚠' },
-  at_risk:         { color: '#EF4444',    bg: 'rgba(239, 68, 68, 0.1)',    border: 'rgba(220, 38, 38, 0.25)',      label: 'At Risk',            icon: '!' },
-  infeasible:      { color: '#FCA5A5',    bg: 'rgba(239, 68, 68, 0.05)',    border: 'rgba(220, 38, 38, 0.25)',      label: 'Likely Infeasible',  icon: '✕' },
-}
-
-const CHECK_META = {
-  pass: { color: 'var(--meadow-text)', bg: G.meadowSoft, border: G.meadowBorder, dot: G.meadow,  label: 'Pass' },
-  warn: { color: '#F59E0B',    bg: 'rgba(245, 158, 11, 0.05)',    border: 'rgba(245, 158, 11, 0.25)',      dot: '#F59E0B', label: 'Warn' },
-  fail: { color: '#EF4444',    bg: 'rgba(239, 68, 68, 0.1)',    border: 'rgba(220, 38, 38, 0.25)',      dot: '#EF4444', label: 'Fail' },
-  info: { color: G.blue,       bg: G.blueSoft,   border: G.blueBorder,   dot: G.blue,    label: 'Info' },
-}
-
-// ── Room usage from previously-approved coordinator schedules ──────────────
-// Parses a saved event's "period" string ("7:00 AM - 8:30 AM") into a
-// duration in hours. Returns 0 for anything that doesn't match, so a bad
-// record just doesn't count instead of blowing up the summary.
-function _periodHours(period) {
-  if (!period || typeof period !== 'string') return 0
-  const parts = period.split(' - ')
-  if (parts.length !== 2) return 0
-  const toHours = str => {
-    const m = str.trim().match(/^(\d{1,2}):(\d{2})\s*([AP]M)$/i)
-    if (!m) return null
-    let h = parseInt(m[1], 10)
-    const min = parseInt(m[2], 10)
-    const ampm = m[3].toUpperCase()
-    if (ampm === 'PM' && h !== 12) h += 12
-    if (ampm === 'AM' && h === 12) h = 0
-    return h + min / 60
-  }
-  const start = toHours(parts[0])
-  const end = toHours(parts[1])
-  if (start == null || end == null || end <= start) return 0
-  return end - start
-}
-
-// Total hours each room is already booked for, from a list of events —
-// used both to badge room chips ("this room's filling up") and to keep the
-// readiness check from double-counting hours other programs already claimed.
-function summarizeRoomHours(events) {
-  const byRoom = {}
-  for (const ev of (events || [])) {
-    const room = ev.room
-    if (!room || room === 'TBA') continue
-    byRoom[room] = (byRoom[room] || 0) + _periodHours(ev.period)
-  }
-  return byRoom
-}
-
-const REC_META = {
-  blocker:    { color: '#EF4444',    bg: 'rgba(239, 68, 68, 0.1)',    border: 'rgba(220, 38, 38, 0.25)' },
-  warning:    { color: '#F59E0B',    bg: 'rgba(245, 158, 11, 0.05)',    border: 'rgba(245, 158, 11, 0.25)' },
-  suggestion: { color: '#38BDF8',    bg: 'rgba(59, 130, 246, 0.1)',    border: 'rgba(59, 130, 246, 0.25)' },
-  success:    { color: 'var(--meadow-text)', bg: G.meadowSoft, border: G.meadowBorder },
-}
-
-const Q_META = {
-  waiting:    { bg: 'var(--hover)', color: 'var(--muted2)', dot: 'var(--border)', label: 'Waiting' },
-  active:     { bg: G.meadowSoft, color: 'var(--meadow-text)', dot: G.meadow, label: 'Their turn' },
-  generating: { bg: 'rgba(37, 99, 235, 0.1)', color: '#60A5FA', dot: '#3B82F6', label: 'Generating' },
-  submitted:  { bg: G.amberSoft, color: '#92400E', dot: G.amber, label: 'Submitted' },
-  approved:   { bg: G.meadowSoft, color: 'var(--meadow-text)', dot: G.meadow, label: 'Approved' },
-  skipped:    { bg: 'rgba(217, 119, 6, 0.05)', color: '#C2410C', dot: '#F97316', label: 'Skipped' },
-}
-
-const STATUS_COLORS = {
-  draft:     { bg: G.hover, color: G.muted, border: G.border, label: 'Draft' },
-  submitted: { bg: G.amberSoft, color: '#92400E', border: G.amberBorder, label: 'Submitted' },
-  approved:  { bg: G.meadowSoft, color: 'var(--meadow-text)', border: G.meadowBorder, label: 'Approved' },
-  rejected:  { bg: 'rgba(239, 68, 68, 0.1)', color: '#FCA5A5', border: 'rgba(220, 38, 38, 0.25)', label: 'Rejected' },
-}
-
-const WIZ_STEPS = [
-  { n: 1, label: 'Setup' },
-  { n: 2, label: 'Readiness' },
-  { n: 3, label: 'Generate' },
-  { n: 4, label: 'Review & Save' },
-]
-
-/* ─────────────────────────── STYLES ─────────────────────────── */
-
-if (!document.getElementById('coord-scheduler-style')) {
-  const s = document.createElement('style')
-  s.id = 'coord-scheduler-style'
-  s.textContent = `
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Poppins:wght@600;700;800&family=IBM+Plex+Mono:wght@500;600;700&display=swap');
-    
-    .sch-root { display:flex; flex-direction:column; gap:0; padding:0; background:${G.bg}; min-height:100%; font-family:'Inter',sans-serif; overflow:hidden; }
-    .sch-wizard-shell { display:flex; flex-direction:column; height:100%; overflow:hidden; }
-
-    .wiz-topbar { display:flex; align-items:center; justify-content:center; padding:0; background:transparent; border:none; flex-shrink:0; z-index:10; }
-    .wiz-steps { display:flex; align-items:center; gap:4px; position:relative; background: var(--surface); padding:6px 12px; border-radius:99px; border:1px solid ${G.border}; box-shadow:0 2px 8px rgba(0,0,0,0.04); }
-    .wiz-step-node { display:flex; align-items:center; gap:6px; padding:4px 12px; border-radius:99px; transition:all .2s; }
-    .wiz-step-node.active { background:${G.meadowSoft}; }
-    .wiz-step-node.done { cursor:pointer; }
-    .wiz-step-node.done:hover { background:${G.hover}; }
-    .wiz-step-circle { width:20px; height:20px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:10.5px; font-weight:800; flex-shrink:0; transition:all .2s; border:2px solid transparent; }
-    .wiz-step-circle.done   { background:${G.meadow}; color:#fff; }
-    .wiz-step-circle.active { background:${G.meadow}; color:#fff; border-color:${G.meadowBorder}; box-shadow:0 0 0 3px rgba(0,0,0,0.15); }
-    .wiz-step-circle.todo   { background:${G.hover}; color:${G.muted2}; border-color:${G.border}; }
-    .wiz-step-label { font-size:11.5px; font-weight:700; transition:color .2s; white-space:nowrap; }
-    .wiz-step-label.active { color: var(--meadow-text); }
-    .wiz-step-label.done   { color:${G.ink}; }
-    .wiz-step-label.todo   { color:${G.muted}; }
-    .wiz-step-div { width:16px; height:2px; background:${G.border}; border-radius:99px; flex-shrink:0; }
-    .wiz-step-div.done { background:${G.meadowBorder}; }
-
-    .wiz-body { flex:1; overflow:hidden; position:relative; }
-    .wiz-slide { position:absolute; inset:0; overflow-y:auto; padding:16px 28px 40px; display:flex; flex-direction:column; gap:14px; }
-    .wiz-slide-enter  { animation:wizSlideIn .32s cubic-bezier(0.16,1,0.3,1) both; }
-    .wiz-slide-back   { animation:wizSlideBack .32s cubic-bezier(0.16,1,0.3,1) both; }
-    @keyframes wizSlideIn  { from { opacity:0; transform:translateX(48px) scale(0.98); } to { opacity:1; transform:translateX(0) scale(1); } }
-    @keyframes wizSlideBack { from { opacity:0; transform:translateX(-48px) scale(0.98); } to { opacity:1; transform:translateX(0) scale(1); } }
-
-    .sch-card { background: var(--surface); border-radius:12px; border:1px solid ${G.border}; box-shadow:0 2px 12px rgba(0,0,0,0.03); overflow:hidden; }
-    .sch-card-header { display:flex; align-items:center; gap:12px; padding:16px 20px; border-bottom:1px solid ${G.border}; }
-    .sch-card-title { font-size:15px; font-weight:800; color:${G.ink}; margin:0; letter-spacing:-0.1px; }
-    .sch-card-sub { font-size:11.5px; color:${G.muted}; margin-top:2px; font-weight:500; }
-    .sch-card-body { padding:16px 20px; }
-
-    /* Step 1's two-column layout (setup column + My Schedules rail) used a
-       hard 340px side column that had nowhere to go on a narrower window —
-       it either got squeezed illegibly thin or pushed off-screen. Below
-       980px it drops to a single stacked column instead.
-
-       On wider screens, step 1 no longer scrolls as a whole page — the
-       queue/room column is short enough to just fit, and "My Schedules"
-       already has its own internal scroll body, so letting the whole
-       slide scroll too just meant two scrollbars fighting for attention.
-       Above 980px the slide's own scroll is turned off and the grid is
-       height-locked to the available space so only the My Schedules list
-       scrolls. Below 980px (where content stacks and needs more room
-       than the screen has anyway) the normal whole-page scroll returns. */
-    .step1-grid { display:grid; grid-template-columns: 1fr 340px; gap:20px; align-items:start; }
-    @media (min-width: 980px) {
-      .wiz-slide.step1-slide { overflow-y:hidden; padding-bottom:16px; }
-      .step1-grid { flex:1; min-height:0; align-items:stretch; grid-template-rows:minmax(0,1fr); }
-    }
-    @media (max-width: 980px) {
-      .step1-grid { grid-template-columns: 1fr; }
-    }
-    .step1-col { display:flex; flex-direction:column; gap:16px; min-height:0; }
-
-    /* Queue status card — a small green header (same gradient as the
-       step header up top) always on, since "waiting your turn" and "your
-       turn now" are both normal, current states of one queue, not a
-       warning vs. an all-clear. The queue order rail is the card's main
-       content: it spreads across the full card width on its own equal-
-       width columns instead of being squeezed into a narrow strip. */
-    .queue-card { background: var(--surface); border-radius:12px; border:1px solid ${G.border}; box-shadow:0 1px 3px rgba(0,0,0,0.04); overflow:hidden; flex-shrink:0; }
-
-    .queue-head { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:9px 16px; background:linear-gradient(135deg, ${G.meadowDeep}, ${G.meadow}); color:#fff; }
-    .queue-head-title { font-size:12px; font-weight:800; letter-spacing:-.1px; line-height:1.3; }
-    .queue-head-sub { font-size:10.5px; font-weight:500; color:rgba(255,255,255,0.82); margin-top:1px; line-height:1.3; }
-    .queue-head-sub strong { color:#fff; font-weight:700; }
-    .queue-head-num { font-family:'IBM Plex Mono',monospace; font-size:15px; font-weight:800; flex-shrink:0; }
-    .queue-head-of { font-size:9px; font-weight:600; color:rgba(255,255,255,0.75); margin-left:2px; }
-
-    .qt-refresh { width:26px; height:26px; border-radius:7px; border:1px solid rgba(255,255,255,0.35); background:rgba(255,255,255,0.14); display:flex; align-items:center; justify-content:center; color:#fff; cursor:pointer; flex-shrink:0; padding:0; transition:background .15s; }
-    .qt-refresh:hover { background:rgba(255,255,255,0.26); }
-
-    .qt-rail-wrap { padding:10px 16px 12px; }
-    .qt-empty-note { padding:14px 16px; font-size:11.5px; color:${G.muted}; font-weight:500; }
-
-    .wiz-footer { position:sticky; bottom:0; display:flex; align-items:center; justify-content:space-between; padding:12px 28px; background:var(--surface); backdrop-filter:blur(12px); border-top:1px solid ${G.border}; z-index:40; flex-shrink:0; }
-    .wiz-nav-btn { display:inline-flex; align-items:center; gap:8px; padding:11px 24px; border-radius:10px; font-family:'Inter',sans-serif; font-size:13.5px; font-weight:700; cursor:pointer; transition:all .18s; }
-    .wiz-nav-btn.back { background: var(--surface); color:${G.muted}; border:1px solid ${G.border}; }
-    .wiz-nav-btn.back:hover { background:${G.hover}; color:${G.ink}; border-color:${G.meadowBorder}; }
-    .wiz-nav-btn.next { background:${G.meadow}; color:#fff; border:none; box-shadow:0 4px 14px rgba(0,0,0,0.2); }
-    .wiz-nav-btn.next:hover:not(:disabled) { background:${G.meadowDeep}; transform:translateY(-1px); box-shadow:0 6px 20px rgba(0,0,0,0.3); }
-    .wiz-nav-btn.next:disabled { opacity:.5; cursor:not-allowed; transform:none; box-shadow:none; }
-
-    .cp-inp, .cp-sel { padding:9px 12px; border-radius:10px; border:1px solid ${G.border}; font-family:'Inter',sans-serif; font-size:12.5px; color:${G.ink}; background: var(--surface); outline:none; transition:all .15s; width:100%; box-sizing:border-box; }
-    .cp-inp:focus, .cp-sel:focus { border-color: var(--meadow-text-hover); box-shadow:0 0 0 3px rgba(0,0,0,0.1); }
-    
-    .btn-outline { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:8px; border:1px solid ${G.border}; font-family:'Inter',sans-serif; font-size:12px; font-weight:600; cursor:pointer; background: var(--surface); color:${G.muted}; transition:all .13s; }
-    .btn-outline:hover:not(:disabled) { background:${G.hover}; color:${G.ink}; border-color:${G.meadowBorder}; }
-    .btn-primary { display:inline-flex; align-items:center; gap:6px; padding:7px 16px; border-radius:8px; border:none; font-family:'Inter',sans-serif; font-size:12px; font-weight:600; cursor:pointer; transition:all .15s; background:${G.meadow}; color:#fff; box-shadow:0 3px 10px rgba(0,0,0,0.25); }
-    .btn-primary:hover:not(:disabled) { background:${G.meadowDeep}; transform:translateY(-1px); }
-    .btn-danger { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:8px; border:1px solid #FECACA; font-family:'Inter',sans-serif; font-size:12px; font-weight:600; cursor:pointer; background: var(--surface); color:#DC2626; transition:all .13s; }
-    .btn-danger:hover:not(:disabled) { background:#FEF2F2; border-color:#DC2626; }
-    
-    .csh-prog-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:7px; font-size:11.5px; font-weight:700; border:1px solid transparent; }
-    
-    .csh-room-chip { display:inline-flex; align-items:center; justify-content:center; gap:4px; padding:3px 9px; border-radius:6px; font-size:11px; font-weight:600; cursor:pointer; border:1px solid ${G.border}; background: var(--surface); color:${G.muted}; transition:all .13s; user-select:none; min-width: 40px; }
-    .csh-room-chip:hover { border-color:${G.meadowBorder}; background:${G.hover}; }
-    .csh-room-chip.picked { background:var(--meadow-soft); border-color: var(--meadow-text-hover); color: var(--meadow-text); }
-    
-    .saved-item { display:flex; align-items:flex-start; gap:12px; padding:16px 20px; border-bottom:1px solid ${G.borderLight}; background: var(--surface); transition:background .15s; }
-    .saved-item:last-child { border-bottom:none; }
-    .saved-item:hover { background:${G.hover}; }
-    .saved-name { font-size:13.5px; font-weight:700; color:${G.ink}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:block; }
-    .saved-sub { font-size:11.5px; color:${G.muted}; font-weight:500; margin-top:3px; display:block; }
-
-    .check-btn { display:inline-flex; align-items:center; gap:8px; padding:9px 16px; border-radius:8px; border:1px solid ${G.border}; background: var(--surface); color:${G.ink}; font-family:'Inter',sans-serif; font-size:12.5px; font-weight:600; cursor:pointer; transition:all .15s; box-shadow:0 1px 2px rgba(0,0,0,0.02); white-space:nowrap; }
-    .check-btn:hover:not(:disabled) { background:${G.hover}; color: var(--meadow-text); border-color:${G.meadowBorder}; }
-    
-    .diag-check-row { display:flex; align-items:flex-start; gap:12px; padding:10px 0; border-bottom:1px solid ${G.borderLight}; }
-    .diag-check-row:last-child { border-bottom:none; }
-    .diag-rec { padding:12px 16px; border-radius:10px; display:flex; gap:12px; align-items:flex-start; border:1px solid transparent; transition:transform .15s; margin-bottom:12px; }
-    
-    .r-tab { display:inline-flex; align-items:center; gap:5px; padding:8px 16px; border-radius:8px; font-family:'Inter',sans-serif; font-size:12.5px; font-weight:600; cursor:pointer; transition:all .15s; border:1px solid ${G.border}; background: var(--surface); color:${G.muted}; box-shadow:0 1px 2px rgba(0,0,0,0.02); }
-    .r-tab.active { background:${G.meadow}; color:#fff; border-color: var(--meadow-text); box-shadow:0 3px 10px rgba(0,0,0,0.25); }
-    .r-tab:hover:not(.active) { background:${G.hover}; border-color:${G.meadowBorder}; color:${G.ink}; }
-
-    .phase-track { display:flex; align-items:flex-start; gap:0; margin-top:12px; width: 100%; }
-    .phase-step  { flex:1; display:flex; flex-direction:column; align-items:center; position:relative; }
-    .phase-connector { position:absolute; top:10px; left:50%; width:100%; height:2px; transition:background .4s; z-index:0; }
-    .phase-dot   { width:22px; height:22px; border-radius:50%; z-index:1; display:flex; align-items:center; justify-content:center; transition:all .35s ease; }
-    .phase-label { font-size:10px; margin-top:5px; font-weight:700; text-align:center; letter-spacing:0.5px; transition:color .3s; text-transform:uppercase; }
-
-    /* ── Reorderable phase list (editable priority order) — horizontal ── */
-    .phase-reorder-hint { display:flex; align-items:center; gap:6px; font-size:11.5px; color:${G.muted2}; font-weight:600; margin-bottom:14px; }
-    .phase-reorder-track { display:flex; align-items:flex-start; gap:0; width:100%; }
-    .phase-reorder-step { flex:1; display:flex; flex-direction:column; align-items:center; position:relative; min-width:0; }
-    .phase-reorder-connector { position:absolute; top:15px; left:50%; width:100%; height:2px; background:${G.border}; z-index:0; transition:background .2s; }
-    .phase-chip {
-      display:flex; flex-direction:column; align-items:center; gap:6px; width:100%;
-      cursor:grab; user-select:none; touch-action:none; position:relative; z-index:1;
-      transition:transform .15s cubic-bezier(.2,.8,.2,1);
-    }
-    .phase-chip:active { cursor:grabbing; }
-    .phase-chip.dragging { opacity:0.35; }
-    .phase-chip.drop-before::before,
-    .phase-chip.drop-after::after {
-      content:''; position:absolute; top:2px; width:3px; height:26px; border-radius:99px; background:${G.meadow};
-      box-shadow:0 0 0 3px rgba(0,0,0,0.15);
-    }
-    .phase-chip.drop-before::before { left:-2px; }
-    .phase-chip.drop-after::after   { right:-2px; }
-    .phase-chip.keyboard-grabbed .phase-chip-dot { border-color: var(--meadow-text-hover) !important; box-shadow:0 0 0 4px rgba(0,0,0,0.18); }
-    .phase-chip-dot {
-      width:30px; height:30px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center;
-      font-size:11px; font-weight:800; background:${G.meadowSoft}; color: var(--meadow-text); border:2px solid ${G.meadowBorder};
-      transition:all .15s; position:relative;
-    }
-    .phase-chip:hover .phase-chip-dot { background:${G.meadow}; color:#fff; border-color: var(--meadow-text); transform:scale(1.08); }
-    .phase-chip-order {
-      position:absolute; top:-5px; right:-5px; width:15px; height:15px; border-radius:50%; background: var(--surface);
-      border:1.5px solid ${G.border}; color:${G.muted2}; font-size:8.5px; font-weight:800;
-      display:flex; align-items:center; justify-content:center; transition:all .15s;
-    }
-    .phase-chip:hover .phase-chip-order { border-color: var(--meadow-text); color: var(--meadow-text); }
-    .phase-chip-label { font-size:10.5px; font-weight:700; text-align:center; letter-spacing:0.4px; text-transform:uppercase; color:${G.ink}; line-height:1.3; max-width:100%; }
-    .phase-chip-handle { display:flex; align-items:center; justify-content:center; color:${G.muted2}; opacity:0; transition:opacity .15s; margin-top:-2px; }
-    .phase-chip:hover .phase-chip-handle, .phase-chip:focus-within .phase-chip-handle { opacity:1; }
-    .phase-chip-arrows { display:flex; gap:3px; margin-top:2px; opacity:0; transition:opacity .15s; }
-    .phase-chip:hover .phase-chip-arrows, .phase-chip:focus-within .phase-chip-arrows { opacity:1; }
-    .phase-chip-arrow { width:18px; height:18px; padding:0; border-radius:5px; border:1px solid ${G.border}; background: var(--surface); display:flex; align-items:center; justify-content:center; cursor:pointer; color:${G.muted2}; transition:all .15s; }
-    .phase-chip-arrow:hover:not(:disabled) { background:${G.meadowSoft}; border-color:${G.meadowBorder}; color: var(--meadow-text); }
-    .phase-chip-arrow:disabled { opacity:0.25; cursor:default; }
-    @media (max-width: 720px) {
-      .phase-reorder-track { flex-wrap:wrap; row-gap:22px; }
-      .phase-reorder-step { flex:0 0 25%; }
-    }
-
-    .prog-bar-wrap { height:6px; background:${G.borderLight}; border-radius:99px; overflow:hidden; margin-top:10px; box-shadow:inset 0 1px 2px rgba(0,0,0,0.05); width: 100%; }
-    .prog-bar-fill { height:100%; border-radius:99px; transition:width .6s cubic-bezier(.4,0,.2,1); }
-
-    @keyframes spin-r { to{transform:rotate(360deg)} }
-    .qr-gen-spin { animation: spin-r .9s linear infinite; transform-origin: center; }
-    @keyframes cshShimmer { 0%{background-position:-600px 0} 100%{background-position:600px 0} }
-    @keyframes cpToastIn { from{opacity:0;transform:scale(.96) translateY(12px)} to{opacity:1;transform:scale(1) translateY(0)} }
-    @keyframes cshFadeIn { from{opacity:0} to{opacity:1} }
-    @keyframes diag-bar { from { width:0 } }
-    
-    .csh-skeleton { background:linear-gradient(90deg,${G.hover} 25%,${G.borderLight} 50%,${G.hover} 75%); background-size:600px 100%; animation:cshShimmer 1.4s ease-in-out infinite; border-radius:7px; }
-    .cp-toast-wrap { position:fixed; bottom:24px; left:50%; z-index:9999; display:flex; flex-direction:column; gap:10px; align-items:center; pointer-events:none; transform:translateX(-50%); margin-left: 110px; }
-    .cp-toast { display:flex; align-items:center; gap:10px; padding:14px 22px; border-radius:12px; font-family:'Inter',sans-serif; font-size:13.5px; font-weight:600; animation:cpToastIn .25s cubic-bezier(.4,0,.2,1); white-space:nowrap; pointer-events:auto; box-shadow:0 8px 24px rgba(0,0,0,0.15); }
-    .cp-toast.success { background:${G.meadow}; color:#fff; border:1px solid ${G.meadowBorder}; }
-    .cp-toast.error { background: var(--surface); color:#DC2626; border:1px solid #FECACA; }
-    .cp-toast.info { background: var(--surface); color: var(--meadow-text); border:1px solid ${G.meadowBorder}; }
-    
-    .cp-tr-hover:nth-child(even) { background: ${G.bg}; }
-    .cp-tr-hover:hover { background: ${G.meadowSoft} !important; }
-
-    .csh-table-wrap::-webkit-scrollbar { width: 6px; height: 6px; }
-    .csh-table-wrap::-webkit-scrollbar-track { background: transparent; }
-    .csh-table-wrap::-webkit-scrollbar-thumb { background: ${G.border}; border-radius: 8px; }
-    .csh-table-wrap::-webkit-scrollbar-thumb:hover { background: ${G.muted2}; }
-
-    /* Failure Result UI */
-    .solve-result { border-radius:12px; border:1px solid ${G.border}; overflow:hidden; }
-    .solve-result.failed { border-color:${G.redBorder}; }
-    .solve-result-body { display:flex; align-items:flex-start; gap:14px; padding:18px 20px; }
-    .solve-result-body > div:last-child { flex:1; min-width:0; }
-    .solve-result-body p, .solve-result-body div { overflow-wrap:break-word; word-break:break-word; }
-    .solve-result-actions { display:flex; flex-wrap:wrap; gap:10px; padding:16px 28px; border-top:1px solid ${G.border}; background:var(--surface); justify-content:flex-end; }
-    .solve-result.failed   .solve-result-actions { border-color:${G.redBorder}; background:${G.redSoft}; }
-    .solve-result.complete .solve-result-actions { border-color:${G.meadowBorder}; background:var(--bg); }
-    .solve-action-btn { display:inline-flex; align-items:center; gap:8px; padding:10px 20px; border-radius:9px; font-family:'Inter',sans-serif; font-size:13px; font-weight:700; cursor:pointer; transition:all .2s; }
-    .solve-action-btn.primary { background:${G.meadow}; color:#fff; border:none; box-shadow:0 4px 12px rgba(0,0,0,0.2); }
-    .solve-action-btn.primary:hover:not(:disabled) { transform:translateY(-1px); box-shadow:0 6px 16px rgba(0,0,0,0.3); background:${G.meadowDeep}; }
-    .solve-action-btn.primary:disabled { opacity:.5; cursor:not-allowed; transform:none; box-shadow:none; }
-    .solve-action-btn.ghost { background: var(--surface); color:${G.ink}; border:1px solid ${G.border}; }
-    .solve-action-btn.ghost:hover { background:${G.bg}; border-color:${G.meadowBorder}; color: var(--meadow-text); }
-  `
-  document.head.appendChild(s)
-}
-
-/* ─────────────────────────── HELPERS ─────────────────────────── */
-
-function Skel({ w = '100%', h = 14, r = 7, style = {} }) {
-  return <div className="csh-skeleton" style={{ width: w, height: h, borderRadius: r, flexShrink: 0, ...style }} />
-}
-
-function useToast() {
-  const [toasts, setToasts] = useState([])
-  const toast = useCallback((msg, type = 'info', dur = 3000) => {
-    const id = Date.now() + Math.random()
-    setToasts(p => [...p, { id, message: msg, type }])
-    setTimeout(() => setToasts(p => p.filter(t => t.id !== id)), dur)
-  }, [])
-  return { toasts, toast }
-}
-
-function ToastContainer({ toasts }) {
-  const icons = {
-    success: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>,
-    error: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/></svg>,
-    info: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/></svg>,
-  }
-  return <div className="cp-toast-wrap">{toasts.map(t => <div key={t.id} className={`cp-toast ${t.type}`}>{icons[t.type]}{t.message}</div>)}</div>
-}
-
-function StatusBadge({ status }) {
-  const m = STATUS_COLORS[status] || STATUS_COLORS.draft
-  return <span style={{ padding: '3px 9px', borderRadius: 6, fontSize: 10.5, fontWeight: 700, background: m.bg, color: m.color, border: `1px solid ${m.border}` }}>{m.label}</span>
-}
-
-function RoundBadge({ semester, academicYear, light }) {
-  if (!semester) return null
-  return (
-    <span style={{
-      display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 13px',
-      borderRadius: 99, fontSize: 12, fontWeight: 700,
-      background: light ? 'rgba(255,255,255,0.2)' : G.hover,
-      color: light ? '#fff' : G.inkMid,
-      border: light ? '1px solid rgba(255,255,255,0.3)' : `1px solid ${G.border}`,
-    }}>
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke={light ? '#fff' : G.muted} strokeWidth="2.5"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/></svg>
-      {semester}{academicYear ? ` · ${academicYear}` : ''}
-    </span>
-  )
-}
-
-function QueueRail({ queue, myProgram, currentProgram }) {
-  const isDark = document.documentElement.getAttribute('data-mode') === 'dark'
-  if (!queue || queue.length === 0) return null
-  const items = queue.map((item, i) => {
-    const prog = typeof item === 'string' ? item : item.program
-    const status = typeof item === 'object' ? (item.status || 'waiting') : (prog === currentProgram ? 'active' : 'waiting')
-    return { prog, status, meta: Q_META[status] || Q_META.waiting, isMine: prog === myProgram }
-  })
-  // Equal-width flex columns (not fixed px) so the rail spreads across
-  // the whole card instead of clumping on one side with the rest left
-  // empty. Each column holds both its circle and its label, so they
-  // can't drift apart the way they used to when the connector line and
-  // the circle shared one box. Connector segments are drawn separately,
-  // positioned in percent between circle centers, so they still land
-  // exactly regardless of how wide each column ends up.
-  const n = items.length
-  const CIRCLE = 24
-  const MIN_COL = 42
-  return (
-    <div style={{ width: '100%', overflowX: 'auto' }}>
-      <div style={{ position: 'relative', minWidth: n * MIN_COL }}>
-        {n > 1 && (
-          <div style={{ position: 'absolute', top: CIRCLE / 2 - 1, left: `${50 / n}%`, right: `${50 / n}%`, height: 2 }}>
-            {items.slice(0, -1).map((it, i) => (
-              <div key={it.prog} style={{
-                position: 'absolute', left: `${(i / (n - 1)) * 100}%`, width: `${100 / (n - 1)}%`, height: 2, borderRadius: 99,
-                background: (it.status === 'active' || it.status === 'approved') ? G.meadowBorder : G.border,
-              }} />
-            ))}
-          </div>
-        )}
-        <div style={{ display: 'flex', position: 'relative' }}>
-          {items.map(({ prog, status, meta, isMine }) => (
-            <div key={prog} style={{ flex: `1 1 0`, minWidth: MIN_COL, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-              <div style={{
-                width: CIRCLE, height: CIRCLE, borderRadius: '50%', flexShrink: 0,
-                background: status === 'active' ? G.meadow : meta.bg,
-                border: isMine ? `2.5px solid ${G.meadowDeep}` : `1.5px solid ${meta.dot}`,
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                boxShadow: status === 'active' ? '0 0 0 4px rgba(0,0,0,0.15)' : isMine ? '0 0 0 3px rgba(0,0,0,0.12)' : 'none',
-                transition: 'all .25s',
-              }}>
-                {status === 'approved'
-                  ? <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke={G.meadowDeep} strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                  : status === 'generating'
-                    ? <svg className="qr-gen-spin" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke='#60A5FA' strokeWidth="3"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-                    : status === 'active'
-                      ? <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="3"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                      : <span style={{ width: 6, height: 6, borderRadius: '50%', background: meta.dot }} />
-                }
-              </div>
-              <div style={{ marginTop: 6, textAlign: 'center' }}>
-                <div style={{ fontSize: 11, fontWeight: isMine ? 800 : 700, color: isMine ? 'var(--meadow-text)' : G.ink, whiteSpace: 'nowrap' }}>{prog}</div>
-                <div style={{ fontSize: 8.5, fontWeight: 800, color: isMine ? 'var(--meadow-text-hover)' : meta.color, letterSpacing: '.4px', textTransform: 'uppercase', whiteSpace: 'nowrap', marginTop: 2 }}>
-                  {isMine ? 'You' : meta.label}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function RoomGroup({ title, all, selected, onToggle, onSelectAll, onClear, compact, usage }) {
-  if (!all || all.length === 0) {
-    return compact ? (
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', background: G.hover, borderRadius: 8, border: `1px dashed ${G.border}` }}>
-        <span style={{ fontSize: 12, fontWeight: 700, color: G.muted2 }}>{title}:</span>
-        <span style={{ fontSize: 12, color: G.muted }}>None configured by the admin yet</span>
-      </div>
-    ) : (
-      <div style={{ flex: 1, minWidth: 220 }}>
-        <div style={{ fontSize: 13, fontWeight: 800, color: G.ink, marginBottom: 8 }}>{title}</div>
-        <div style={{ fontSize: 12, color: G.muted, padding: '10px 12px', background: G.hover, borderRadius: 8 }}>No {title.toLowerCase()} configured by the admin yet.</div>
-      </div>
-    )
-  }
-  const allPicked = selected.length === all.length
-  return (
-    <div style={{ flex: 1, minWidth: 220 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 13, fontWeight: 800, color: G.ink }}>{title}</span>
-          <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--meadow-text)', background: G.meadowSoft, padding: '1.5px 8px', borderRadius: 99 }}>{selected.length}/{all.length}</span>
-        </div>
-        <button
-          onClick={() => (allPicked ? onClear() : onSelectAll())}
-          style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 11.5, fontWeight: 700, color: 'var(--meadow-text-hover)', fontFamily: "'Inter',sans-serif", padding: 0 }}
-        >
-          {allPicked ? 'Clear' : 'Select all'}
-        </button>
-      </div>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
-        {all.map(room => {
-          const picked = selected.includes(room)
-          const u = usage?.[room]
-          const badge = u && u.hours > 0.05
-            ? (u.pct >= 85 ? { bg: 'rgba(239, 68, 68, 0.1)', color: '#EF4444' } : u.pct >= 50 ? { bg: 'rgba(245, 158, 11, 0.1)', color: '#92400E' } : { bg: G.meadowSoft, color: 'var(--meadow-text)' })
-            : null
-          return (
-            <span key={room} className={`csh-room-chip${picked ? ' picked' : ''}`} onClick={() => onToggle(room)}
-              title={badge ? `${u.hours.toFixed(1)}h/week already booked by previously-approved programs (~${u.pct}% of this room's weekly capacity)` : 'Not used by any previously-approved program yet'}>
-              {picked && <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>}
-              {room}
-              {badge && (
-                <span style={{ marginLeft: 5, fontSize: 9.5, fontWeight: 800, padding: '1px 5px', borderRadius: 99, background: badge.bg, color: badge.color }}>
-                  {u.pct}%
-                </span>
-              )}
-            </span>
-          )
-        })}
-      </div>
-      {usage && Object.keys(usage).length > 0 && (
-        <div id="tour-room-usage-legend" style={{ fontSize: 10.5, color: G.muted2, marginTop: 7, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-          % shown is how full that room already is from programs approved ahead of you in the queue.
-        </div>
-      )}
-    </div>
-  )
-}
-
-function WizTopBar({ step, maxReached, onStepClick }) {
-  return (
-    <div className="wiz-topbar">
-      <div className="wiz-steps" style={{ animation: 'cshFadeIn .3s' }}>
-        {WIZ_STEPS.map((s, i) => {
-          const state = s.n < step ? 'done' : s.n === step ? 'active' : 'todo'
-          const clickable = s.n <= maxReached && s.n !== step
-          return (
-            <div key={s.n} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <div className={`wiz-step-node ${state}`} onClick={() => clickable && onStepClick(s.n)} style={{ cursor: clickable ? 'pointer' : 'default' }}>
-                <div className={`wiz-step-circle ${state}`}>
-                  {state === 'done'
-                    ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                    : s.n}
-                </div>
-                <span className={`wiz-step-label ${state}`}>{s.label}</span>
-              </div>
-              {i < WIZ_STEPS.length - 1 && <div className={`wiz-step-div${state === 'done' ? ' done' : ''}`} />}
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-function StepHeader({ number, title, subtitle, badge }) {
-  return (
-    <div style={{ display:'flex', alignItems:'center', gap:14, padding:'16px 22px', borderRadius:14,
-      background: `linear-gradient(135deg, ${G.meadowDeep}, ${G.meadow})`, 
-      boxShadow: '0 4px 14px rgba(0,0,0,0.15)',
-      marginBottom:16, position:'relative', overflow:'hidden', flexShrink: 0 }}>
-      <div style={{ position:'absolute', top:-30, right:-20, width:100, height:100, borderRadius:'50%', background:'rgba(255,255,255,0.05)', pointerEvents:'none' }} />
-      <div style={{ width:32, height:32, borderRadius:'50%', background: 'rgba(255,255,255,0.2)', border: '1px solid rgba(255,255,255,0.3)',
-        display:'flex', alignItems:'center', justifyContent:'center', fontSize:13, fontWeight:800, color: '#fff', flexShrink:0, zIndex: 1 }}>
-        {number}
-      </div>
-      <div style={{ flex:1, minWidth:0, zIndex: 1 }}>
-        <div style={{ fontSize:16, fontWeight:800, color: '#fff', letterSpacing:'-0.3px', fontFamily:"'Poppins',sans-serif" }}>{title}</div>
-        <div style={{ fontSize:12.5, color: 'rgba(255,255,255,0.85)', fontWeight:500, marginTop:2 }}>{subtitle}</div>
-      </div>
-      <div style={{ zIndex: 1 }}>{badge}</div>
-    </div>
-  )
-}
-
-function PhaseTimeline({ currentPhaseIdx, status, progress, order, defaultOrder, onReorder, onReset, editable }) {
-  const idle = status === 'idle', done = status === 'complete'
-  const phaseKeys = (order && order.length ? order : DEFAULT_PHASE_KEYS)
-  const phases = phaseKeys.map(k => PHASE_BY_KEY[k]).filter(Boolean)
-  const isDefaultOrder = !defaultOrder || (phaseKeys.length === defaultOrder.length && phaseKeys.every((k, i) => k === defaultOrder[i]))
-  const canEdit = !!editable
-
-  return (
-    <div className="fadein">
-      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:10, gap:12 }}>
-        <span style={{ fontSize:13.5, fontWeight:700, color: idle ? G.muted2 : G.ink }}>
-          {idle ? '7 scheduling phases' : done ? 'All phases complete' : `Phase ${Math.min(currentPhaseIdx + 1, 7)} of 7 — ${phases[Math.min(currentPhaseIdx, 6)]?.label}`}
-        </span>
-        <div style={{ display:'flex', alignItems:'center', gap:12, flexShrink:0 }}>
-          {canEdit && (
-            <button
-              type="button"
-              onClick={onReset}
-              disabled={isDefaultOrder}
-              style={{ background:'none', border:'none', padding:0, fontSize:11.5, fontWeight:700, color: isDefaultOrder ? G.muted2 : 'var(--meadow-text)', cursor: isDefaultOrder ? 'default' : 'pointer', opacity: isDefaultOrder ? 0.5 : 1 }}>
-              Reset to Default
-            </button>
-          )}
-          <span style={{ fontSize:14, fontWeight:800, color: idle ? G.muted2 : done ? 'var(--meadow-text-hover)' : 'var(--meadow-text)' }}>{idle ? '—' : `${progress}%`}</span>
-        </div>
-      </div>
-      <div className="prog-bar-wrap">
-        <div className="prog-bar-fill" style={{ width:`${idle ? 0 : progress}%`, background: done ? `linear-gradient(90deg,${G.meadowSoft},${G.meadow})` : `linear-gradient(90deg,${G.meadowBorder},${G.meadowDeep})` }} />
-      </div>
-
-      {canEdit ? (
-        <PhaseReorderList phases={phases} onReorder={onReorder} />
-      ) : (
-        <div className="phase-track">
-          {phases.map((ph, i) => {
-            const phaseDone = done || i < currentPhaseIdx, phaseActive = !done && !idle && i === currentPhaseIdx
-            return (
-              <div key={ph.key} className="phase-step">
-                {i < phases.length - 1 && <div className="phase-connector" style={{ background: (phaseDone && !idle) ? G.meadow : G.border }} />}
-                <div className="phase-dot" style={{ background: idle ? G.hover : phaseDone ? G.meadow : phaseActive ? 'var(--surface)' : G.bg, border: idle ? `2px solid ${G.border}` : phaseActive ? `2.5px solid ${G.meadowDeep}` : phaseDone ? 'none' : `2px solid ${G.border}`, boxShadow: phaseActive ? `0 0 0 4px rgba(0,0,0,0.15)` : 'none' }}>
-                  {phaseDone && !idle ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
-                    : phaseActive ? <div style={{ width:10, height:10, borderRadius:'50%', background:G.meadowDeep }} /> : null}
-                </div>
-                <span className="phase-label" style={{ color: idle ? G.muted2 : phaseDone ? 'var(--meadow-text-hover)' : phaseActive ? G.ink : G.muted2 }}>{ph.short}</span>
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
-}
-
-/* Drag-and-drop (+ keyboard) reorderable list of scheduling phases.
-   - Mouse/touch: grab a phase and drag; a thin green marker previews where
-     it will land, and the phase fades while it's being dragged.
-   - Keyboard: tab to the handle, press Enter/Space to "pick up" the phase,
-     Arrow Up/Down to move it, Enter/Space again (or Escape) to drop it.
-   Each dot shows the phase's short name (e.g. "Y1") with its position
-   number as a small badge, so the order is readable at a glance while
-   still keying the badge to the arrow buttons underneath. */
-function PhaseReorderList({ phases, onReorder }) {
-  const [dragIndex, setDragIndex] = useState(null)
-  const [overIndex, setOverIndex] = useState(null)
-  const [grabbedIndex, setGrabbedIndex] = useState(null) // keyboard mode
-  const dragImgRef = useRef(null)
-
-  function handleDragStart(e, index) {
-    setDragIndex(index)
-    // Use a transparent 1px drag image so the browser's default ghost
-    // doesn't fight with our own CSS-driven "dragging" opacity state.
-    if (dragImgRef.current) e.dataTransfer.setDragImage(dragImgRef.current, 0, 0)
-    e.dataTransfer.effectAllowed = 'move'
-  }
-
-  function handleDragOver(e, index) {
-    e.preventDefault()
-    if (dragIndex === null || index === dragIndex) { setOverIndex(null); return }
-    setOverIndex(index)
-  }
-
-  function handleDrop(e, index) {
-    e.preventDefault()
-    if (dragIndex !== null && index !== dragIndex) onReorder(dragIndex, index)
-    setDragIndex(null); setOverIndex(null)
-  }
-
-  function handleDragEnd() {
-    setDragIndex(null); setOverIndex(null)
-  }
-
-  function handleHandleKeyDown(e, index) {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      setGrabbedIndex(g => (g === index ? null : index))
-    } else if (e.key === 'Escape' && grabbedIndex !== null) {
-      e.preventDefault()
-      setGrabbedIndex(null)
-    } else if (grabbedIndex === index && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-      e.preventDefault()
-      const target = index + (e.key === 'ArrowUp' ? -1 : 1)
-      if (target < 0 || target >= phases.length) return
-      onReorder(index, target)
-      setGrabbedIndex(target)
-    }
-  }
-
-  return (
-    <div role="listbox" aria-label="Scheduling phase order" id="tour-sch-phase-order">
-      {/* invisible 0x0 image used to suppress the native drag ghost */}
-      <div ref={dragImgRef} style={{ width:1, height:1, opacity:0, position:'absolute' }} />
-
-      <div className="phase-reorder-hint">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="9" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="15" cy="18" r="1.3"/></svg>
-        Drag a phase to reorder — earlier phases get first pick of rooms and faculty
-      </div>
-
-      <div className="phase-reorder-track">
-        {phases.map((ph, i) => {
-          const isDragging = dragIndex === i
-          const isGrabbed = grabbedIndex === i
-          const dropClass = overIndex === i ? (overIndex > dragIndex ? 'drop-after' : 'drop-before') : ''
-          return (
-            <div key={ph.key} className="phase-reorder-step">
-              {i < phases.length - 1 && <div className="phase-reorder-connector" />}
-              <div
-                className={`phase-chip${isDragging ? ' dragging' : ''}${isGrabbed ? ' keyboard-grabbed' : ''}${dropClass ? ' ' + dropClass : ''}`}
-                draggable
-                role="option"
-                aria-selected={isGrabbed}
-                onDragStart={e => handleDragStart(e, i)}
-                onDragOver={e => handleDragOver(e, i)}
-                onDrop={e => handleDrop(e, i)}
-                onDragEnd={handleDragEnd}
-              >
-                <div className="phase-chip-dot">
-                  {ph.short}
-                  <span className="phase-chip-order">{i + 1}</span>
-                </div>
-                <span className="phase-chip-label">{ph.label}</span>
-                <button
-                  type="button"
-                  className="phase-chip-handle"
-                  tabIndex={0}
-                  aria-label={`${ph.label}. Position ${i + 1} of ${phases.length}. Press Enter to pick up, then arrow keys to move.`}
-                  onKeyDown={e => handleHandleKeyDown(e, i)}
-                >
-                  <svg width="14" height="8" viewBox="0 0 14 8" fill="currentColor"><circle cx="2" cy="2" r="1.3"/><circle cx="7" cy="2" r="1.3"/><circle cx="12" cy="2" r="1.3"/><circle cx="2" cy="6" r="1.3"/><circle cx="7" cy="6" r="1.3"/><circle cx="12" cy="6" r="1.3"/></svg>
-                </button>
-                <div className="phase-chip-arrows">
-                  <button
-                    type="button"
-                    className="phase-chip-arrow"
-                    onClick={() => onReorder(i, i - 1)}
-                    disabled={i === 0}
-                    aria-label={`Move ${ph.label} earlier`}>
-                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="15 18 9 12 15 6"/></svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="phase-chip-arrow"
-                    onClick={() => onReorder(i, i + 1)}
-                    disabled={i === phases.length - 1}
-                    aria-label={`Move ${ph.label} later`}>
-                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><polyline points="9 18 15 12 9 6"/></svg>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-function MasterScheduleModal({ onClose, masterEvents }) {
-  const [activeDay, setActiveDay] = useState('Monday')
-  
-  const gridDayEvents = useMemo(() => masterEvents.filter(e => e.day === activeDay), [masterEvents, activeDay])
-  const gridUniqueRooms = useMemo(() => Array.from(new Set(masterEvents.map(e => e.room))).sort(), [masterEvents])
-
-  const content = (
-    <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'var(--bg)', zIndex: 9999, height: '100dvh', padding: '24px 32px', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-      
-      <div style={{ display: 'flex', gap: 12, marginBottom: 16, alignItems: 'center' }}>
-        <div>
-          <h2 style={{ fontSize: 18, fontWeight: 800, margin: 0, color: G.ink }}>Master Schedule Grid</h2>
-          <p style={{ fontSize: 13, margin: 0, marginTop: 4, color: G.muted }}>Live approved queue events</p>
-        </div>
-        <div style={{ flex: 1 }} />
-        <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4 }}>
-          {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map(d => (
-            <button key={d} onClick={() => setActiveDay(d)} 
-              style={{
-                padding: '6px 13px', borderRadius: 20, fontSize: 12, fontWeight: 500,
-                cursor: 'pointer', border: '1px solid var(--border)',
-                background: activeDay === d ? `linear-gradient(135deg, ${G.meadow}, ${G.meadowDeep})` : 'var(--surface)',
-                color: activeDay === d ? '#fff' : G.muted,
-                transition: 'all .15s', whiteSpace: 'nowrap',
-                boxShadow: activeDay === d ? '0 2px 8px rgba(0,0,0,.3)' : 'none'
-              }}>
-              {d}
-            </button>
-          ))}
-        </div>
-        <div style={{ flex: 1 }} />
-        <button onClick={onClose} style={{ padding: '8px 16px', borderRadius: 8, background: 'var(--surface)', border: `1px solid ${G.border}`, color: G.ink, cursor: 'pointer', fontWeight: 600 }}>
-          Close Grid
-        </button>
-      </div>
-
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', background: 'var(--surface)', borderRadius: 12, border: `1px solid ${G.border}` }}>
-        <TimeGrid 
-          propStartHour={Number(globalSettings?.time?.start_time) || 7}
-          propEndHour={Number(globalSettings?.time?.end_time) || 21}
-          rooms={gridUniqueRooms} dayEvents={gridDayEvents} conflictMap={buildConflictMap(gridDayEvents)}
-          locked={true} gridSize="normal" fullscreen={true}
-          ambientConflictIds={new Set()} ambientMergeIds={new Set()}
-          conflictingDragIds={new Set()} dragConflictBands={[]}
-          mergedIds={new Set()} allEvents={masterEvents} availabilityMap={new Map()}
-        />
-      </div>
-    </div>
-  )
-  
-  return createPortal(content, document.body)
-}
-
-// ── Master Schedule Analytics Panel ──
-function CoordinatorAnalytics({ masterEvents }) {
-  const [showGrid, setShowGrid] = useState(false);
-  
-  const roomProgramUsage = useMemo(() => {
-    const data = {};
-    const programs = new Set();
-    let maxHours = 0;
-
-    for (const ev of masterEvents) {
-      if (!ev.room || ev.room === 'TBA') continue;
-      if (!ev.program) continue;
-
-      const h = _periodHours(ev.period) || 0;
-      if (h <= 0) continue;
-      
-      if (!data[ev.room]) data[ev.room] = { room: ev.room, total: 0 };
-      data[ev.room][ev.program] = (data[ev.room][ev.program] || 0) + h;
-      data[ev.room].total += h;
-      programs.add(ev.program);
-    }
-    
-    // Sort alphabetically by room name so it's easy to read
-    const arr = Object.values(data).sort((a,b) => a.room.localeCompare(b.room));
-    arr.forEach(d => { if(d.total > maxHours) maxHours = d.total });
-
-    return { data: arr, programs: Array.from(programs).sort(), maxHours };
-  }, [masterEvents]);
-
-  const dayCoverage = useMemo(() => {
-    const counts = {};
-    for (const ev of masterEvents) {
-      if (!ev.day || ev.day === 'TBA') continue;
-      counts[ev.day] = (counts[ev.day] || 0) + 1;
-    }
-    const daysOrder = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-    return daysOrder.filter(d => counts[d] !== undefined).map(d => ({ day: d, events: counts[d] }));
-  }, [masterEvents]);
-  
-  const programHours = useMemo(() => {
-    const counts = {};
-    for (const ev of masterEvents) {
-      if (!ev.program) continue;
-      counts[ev.program] = (counts[ev.program] || 0) + (_periodHours(ev.period) || 0);
-    }
-    return Object.entries(counts).map(([prog, h]) => ({ program: prog, hours: h })).sort((a,b) => b.hours - a.hours);
-  }, [masterEvents]);
-
-  const sessionTypeData = useMemo(() => {
-    let lec = 0, lab = 0;
-    for (const ev of masterEvents) {
-      const t = (ev.session || 'lecture').toLowerCase();
-      if (t === 'lab' || t === 'laboratory') lab++;
-      else lec++; // 'practicum' and everything else just grouped under Lecture
-    }
-    const res = [];
-    if (lec > 0) res.push({ name: 'Lecture', value: lec });
-    if (lab > 0) res.push({ name: 'Lab', value: lab });
-    return res;
-  }, [masterEvents]);
-
-  const COLORS = ['#10B981', '#38BDF8', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#6366F1', '#14B8A6', '#F43F5E'];
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      {showGrid && <MasterScheduleModal onClose={() => setShowGrid(false)} masterEvents={masterEvents} />}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div>
-          <h3 style={{ fontSize: 15, fontWeight: 800, margin: 0, color: G.ink }}>Live Queue Analytics</h3>
-          <p style={{ fontSize: 12.5, color: G.muted, margin: 0, marginTop: 4 }}>
-            Detailed breakdown of the {masterEvents.length} events from previously approved programs in the live queue.
-          </p>
-        </div>
-        <button className="btn-primary" onClick={() => setShowGrid(true)} style={{ padding: '8px 16px', fontSize: 12 }}>
-          View Live Queue Grid
-        </button>
-      </div>
-
-      {masterEvents.length === 0 ? (
-        <div style={{ padding: '40px', textAlign: 'center', background: G.hover, borderRadius: 12, border: `1px solid ${G.border}` }}>
-          <p style={{ fontSize: 13, color: G.muted, margin: 0, fontWeight: 600 }}>No approved schedules yet to analyze.</p>
-        </div>
-      ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(450px, 1fr))', gap: 16 }}>
-          
-          <div className="sch-card" style={{ padding: 16, gridColumn: '1 / -1' }}>
-            <h4 style={{ fontSize: 13, fontWeight: 800, color: G.ink, margin: '0 0 4px 0' }}>Room Occupancy by Program (All Rooms)</h4>
-            <p style={{ fontSize: 11.5, color: G.muted, margin: '0 0 16px 0' }}>Shows how many hours each room is booked for, broken down by program. TBA events are excluded.</p>
-            <div style={{ height: Math.max(300, roomProgramUsage.data.length * 36), overflowY: 'auto', paddingRight: 8 }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={roomProgramUsage.data} layout="vertical" margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
-                  <XAxis type="number" tick={{ fontSize: 11, fill: G.muted }} axisLine={false} tickLine={false} domain={[0, Math.ceil(roomProgramUsage.maxHours + 5)]} />
-                  <YAxis type="category" dataKey="room" tick={{ fontSize: 11, fill: G.ink, fontWeight: 700 }} axisLine={false} tickLine={false} width={100} />
-                  <Tooltip cursor={{ fill: G.hover }} contentStyle={{ borderRadius: 8, border: `1px solid ${G.border}`, fontSize: 12, fontWeight: 600 }} />
-                  <Legend wrapperStyle={{ fontSize: 11, fontWeight: 600, color: G.ink }} />
-                  {roomProgramUsage.programs.map((prog, i) => (
-                    <Bar key={prog} dataKey={prog} stackId="a" fill={COLORS[i % COLORS.length]} maxBarSize={24} />
-                  ))}
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="sch-card" style={{ padding: 16, gridColumn: '1 / -1' }}>
-            <h4 style={{ fontSize: 13, fontWeight: 800, color: G.ink, margin: '0 0 4px 0' }}>Events per Day</h4>
-            <p style={{ fontSize: 11.5, color: G.muted, margin: '0 0 16px 0' }}>Distribution of scheduled events across the week.</p>
-            <div style={{ height: 280 }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dayCoverage} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <XAxis dataKey="day" tick={{ fontSize: 11, fill: G.muted }} axisLine={false} tickLine={false} interval={0} />
-                  <YAxis tick={{ fontSize: 11, fill: G.muted }} axisLine={false} tickLine={false} />
-                  <Tooltip cursor={{ fill: G.hover }} contentStyle={{ borderRadius: 8, border: `1px solid ${G.border}`, fontSize: 12, fontWeight: 600 }} />
-                  <Bar dataKey="events" fill="#38BDF8" radius={[4, 4, 0, 0]} maxBarSize={40} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="sch-card" style={{ padding: 16 }}>
-            <h4 style={{ fontSize: 13, fontWeight: 800, color: G.ink, margin: '0 0 4px 0' }}>Total Hours Generated</h4>
-            <p style={{ fontSize: 11.5, color: G.muted, margin: '0 0 16px 0' }}>Total scheduled hours produced by each program.</p>
-            <div style={{ height: 280 }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={programHours} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <XAxis dataKey="program" tick={{ fontSize: 11, fill: G.muted }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 11, fill: G.muted }} axisLine={false} tickLine={false} />
-                  <Tooltip cursor={{ fill: G.hover }} contentStyle={{ borderRadius: 8, border: `1px solid ${G.border}`, fontSize: 12, fontWeight: 600 }} />
-                  <Bar dataKey="hours" radius={[4, 4, 0, 0]} maxBarSize={40}>
-                    {programHours.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          <div className="sch-card" style={{ padding: 16 }}>
-            <h4 style={{ fontSize: 13, fontWeight: 800, color: G.ink, margin: '0 0 4px 0' }}>Event Session Types</h4>
-            <p style={{ fontSize: 11.5, color: G.muted, margin: '0 0 16px 0' }}>Proportion of Lecture vs Lab events across the live queue.</p>
-            <div style={{ height: 280 }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={sessionTypeData}
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={60}
-                    outerRadius={90}
-                    paddingAngle={3}
-                    dataKey="value"
-                    nameKey="name"
-                  >
-                    {sessionTypeData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={COLORS[(index + 3) % COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip contentStyle={{ borderRadius: 8, border: `1px solid ${G.border}`, fontSize: 12, fontWeight: 600 }} />
-                  <Legend wrapperStyle={{ fontSize: 11, fontWeight: 600, color: G.ink }} />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-        </div>
-      )}
-    </div>
-  );
-}
-
-function CoordinatorCheckPanel({ semester, masterEvents }) {
-  const [diag, setDiag] = useState(null)
-  const [diagLoading, setDiagLoading] = useState(false)
-  const [diagError, setDiagError] = useState(null)
-  const [diagTab, setDiagTab] = useState('checks')
-  const { coordinatorProgram } = useAuth()
-
-  async function runDiagnostic() {
-    setDiagLoading(true); setDiagError(null);
-    try {
-      // masterEvents comes from the parent page, which already fetched it
-      // once in loadAll() — reading it again here would double the cost of
-      // an already-expensive call (the master schedule's events live one
-      // doc per session in Firestore, so this is O(sessions) reads, not 1).
-      const [courses, selectedRooms, settings] = await Promise.all([
-        coordGetCourses(),
-        coordGetSelectedRooms(),
-        coordGetSettings(),
-      ]);
-      const roomHoursBooked = summarizeRoomHours(masterEvents);
-
-      const checks = [];
-      const recs = [];
-      let failCount = 0;
-      let warnCount = 0;
-
-      const selectedLec = selectedRooms?.lecture || [];
-      const selectedLab = selectedRooms?.lab || [];
-      const courseList = courses || [];
-
-      // ── Per-Type Demand Math (lecture and lab are NOT interchangeable rooms) ──
-      // Mirrors the admin pre-diagnostic model:
-      //  - 1 lecture unit ≈ 1 contact hour/week
-      //  - 1 lab unit ≈ 3 contact hours/week (split into two sessions by the solver)
-      //  - NSTP/GEC blocks are merged in pairs by the solver — two blocks share
-      //    one room slot, so their real room demand is roughly half the naive total
-      let lecDemandHours = 0;
-      let labDemandHours = 0;
-      let incompleteCourses = 0;
-      courseList.forEach(c => {
-        const hasLecField = c.unitsLecture !== undefined && c.unitsLecture !== null;
-        const hasLabField = c.unitsLab !== undefined && c.unitsLab !== null;
-        if (!hasLecField && !hasLabField) incompleteCourses++;
-
-        const lec = Number(c.unitsLecture) || 0;
-        const lab = Number(c.unitsLab) || 0;
-        const blocks = Number(c.blocks) || 1;
-        const code = (c.courseCode || '').toUpperCase();
-        const isMergedType = code.includes('NSTP') || code.startsWith('GEC') || (code.startsWith('MAT') && !code.startsWith('MATH'));
-        const lecBlocks = isMergedType ? Math.ceil(blocks / 2) : blocks;
-
-        lecDemandHours += lec * lecBlocks;
-        labDemandHours += (lab * 3) * blocks;
-      });
-
-      // Settings
-      const activeDays = (settings?.days || []).length || 6;
-      const startT = Number(settings?.time?.start_time) || 7;
-      const endT = Number(settings?.time?.end_time) || 21;
-      const hoursPerDay = endT - startT;
-
-      // ── Time Window Settings ──
-      if (!(settings?.days || []).length || hoursPerDay <= 0) {
-        checks.push({ id: 'time1', label: 'Time Window Settings', status: 'fail', detail: `Scheduling window looks misconfigured (${activeDays} day(s), ${hoursPerDay} hour(s)/day) — capacity can't be computed reliably.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'Invalid Time Window', body: 'Ask the admin to double-check the configured operating days and start/end times before generating.' });
-      } else {
-        checks.push({ id: 'time1', label: 'Time Window Settings', status: 'pass', detail: `${activeDays} operating day(s), ${hoursPerDay} hour(s)/day (${startT}:00–${endT}:00).` });
-      }
-
-      // System-wide fallback names, used only when the coordinator hasn't explicitly picked rooms of that type
-      const systemLecRoomNames = settings?.rooms?.lecture || [];
-      const systemLabRoomNames = settings?.rooms?.lab || [];
-      const systemLecRooms = systemLecRoomNames.length;
-      const systemLabRooms = systemLabRoomNames.length;
-      const effectiveLecRoomNames = selectedLec.length > 0 ? selectedLec : systemLecRoomNames;
-      const effectiveLabRoomNames = selectedLab.length > 0 ? selectedLab : systemLabRoomNames;
-      const effectiveLecRooms = effectiveLecRoomNames.length;
-      const effectiveLabRooms = effectiveLabRoomNames.length;
-      const lecCapacityHours = effectiveLecRooms * activeDays * hoursPerDay;
-      const labCapacityHours = effectiveLabRooms * activeDays * hoursPerDay;
-      const lecFallback = selectedLec.length === 0 && systemLecRooms > 0;
-      const labFallback = selectedLab.length === 0 && systemLabRooms > 0;
-
-      // ── Hours other, already-approved programs have claimed in these same
-      // rooms — the merge injects these as pre-bookings before your solve
-      // runs, so they're not actually free capacity even though nothing
-      // you've generated yet uses them. Net them out before judging whether
-      // your demand fits, or "capacity" here would overstate what's real.
-      const lecBookedHours = effectiveLecRoomNames.reduce((sum, r) => sum + (roomHoursBooked[r] || 0), 0);
-      const labBookedHours = effectiveLabRoomNames.reduce((sum, r) => sum + (roomHoursBooked[r] || 0), 0);
-      const lecAvailableHours = Math.max(0, lecCapacityHours - lecBookedHours);
-      const labAvailableHours = Math.max(0, labCapacityHours - labBookedHours);
-
-      if (lecBookedHours > 0 || labBookedHours > 0) {
-        checks.push({
-          id: 'room-overlap',
-          label: 'Room Overlap — Other Programs',
-          status: 'info',
-          detail: `Programs already approved ahead of you in the queue occupy ${lecBookedHours.toFixed(1)}h of lecture time and ${labBookedHours.toFixed(1)}h of lab time in your selected rooms. That's already subtracted from the capacity checks below, so the merge won't double-book those slots.`
-        });
-      }
-
-      // ── Courses ──
-      if (courseList.length === 0) {
-        checks.push({ id: 'c1', label: 'Courses', status: 'fail', detail: `No courses found for ${coordinatorProgram} in ${semester}.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'Missing Course Data', body: 'The admin has not uploaded courses for your program. Contact the administrator before generating.' });
-      } else {
-        checks.push({ id: 'c1', label: 'Courses', status: 'pass', detail: `${courseList.length} courses loaded for ${coordinatorProgram}.` });
-      }
-
-      // ── Course Data Completeness ──
-      if (incompleteCourses > 0) {
-        checks.push({ id: 'data1', label: 'Course Data Completeness', status: 'warn', detail: `${incompleteCourses} course(s) have no lecture/lab unit values set and were counted as 0 hours — demand totals below may be understated.` });
-        warnCount++;
-        recs.push({ type: 'warning', title: 'Incomplete Course Data', body: `${incompleteCourses} course(s) are missing unitsLecture/unitsLab. Ask the admin to verify them — otherwise the readiness numbers may look better than reality.` });
-      }
-
-      // ── Lecture Room Capacity ── (compared against hours actually still
-      // free — i.e. after subtracting what other approved programs already
-      // hold in these rooms — not the room's raw theoretical capacity)
-      const lecCourses = courseList.filter(c => (Number(c.unitsLecture) || 0) > 0);
-      const lecBookedNote = lecBookedHours > 0 ? ` (${lecCapacityHours}h raw − ${lecBookedHours.toFixed(1)}h already booked by other programs)` : '';
-      if (lecDemandHours > 0 && effectiveLecRooms === 0) {
-        checks.push({ id: 'cap-lec', label: 'Lecture Room Capacity', status: 'fail', detail: `${lecCourses.length} course(s) need ${lecDemandHours}h of lecture time, but no lecture room is selected or configured.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'No Lecture Rooms Available', body: 'Select at least one lecture room in Step 1, or ask the admin to configure lecture rooms for your program.' });
-      } else if (lecDemandHours > lecAvailableHours) {
-        const short = lecDemandHours - lecAvailableHours;
-        checks.push({ id: 'cap-lec', label: 'Lecture Room Capacity', status: 'fail', detail: `Lecture demand is ${lecDemandHours}h, but only ${lecAvailableHours.toFixed(1)}h is actually free in your ${effectiveLecRooms} lecture room(s)${lecBookedNote} — short by ${short.toFixed(1)}h.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'Insufficient Lecture Capacity', body: `You're short ${short.toFixed(1)} lecture-hour(s)${lecBookedHours > 0 ? ', partly because other approved programs already hold time in these rooms' : ''}. Select more (or different, less-contested) lecture rooms in Step 1.` });
-      } else {
-        const util = lecAvailableHours ? Math.round((lecDemandHours / lecAvailableHours) * 100) : 0;
-        if (lecDemandHours > 0 && util >= 85) {
-          checks.push({ id: 'cap-lec', label: 'Lecture Room Capacity', status: 'warn', detail: `Lecture rooms are ${util}% utilized (${lecDemandHours}h of ${lecAvailableHours.toFixed(1)}h actually free${lecBookedNote})${lecFallback ? ' — using system rooms since none are explicitly selected' : ''} — tight, but should fit.` });
-          warnCount++;
-          if (lecFallback) recs.push({ type: 'warning', title: 'Lecture Rooms Not Explicitly Selected', body: 'Utilization is already tight and you\'re relying on system-wide lecture rooms, which may get contested by other programs. Select specific lecture rooms in Step 1.' });
-        } else {
-          checks.push({ id: 'cap-lec', label: 'Lecture Room Capacity', status: 'pass', detail: lecDemandHours > 0 ? `Lecture demand is ${lecDemandHours}h, within ${lecAvailableHours.toFixed(1)}h actually free (${util}% utilized)${lecBookedNote}${lecFallback ? ', using system rooms' : ''}.` : 'No courses in this program require dedicated lecture sessions.' });
-        }
-      }
-
-      // ── Lab Room Capacity (kept separate — a lab room shortfall can't be papered over with extra lecture rooms) ──
-      const labCourses = courseList.filter(c => (Number(c.unitsLab) || 0) > 0);
-      const labBookedNote = labBookedHours > 0 ? ` (${labCapacityHours}h raw − ${labBookedHours.toFixed(1)}h already booked by other programs)` : '';
-      if (labDemandHours > 0 && effectiveLabRooms === 0) {
-        checks.push({ id: 'cap-lab', label: 'Lab Room Capacity', status: 'fail', detail: `${labCourses.length} course(s) require ${labDemandHours}h of lab time, but no lab room exists or is selected for ${coordinatorProgram}.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'No Lab Rooms Available', body: 'The solver has no lab room to place required lab sessions in — extra lecture rooms will NOT fix this. Select lab rooms in Step 1, or ask the admin to configure lab rooms.' });
-      } else if (labDemandHours > labAvailableHours) {
-        const short = labDemandHours - labAvailableHours;
-        checks.push({ id: 'cap-lab', label: 'Lab Room Capacity', status: 'fail', detail: `Lab demand is ${labDemandHours}h, but only ${labAvailableHours.toFixed(1)}h is actually free in your ${effectiveLabRooms} lab room(s)${labBookedNote} — short by ${short.toFixed(1)}h.` });
-        failCount++;
-        recs.push({ type: 'blocker', title: 'Insufficient Lab Capacity', body: `You're short ${short.toFixed(1)} lab-hour(s)${labBookedHours > 0 ? ', partly because other approved programs already hold time in these rooms' : ''}. Select more (or different, less-contested) lab rooms in Step 1.` });
-      } else {
-        const util = labAvailableHours ? Math.round((labDemandHours / labAvailableHours) * 100) : 0;
-        if (labDemandHours > 0 && util >= 85) {
-          checks.push({ id: 'cap-lab', label: 'Lab Room Capacity', status: 'warn', detail: `Lab rooms are ${util}% utilized (${labDemandHours}h of ${labAvailableHours.toFixed(1)}h actually free${labBookedNote})${labFallback ? ' — using system rooms since none are explicitly selected' : ''} — tight, but should fit.` });
-          warnCount++;
-          if (labFallback) recs.push({ type: 'warning', title: 'Lab Rooms Not Explicitly Selected', body: 'Utilization is already tight and you\'re relying on system-wide lab rooms, which may get contested by other programs. Select specific lab rooms in Step 1.' });
-        } else {
-          checks.push({ id: 'cap-lab', label: 'Lab Room Capacity', status: 'pass', detail: labDemandHours > 0 ? `Lab demand is ${labDemandHours}h, within ${labAvailableHours.toFixed(1)}h actually free (${util}% utilized)${labBookedNote}${labFallback ? ', using system rooms' : ''}.` : 'No courses in this program require dedicated lab sessions.' });
-        }
-      }
-
-      const verdict = failCount > 0 ? 'infeasible' : warnCount >= 2 ? 'at_risk' : warnCount > 0 ? 'tight' : 'feasible';
-      const verdictDetail = failCount > 0
-        ? 'Cannot generate until the blocking issue(s) above are resolved.'
-        : warnCount >= 2
-          ? 'Several warnings found — review the recommendations before generating.'
-          : warnCount > 0
-            ? 'Proceed with caution — one item may need attention.'
-            : 'All structural checks passed.';
-
-      const sectionCount = new Set(courseList.map(c => `${c.courseCode}__${c.blocks ?? ''}__${c.yearLevel ?? ''}`)).size;
-
-      setDiag({
-        verdict, verdictDetail,
-        summary: { failCount, warnCount, totalCourses: courseList.length, totalSections: sectionCount, lectureRooms: selectedLec.length, labRooms: selectedLab.length },
-        checks,
-        recommendations: recs,
-        accuracy_note: 'This check catches definite resource shortfalls with high accuracy but cannot predict interaction effects between multiple constraints or edge cases in the solver. A "feasible" verdict does not guarantee a perfect schedule — always review the result after solving.'
-      });
-    } catch (err) {
-      setDiagError({ title: 'Failed to run readiness check', message: err.message || 'An unexpected error occurred.' });
-    } finally {
-      setDiagLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (semester && coordinatorProgram) runDiagnostic()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [semester, masterEvents, coordinatorProgram])
-
-  if (!semester) {
-    return (
-      <div className="sch-card" style={{ padding: '40px 20px', textAlign: 'center', background: 'var(--bg)' }}>
-        <div style={{ fontSize: 13, color: G.muted, fontWeight: 500 }}>Waiting for the active queue to determine the academic term...</div>
-      </div>
-    )
-  }
-
-  const verdict = diag ? (VERDICT_META[diag.verdict] || VERDICT_META.likely_feasible) : null
-
-  return (
-    <div className="sch-card" style={{ padding: '20px' }}>
-      <div style={{ animation: 'cshFadeIn .3s' }}>
-        {diagLoading && !diag && (
-          <div style={{ display:'flex', flexDirection:'column', gap:10, padding:'8px 0' }}>
-            <Skel h={56} r={10} /><Skel h={56} r={10} /><Skel h={56} r={10} />
-          </div>
-        )}
-
-        {diagError && !diagLoading && (
-          <div>
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, padding: '14px 16px', borderRadius: 10, background: 'rgba(239, 68, 68, 0.05)', border: '1px solid #FECACA' }}>
-              <div style={{ width: 32, height: 32, borderRadius: 8, background: 'rgba(239, 68, 68, 0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke='#EF4444' strokeWidth="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-              </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 700, color: '#FCA5A5', marginBottom: 4 }}>{diagError.title}</div>
-                <div style={{ fontSize: 12.5, color: '#EF4444', lineHeight: 1.5 }}>{diagError.message}</div>
-              </div>
-            </div>
-            <button onClick={runDiagnostic} style={{ marginTop: 10, background: 'none', border: 'none', cursor: 'pointer', color: 'var(--meadow-text)', fontSize: 13, fontWeight: 700, fontFamily: "'Inter',sans-serif", padding: 0 }}>Retry check →</button>
-          </div>
-        )}
-
-        {diag && !diagLoading && (
-          <div>
-            <div style={{ padding:'14px 16px', borderRadius:10, background: verdict.bg, border: `1px solid ${verdict.border}`, display:'flex', alignItems:'center', justifyContent:'space-between', gap:14, flexWrap:'wrap', marginBottom: 12 }}>
-              <div style={{ display:'flex', alignItems:'center', gap:14 }}>
-                <div style={{ width:44, height:44, borderRadius:11, background:verdict.color, color: '#fff', display:'flex', alignItems:'center', justifyContent:'center', fontSize:18, fontWeight:800, flexShrink:0, boxShadow: '0 2px 8px rgba(0,0,0,0.1)' }}>{verdict.icon}</div>
-                <div>
-                  <div style={{ fontSize:15, fontWeight:800, color:verdict.color }}>{verdict.label}</div>
-                  <div style={{ fontSize:12.5, color:G.ink, marginTop:2, maxWidth:480, fontWeight: 500 }}>{diag.verdictDetail}</div>
-                </div>
-              </div>
-              <div style={{ display:'flex', gap:18, flexShrink:0 }}>
-                {[
-                  { val:diag.summary.totalCourses,  label:'Courses'  },
-                  { val:diag.summary.totalSections, label:'Sections'},
-                  { val:diag.summary.lectureRooms,  label:'Lec Rooms'},
-                  { val:diag.summary.labRooms,      label:'Lab Rooms'},
-                ].map(s => (
-                  <div key={s.label} style={{ textAlign:'center' }}>
-                    <div style={{ fontSize:18, fontWeight:800, color:verdict.color, lineHeight:1 }}>{s.val}</div>
-                    <div style={{ fontSize:10, color:G.muted2, marginTop:4, fontWeight:700, textTransform:'uppercase', letterSpacing:'.5px' }}>{s.label}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div style={{ display:'flex', gap:8, marginBottom: 14 }}>
-              <button onClick={() => setDiagTab('checks')} className={`r-tab ${diagTab === 'checks' ? 'active' : ''}`}>Checks ({diag.checks.length})</button>
-              <button onClick={() => setDiagTab('recs')} className={`r-tab ${diagTab === 'recs' ? 'active' : ''}`}>Recommendations ({diag.recommendations.length})</button>
-              <button onClick={() => setDiagTab('analytics')} className={`r-tab ${diagTab === 'analytics' ? 'active' : ''}`}>Analytics</button>
-              <span style={{ flex: 1 }} />
-              <button className="check-btn" onClick={runDiagnostic} disabled={diagLoading}>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.2"/></svg> Refresh
-              </button>
-            </div>
-
-            {diagTab === 'checks' && (
-              <div>
-                {diag.checks.map((chk, i) => {
-                  const cm = CHECK_META[chk.status] || CHECK_META.pass
-                  return (
-                    <div key={chk.id} className="diag-check-row" style={{ animationDelay:`${i*0.04}s` }}>
-                      <div style={{ width:28, height:28, borderRadius:8, background:cm.bg, border:`1px solid ${cm.border}`, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0, marginTop:2 }}>
-                        <div style={{ width:10, height:10, borderRadius:'50%', background:cm.dot }}/>
-                      </div>
-                      <div style={{ flex:1, minWidth:0 }}>
-                        <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:4 }}>
-                          <span style={{ fontSize:13.5, fontWeight:700, color:G.ink }}>{chk.label}</span>
-                          <span style={{ fontSize:11, fontWeight:700, padding:'2px 10px', borderRadius:99, background:cm.bg, color:cm.color, border:`1px solid ${cm.border}` }}>{cm.label}</span>
-                        </div>
-                        <p style={{ fontSize:12.5, color:G.muted, margin:0, lineHeight:1.55 }}>{chk.detail}</p>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {diagTab === 'recs' && (
-              <div style={{ display:'flex', flexDirection:'column', gap:12 }}>
-                {diag.recommendations.length === 0 && <div style={{ textAlign:'center', padding:'24px 0', color:G.muted, fontSize:13, fontWeight:500 }}>No recommendations — everything looks good.</div>}
-                {diag.recommendations.map((rec, i) => {
-                  const rm = REC_META[rec.type] || REC_META.suggestion
-                  const icons = { blocker: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>, warning: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>, suggestion: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>, success: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg> }
-                  return (
-                    <div key={i} className="diag-rec" style={{ background:rm.bg, borderColor:rm.border }}>
-                      <div style={{ width:32, height:32, borderRadius:8, background:rm.border, color:rm.color, display:'flex', alignItems:'center', justifyContent:'center', flexShrink:0, marginTop:2 }}>{icons[rec.type]}</div>
-                      <div>
-                        <div style={{ fontSize:13.5, fontWeight:700, color:G.ink, marginBottom:4 }}>{rec.title}</div>
-                        <p style={{ fontSize:12.5, color:G.muted, margin:0, lineHeight:1.55 }}>{rec.body}</p>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-            
-            {diagTab === 'analytics' && (
-              <CoordinatorAnalytics masterEvents={masterEvents} />
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
-
-/* ─────────────────────────── PAGE EXPORT ─────────────────────────── */
-
+import { G, PHASES, PHASE_BY_KEY, DEFAULT_PHASE_KEYS, VERDICT_META, CHECK_META, _periodHours, summarizeRoomHours, REC_META, Q_META, STATUS_COLORS, WIZ_STEPS, Skel, useToast, ToastContainer, StatusBadge, RoundBadge, QueueRail, RoomGroup, WizTopBar, WizMobileStepper, StepHeader, PhaseTimeline, PhaseReorderList, MasterScheduleModal, CoordinatorAnalytics, POLICY_CAT_ORDER, classifyCode, policyPool, CoordinatorCheckPanel } from './parts/CoordSchedulerPage.parts'
 
       export default function CoordSchedulerPage() {
   const { coordinatorProgram } = useAuth()
@@ -1485,6 +241,67 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
     suggestions: ['Check your room selection and time constraints.']
   };
 
+  // Failure modal, per-run rules and "place by hand after a failure". The same flow as the admin page,
+  // except rule changes here live in React state only and are sent with that one generation.
+  const [failure, setFailure] = useState(null)
+  const [failureOpen, setFailureOpen] = useState(false)
+  const [policyOverride, setPolicyOverride] = useState(null)   // { GROUP: { setting: value } } | null. Never saved.
+  const [rulesOpen, setRulesOpen] = useState(false)
+  const [appliedFixes, setAppliedFixes] = useState([])         // rule changes made from the failure modal (undoable)
+  const lastPidRef = useRef(null)                              // process id of the latest generation from this page
+  const failureShownRef = useRef(null)                         // which run the modal already opened for
+  const errorRef = useRef(genError)
+  errorRef.current = genError
+  const [manualResume, setManualResume] = useState(null)       // { from, solved: [phaseKey] } | null
+  const manualResumeRef = useRef(null)
+  manualResumeRef.current = manualResume
+  const attemptEventsRef = useRef([])
+  // Both wrappers must keep one identity across renders (the modal refetches when fetchRequirements
+  // changes), so they read refs instead of state.
+  const fetchManualRequirements = useCallback(async (sem, order) => {
+    const data = await coordGetManualRequirements(sem, order)
+    const r = manualResumeRef.current
+    if (!r) return data
+    const done = new Set(r.solved)
+    return { ...data, requirements: (data?.requirements || []).filter(q => !done.has(q.phase)) }
+  }, [])
+  const fetchManualRecommendations = useCallback(
+    args => coordGetManualRecommendations({ ...args, preBooked: manualResumeRef.current ? attemptEventsRef.current : [] }),
+    [])
+
+  // Program-scoped Load Plan state
+  const [assignmentStrategy, setAssignmentStrategy] = useState(() => {
+    try { return localStorage.getItem('assigna_coord_assignment_strategy') === 'load_first' ? 'load_first' : 'time_first' } catch { return 'time_first' }
+  })
+  const [strictLoadPlan, setStrictLoadPlan] = useState(false)
+  const [loadPlanModalOpen, setLoadPlanModalOpen] = useState(false)
+  const [loadPlanVersion, setLoadPlanVersion] = useState(0)
+  const [deptFaculty, setDeptFaculty] = useState([])
+  const [selectedFacultyPool, setSelectedFacultyPool] = useState([])
+  const [facultyCommitments, setFacultyCommitments] = useState({})
+  const [coordPolicy, setCoordPolicy] = useState(null)
+  const [loadPlanMeta, setLoadPlanMeta] = useState({
+    loading: false,
+    plannedCount: 0,
+    totalSections: 0,
+    majorPlannedCount: 0,
+    majorTotalSections: 0,
+    errorCount: 0,
+    warnCount: 0,
+  })
+  const coordLoadPlanApi = useMemo(() => ({
+    getLoadPlan: coordGetLoadPlan,
+    saveLoadPlan: coordSaveLoadPlan,
+    suggestLoadPlan: coordSuggestLoadPlan,
+    deleteLoadPlan: coordDeleteLoadPlan,
+  }), [])
+
+  const selectAssignmentStrategy = useCallback((nextVal) => {
+    const v = nextVal === 'load_first' ? 'load_first' : 'time_first'
+    setAssignmentStrategy(v)
+    try { localStorage.setItem('assigna_coord_assignment_strategy', v) } catch { /* ignore */ }
+  }, [])
+
   const unselectedPreAssignedRooms = useMemo(() => {
     const missing = [];
     const selLecSet = new Set(selLecture);
@@ -1567,6 +384,110 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
   const hasQueue = turnData?.queueId != null
   const roundSemester = turnData?.semester
   const roundAY = turnData?.academicYear
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([
+      coordGetFaculty(false).catch(() => []),
+      coordGetSelectedFaculty().catch(() => ({ faculty: [] })),
+      getSchedulingPolicy().catch(() => null),
+      coordGetFacultyCommitments().catch(() => ({ byFaculty: {} })),
+    ]).then(([facs, sel, polRes, commitsRes]) => {
+      if (cancelled) return
+      setDeptFaculty(Array.isArray(facs) ? facs : [])
+      setSelectedFacultyPool(Array.isArray(sel?.faculty) ? sel.faculty : [])
+      setCoordPolicy(polRes?.policy || polRes || null)
+      setFacultyCommitments(commitsRes?.byFaculty || {})
+    })
+    return () => { cancelled = true }
+  }, [loadPlanVersion])
+
+  const facultyPoolHealth = useMemo(() => {
+    const semNorm = String(roundSemester || '').trim().toLowerCase()
+    const semCourses = (courses || []).filter(c => {
+      if (!semNorm) return true
+      return String(c.semester || '1st Semester').trim().toLowerCase() === semNorm
+    })
+    const majors = semCourses.filter(c => !/^(GEC|MAT|NSTP|PE|PATHFIT)/i.test(String(c.courseCode || '').trim()))
+    const lecMult = Number(coordPolicy?.lectureHoursPerUnit || 1.0)
+    const labMult = Number(coordPolicy?.labHoursPerUnit || 3.0)
+    let demandUnits = 0
+    majors.forEach(c => {
+      const blks = Math.max(1, Number(c.blocks) || 1)
+      demandUnits += ((Number(c.unitsLecture) || 0) * lecMult + (Number(c.unitsLab) || 0) * labMult) * blks
+    })
+    demandUnits = Math.round(demandUnits * 10) / 10
+
+    const restricted = selectedFacultyPool.length > 0
+    const pool = restricted ? deptFaculty.filter(f => selectedFacultyPool.includes(f.name)) : deptFaculty
+    let regCap = 0
+    let maxCap = 0
+    const covered = new Set()
+    pool.forEach(f => {
+      const st = String(f.status || 'full-time').toLowerCase().replace(/[^a-z]/g, '')
+      const pt = st.startsWith('part') || st === 'pt'
+      const dl = (Array.isArray(f.deloading) ? f.deloading : []).reduce((acc, d) => acc + Math.max(0, Number(d?.units || 0)), 0)
+      const usedOther = Math.max(0, Number(facultyCommitments?.[f.name]?.units || 0))
+      regCap += Math.max(0, (pt ? 15 : 24) - dl - usedOther)
+      maxCap += Math.max(0, (pt ? 18 : 30) - dl - usedOther)
+      ;(f.specializations || []).forEach(sp => {
+        const code = String(sp?.courseCode || '').trim().toUpperCase()
+        if (code) covered.add(code)
+      })
+    })
+    regCap = Math.round(regCap * 10) / 10
+    maxCap = Math.round(maxCap * 10) / 10
+
+    const uncoveredMajors = Array.from(new Set(
+      majors.map(c => String(c.courseCode || '').trim().toUpperCase()).filter(code => code && !covered.has(code)),
+    ))
+    const shortUnits = Math.max(0, Math.round((demandUnits - maxCap) * 10) / 10)
+    const overRegularUnits = Math.max(0, Math.round((demandUnits - regCap) * 10) / 10)
+    const suggestedAdd = shortUnits > 0
+      ? Math.max(1, Math.ceil(shortUnits / 21))
+      : overRegularUnits > 0
+        ? Math.max(1, Math.ceil(overRegularUnits / 21))
+        : 0
+
+    return {
+      restricted,
+      poolCount: pool.length,
+      totalDept: deptFaculty.length,
+      demandUnits,
+      regCap,
+      maxCap,
+      shortUnits,
+      overRegularUnits,
+      suggestedAdd,
+      uncoveredMajors,
+      isShort: demandUnits > 0 && (pool.length === 0 || shortUnits > 0),
+      isTight: demandUnits > 0 && shortUnits === 0 && overRegularUnits > 0,
+    }
+  }, [courses, roundSemester, coordPolicy, deptFaculty, selectedFacultyPool, facultyCommitments])
+
+  useEffect(() => {
+    if (!roundSemester) return
+    let cancelled = false
+    setLoadPlanMeta(m => ({ ...m, loading: true }))
+    coordGetLoadPlan(roundSemester)
+      .then(res => {
+        if (cancelled) return
+        const issues = res?.issues || []
+        setLoadPlanMeta({
+          loading: false,
+          plannedCount: Number(res?.plannedCount || 0),
+          totalSections: Number(res?.totalSections || 0),
+          majorPlannedCount: Number(res?.majorPlannedCount ?? res?.plannedCount ?? 0),
+          majorTotalSections: Number(res?.majorTotalSections ?? res?.totalSections ?? 0),
+          errorCount: issues.filter(i => i.severity === 'error').length,
+          warnCount: issues.filter(i => i.severity === 'warning').length,
+        })
+      })
+      .catch(() => {
+        if (!cancelled) setLoadPlanMeta(m => ({ ...m, loading: false }))
+      })
+    return () => { cancelled = true }
+  }, [roundSemester, loadPlanVersion])
 
   // When the backend has no "turn" left to report for this coordinator, it
   // just omits queueId — which used to render as "No active queue", the same
@@ -1651,7 +572,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
         setAllRooms({ lecture: rooms?.lecture || [], lab: rooms?.lab || [] })
       setSelLecture(selected?.lecture || [])
       setSelLab(selected?.lab || [])
-      setMasterEvents(master?.schedule || [])
+      setMasterEvents(joinAdjacentHalves(master?.schedule || []))
       setGlobalSettings(settings)
     }).finally(() => { setLoadingInit(false); setRoomsLoading(false) })
   }
@@ -1716,8 +637,239 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
     }
   }, [wizStep, roundSemester, roundAY])
 
-  async function handleGenerate() {
+  /* ── Interactive / Manual placement ──────────────────────────────────────
+     Same flow as the admin generator, scoped to this coordinator's program and to the round the
+     queue is on. A plan holds the pins, the "left to auto" classes and the phase order. It autosaves
+     while open (localStorage first, then synced across devices) and its pins are only sent to the
+     solver in Manual mode. The term is fixed by the queue, so a plan made for another term is listed
+     but cannot be resumed. */
+  const [generationMode, setGenerationMode] = useState('auto') // 'auto' | 'manual'
+  const [manualModalOpen, setManualModalOpen] = useState(false)
+  const { TourComponent: ManualTourComponent, startTour: startManualTour } = useTour('coordSchedulerManual', MANUAL_TOUR_STEPS, manualModalOpen, { isPrimary: false })
+  const [manualLockedByReq, setManualLockedByReq] = useState({})
+  const [manualLockedEvents, setManualLockedEvents] = useState([])
+  const [manualSkipped, setManualSkipped] = useState({})
+  const [manualPlans, setManualPlans] = useState(() => listPlans())
+  const [activePlanId, setActivePlanId] = useState(null)
+  const planSaveWarnedRef = useRef(false)
+  const [savepoints, setSavepoints] = useState([])
+  const [autosave, setAutosave] = useState({ state: 'saved', at: null })
+  const pendingSaveRef = useRef(null)
+  const saveTimerRef = useRef(null)
+  const [syncStatus, setSyncStatus] = useState(() => planSync.getStatus())
+  const [planBusy, setPlanBusy] = useState(false)
+  const activePlanIdRef = useRef(null)
+
+  const pinnedCount = Object.keys(manualLockedByReq).length
+  const activePlan = manualPlans.find(p => p.id === activePlanId) || null
+  const flatPlanEvents = byReq => Object.values(byReq || {}).flatMap(e => (Array.isArray(e?.events) ? e.events : []))
+  const warnPlanSaveFailed = () => {
+    if (planSaveWarnedRef.current) return
+    planSaveWarnedRef.current = true
+    toast("Couldn't save your manual plan in this browser (storage is full or blocked).", 'error', 6000)
+  }
+  const planBlocked = () => {
+    if (statusState === 'running' || stopRequested) { toast('A schedule is generating. Try again once it finishes or is stopped.', 'error', 4000); return true }
+    if (!isMyTurn) { toast("Manual placement opens when it's your program's turn.", 'info', 4000); return true }
+    if (!roundSemester) { toast('No active round yet.', 'error', 4000); return true }
+    return false
+  }
+
+  function makePlan(extra = {}) {
+    const res = createPlan({
+      name: defaultPlanName(manualPlans, roundSemester, roundAY),
+      semester: roundSemester,
+      academicYear: roundAY || '',
+      form: null,
+      phaseOrder,
+      ...extra,
+    })
+    if (res.ok) planSync.schedulePush(res.plan.id)
+    return res
+  }
+
+  function startNewPlan({ openModal = true } = {}) {
+    if (planBlocked()) return
+    const res = makePlan({ lockedByReq: {}, skippedReqs: {} })
+    setManualPlans(res.plans)
+    if (!res.ok) warnPlanSaveFailed()
+    setManualLockedByReq({})
+    setManualLockedEvents([])
+    setManualSkipped({})
+    setActivePlanId(res.plan.id)
+    setGenerationMode('manual')
+    if (openModal) { goStep(3); setManualModalOpen(true) }
+  }
+
+  async function resumePlan(id, { openModal = true } = {}) {
+    let plan = manualPlans.find(p => p.id === id)
+    if (!plan) return
+    if (planBlocked()) return
+    if (plan.semester !== roundSemester || (plan.academicYear || '') !== (roundAY || '')) {
+      toast(`That plan is for ${[plan.semester, plan.academicYear].filter(Boolean).join(' ')}. Your current round is ${[roundSemester, roundAY].filter(Boolean).join(' ')}.`, 'error', 5000)
+      return
+    }
+    setPlanBusy(true)
+    try { plan = (await planSync.loadPlanState(id)) || null } catch { plan = listPlans().find(p => p.id === id) || null }
+    setPlanBusy(false)
+    setManualPlans(listPlans())
+    if (!plan) { toast('That plan no longer exists.', 'error', 4000); return }
+    if (plan.stub) { toast("Couldn't download this plan. Check your connection and try again.", 'error', 5000); return }
+    setPhaseOrder(plan.phaseOrder || null)
+    setManualLockedByReq(plan.lockedByReq || {})
+    setManualLockedEvents(flatPlanEvents(plan.lockedByReq))
+    setManualSkipped(plan.skippedReqs || {})
+    setGenerationMode('manual')
+    setActivePlanId(plan.id)
+    if (openModal) { goStep(3); setManualModalOpen(true) }
+  }
+
+  // Every way into the modal goes through here, so work is never left without a plan to save into
+  function openManualModal() {
+    if (planBlocked()) return
+    if (!activePlanId) {
+      const res = makePlan({ lockedByReq: manualLockedByReq, skippedReqs: manualSkipped })
+      setManualPlans(res.plans)
+      if (res.ok) setActivePlanId(res.plan.id)
+      else warnPlanSaveFailed()
+    }
+    setManualModalOpen(true)
+  }
+
+  function renameManualPlan(id, name) {
+    const res = renamePlan(id, name)
+    if (res) { setManualPlans(res.plans); if (!res.ok) warnPlanSaveFailed(); if (res.changed) planSync.schedulePush(id, 800) }
+  }
+
+  function deleteManualPlan(id) {
+    setManualPlans(deletePlan(id))
+    planSync.pushPending().catch(() => {})
+    if (id === activePlanId) {
+      setActivePlanId(null)
+      setManualLockedByReq({})
+      setManualLockedEvents([])
+      setManualSkipped({})
+    }
+  }
+
+  // Autosave the open plan: batched (500 ms), flushed when the modal closes, the tab hides, or the page unmounts.
+  const flushPlanSave = useCallback(() => {
+    clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = null
+    const p = pendingSaveRef.current
+    if (!p) return
+    pendingSaveRef.current = null
+    const res = updatePlan(p.id, p.patch)
+    if (res.changed) { setManualPlans(res.plans); planSync.schedulePush(p.id) }
+    if (res.ok) setAutosave({ state: 'saved', at: Date.now() })
+    else if (res.changed) { warnPlanSaveFailed(); setAutosave({ state: 'error', at: null }) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (!activePlanId) return
+    if (pendingSaveRef.current && pendingSaveRef.current.id !== activePlanId) flushPlanSave()
+    pendingSaveRef.current = { id: activePlanId, patch: { lockedByReq: manualLockedByReq, skippedReqs: manualSkipped, phaseOrder } }
+    setAutosave(a => (a.state === 'saving' ? a : { ...a, state: 'saving' }))
+    clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = setTimeout(flushPlanSave, 500)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePlanId, manualLockedByReq, manualSkipped, phaseOrder])
+
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden') { flushPlanSave(); planSync.pushPending().catch(() => {}) } }
+    window.addEventListener('beforeunload', flushPlanSave)
+    document.addEventListener('visibilitychange', onHide)
+    return () => {
+      window.removeEventListener('beforeunload', flushPlanSave)
+      document.removeEventListener('visibilitychange', onHide)
+      flushPlanSave()
+    }
+  }, [flushPlanSave])
+
+  // Cross-device sync: once on load, on tab focus (at most once a minute) and when back online. No polling.
+  activePlanIdRef.current = activePlanId
+  useEffect(() => {
+    const unsub = planSync.subscribe(st => {
+      setSyncStatus(st)
+      const all = listPlans()
+      setManualPlans(all)
+      const openId = activePlanIdRef.current
+      if (openId) {
+        if (!all.some(p => p.id === openId)) {
+          setActivePlanId(null)
+          toast('This plan was deleted on another device.', 'info', 5000)
+        } else {
+          setSavepoints(listSavepoints(openId))
+        }
+      }
+      if (st.conflict) {
+        toast('Another device changed this plan. Its version was kept as a savepoint.', 'info', 7000)
+        planSync.clearConflict()
+      }
+    })
+    planSync.syncAll().catch(() => {})
+    const onFocus = () => planSync.syncOnFocus()
+    const onOnline = () => planSync.syncAll().catch(() => {})
+    window.addEventListener('focus', onFocus)
+    window.addEventListener('online', onOnline)
+    return () => {
+      unsub()
+      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('online', onOnline)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    setSavepoints(activePlanId ? listSavepoints(activePlanId) : [])
+  }, [activePlanId])
+
+  function addSavepoint(label, snap, kind = 'manual') {
+    if (!activePlanId) return { ok: false, savepoints: [] }
+    const res = createSavepoint(activePlanId, {
+      label,
+      kind,
+      lockedByReq: snap?.lockedByReq ?? manualLockedByReq,
+      skippedReqs: snap?.skippedReqs ?? manualSkipped,
+    })
+    setSavepoints(res.savepoints)
+    if (res.ok && !res.duplicate) planSync.schedulePush(activePlanId, 0)
+    return res
+  }
+
+  function removeSavepoint(id) {
+    if (activePlanId) {
+      setSavepoints(deleteSavepoint(activePlanId, id))
+      planSync.pushPending().catch(() => {})
+    }
+  }
+
+  const loadSavepointFull = sp => planSync.loadSavepoint(activePlanId, sp.id)
+
+  // If the queue moves to another round, close the open plan and clear the working pins:
+  // pins from one term must never leak into another term's solve.
+  useEffect(() => {
+    if (!activePlanId) return
+    const plan = manualPlans.find(p => p.id === activePlanId)
+    if (plan && plan.semester === roundSemester && (plan.academicYear || '') === (roundAY || '')) return
+    setActivePlanId(null)
+    setManualLockedByReq({})
+    setManualLockedEvents([])
+    setManualSkipped({})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roundSemester, roundAY])
+
+  // opts.phaseOrder: use this order for this run (state set just before the call hasn't rendered yet)
+  // opts.resume: { from, freePhases } continues the failed attempt instead of starting over
+  // opts.policyOverride: the rule changes for this run (defaults to the ones in state)
+  async function handleGenerate(overrideLockedEvents = null, opts = {}) {
     if (!isMyTurn) return
+    const lockedToUse = Array.isArray(overrideLockedEvents) ? overrideLockedEvents : manualLockedEvents
+    if (generationMode === 'manual' && !Array.isArray(overrideLockedEvents) && lockedToUse.length === 0 && !opts?.resume) {
+      openManualModal()
+      return
+    }
     setStatus('running')
     setError(null)
     setErrorKind(null)
@@ -1725,16 +877,184 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
     setSaved(false)
     setSavedScheduleId(null)
     setProgress(0)
+    failureShownRef.current = null
+    setFailureOpen(false)
+    setManualResume(null)
+    const rules = opts?.policyOverride !== undefined ? opts.policyOverride : policyOverride
     try {
-      const r = await coordGenerate(roundSemester, phaseOrder)
+      const r = await coordGenerate(
+        roundSemester, opts?.phaseOrder ?? phaseOrder, generationMode === 'manual' ? lockedToUse : null,
+        {
+          resume: opts?.resume ?? null,
+          policyOverride: rules,
+          assignmentStrategy,
+          strictLoadPlan: assignmentStrategy === 'load_first' && strictLoadPlan,
+        },
+      )
+      lastPidRef.current = r.processId || r.process_id
       setProcessId(r.processId || r.process_id)
       setLabel([coordinatorProgram, roundSemester].filter(Boolean).join(' — '))
     } catch (err) {
-      const detail = err?.response?.data?.detail || 'Failed to start solver.'
+      const raw = err?.response?.data?.detail || 'Failed to start solver.'
+      const detail = Array.isArray(raw) ? raw.map(x => x?.msg || String(x)).join('\n') : String(raw)
+      const busy = /already running/i.test(detail)
       setStatus('failed')
       setError(detail)
-      setErrorKind(/already running/i.test(detail) ? 'busy' : 'error')
+      setErrorKind(busy ? 'busy' : 'error')
+      if (!busy) {
+        // The solver never started, so there is no backend diagnostic: explain it here.
+        const code = err?.response?.status
+        failureShownRef.current = '__start__'
+        const lines = detail.split('\n').filter(Boolean)
+        const standard = { id: 'standard', kind: 'retry_standard', label: 'Run with the standard rules', risk: 'none', params: {},
+          detail: 'Drops the rule changes for this run and generates with the dean\u2019s rules.' }
+        const editRules = { id: 'edit_rules', kind: 'goto', label: 'Change the rule changes', risk: 'none', recommended: true, params: { target: 'policy' },
+          detail: 'Opens the rules for this run so you can fix what\u2019s listed.' }
+        setFailure(
+          code === 410 ? { code: 'start_error', title: "That attempt can't be continued", reasons: lines, notes: [], fixes: [
+            { id: 'retry', kind: 'retry', label: 'Start over', risk: 'none', recommended: true, params: {}, detail: 'Runs everything again from the first phase.' }] }
+          : code === 400 && rules ? { code: 'bad_rules', title: "These rule changes can't be used", reasons: lines, notes: [], fixes: [editRules, standard] }
+          : { code: 'start_error', title: "The solver couldn't start", reasons: lines, notes: [], fixes: [
+            { id: 'retry', kind: 'retry', label: 'Try again', risk: 'none', recommended: true, params: {}, detail: 'Sends the same request again. Nothing is changed.' }] },
+        )
+        setFailureOpen(true)
+      }
     }
+  }
+
+  // ── Failure modal ──────────────────────────────────────────────────────────
+  // The backend writes one set of fixes for admins and coordinators. Coordinators can't change the school's
+  // hours or courses, and their rule changes are for this run only, so adjust what they're shown.
+  function forCoordinator(p) {
+    if (!p) return p
+    const fixes = (p.fixes || [])
+      .filter(f => !(f.kind === 'goto' && ['hours', 'courses'].includes(f.params?.target)))
+      .map(f => f.kind === 'policy_patch'
+        ? { ...f, detail: String(f.detail || '').replace(' You can switch them back on in Settings afterwards.', ' This applies to this run only. Nothing is saved to the admin settings.') }
+        : f)
+    return { ...p, fixes }
+  }
+
+  // When the poller reports 'failed', fetch the backend's explanation and open the modal.
+  useEffect(() => {
+    if (statusState !== 'failed' || genErrorKind === 'busy') return
+    const pid = lastPidRef.current || processId
+    if (!pid || failureShownRef.current === pid || failureShownRef.current === '__start__') return
+    // The solver store outlives this page, so a failure the coordinator already saw must not pop up again
+    // every time they come back to it.
+    let seen = null
+    try { seen = sessionStorage.getItem('assigna.coordFailureSeen') } catch { /* storage blocked */ }
+    if (seen === pid) { failureShownRef.current = pid; return }
+    failureShownRef.current = pid
+    try { sessionStorage.setItem('assigna.coordFailureSeen', pid) } catch { /* storage blocked */ }
+    ;(async () => {
+      let payload = null
+      try { payload = (await coordGetFailure(pid))?.failure || null } catch { /* fall back below */ }
+      if (!payload) {
+        const e = errorRef.current
+        payload = {
+          code: 'unknown', title: "The schedule couldn't be generated", notes: [], suggestions: [], fixes: [],
+          reasons: (e && typeof e === 'object' && e.reasons?.length) ? e.reasons : [typeof e === 'string' && e.trim() ? e : 'The solver stopped without saying why.'],
+        }
+      }
+      setFailure(forCoordinator(payload))
+      setFailureOpen(true)
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statusState, processId])
+
+  // The failed attempt this modal is about, in the shape handleGenerate's `resume` option takes.
+  function resumeFrom(freePhases = []) {
+    const from = failure?.partial?.process_id
+    return failure?.partial?.resumable && from ? { from, freePhases } : null
+  }
+
+  const mergeOverride = (prev, cat, patch) => ({ ...(prev || {}), [cat]: { ...((prev || {})[cat] || {}), ...patch } })
+
+  async function applyFailureFix(fix, mode = {}) {
+    const p = fix.params || {}
+    switch (fix.kind) {
+      case 'policy_patch': {
+        // Resolve this before changing anything, so a missing attempt fails the click instead of half-applying it.
+        const resume = mode.resume ? resumeFrom() : null
+        if (mode.resume && !resume) throw new Error("This attempt's progress isn't available any more. Use \u201cFix and start over\u201d.")
+        const next = mergeOverride(policyOverride, p.category, p.patch)
+        setPolicyOverride(next)           // React state only: nothing is sent to the admin settings
+        setAppliedFixes(a => [...a.filter(x => x.id !== fix.id), { id: fix.id, label: fix.label, category: p.category, keys: Object.keys(p.patch) }])
+        setFailureOpen(false)
+        toast(`${fix.label}. For this run only.`, 'info', 6000)
+        handleGenerate(null, { resume: resume || undefined, policyOverride: next })
+        return
+      }
+      case 'free_phases': {
+        const resume = resumeFrom(p.free_phases || [])
+        if (!resume) throw new Error("This attempt's progress isn't available any more. Start over instead.")
+        setFailureOpen(false)
+        handleGenerate(null, { resume })
+        return
+      }
+      case 'reorder_phase': {
+        if (!Array.isArray(p.order) || p.order.length === 0) throw new Error('This fix has no phase order to use.')
+        setPhaseOrder(p.order)
+        setFailureOpen(false)
+        handleGenerate(null, { phaseOrder: p.order })
+        return
+      }
+      case 'retry_without_locked':
+        // An empty list for this run only. The manual plan itself is untouched.
+        setFailureOpen(false)
+        handleGenerate([])
+        return
+      case 'open_manual': {
+        // After a partly successful attempt: keep what it placed and only ask for the rest.
+        const resume = p.resumable ? resumeFrom() : null
+        if (resume) {
+          const att = await coordGetAttemptEvents(resume.from)   // throws (shown on the card) if it's gone
+          attemptEventsRef.current = att?.events || []
+          const solved = failure.partial.solved || []
+          setManualResume({ from: resume.from, solved: solved.map(s => s.phase) })
+          const n = solved.reduce((t, s) => t + s.events, 0)
+          toast(`${n} class${n !== 1 ? 'es' : ''} from the failed attempt stay in place. You'll only see what's left.`, 'info', 7000)
+        } else {
+          setManualResume(null)
+        }
+        setGenerationMode('manual')
+        setFailureOpen(false)
+        openManualModal()
+        return
+      }
+      case 'goto': {
+        setFailureOpen(false)
+        if (p.target === 'rooms') { goStep(1); return }
+        if (p.target === 'policy') { setRulesOpen(true); return }
+        throw new Error('That setting is managed by your admin.')
+      }
+      case 'retry_standard':
+        setPolicyOverride(null)
+        setAppliedFixes([])
+        setFailureOpen(false)
+        handleGenerate(null, { policyOverride: null })
+        return
+      case 'retry':
+        setFailureOpen(false)
+        handleGenerate(null)
+        return
+      default:
+        throw new Error('This page does not know how to apply that fix.')
+    }
+  }
+
+  async function undoAppliedFix(entry) {
+    setPolicyOverride(prev => {
+      const cat = { ...((prev || {})[entry.category] || {}) }
+      entry.keys.forEach(k => { delete cat[k] })
+      const next = { ...(prev || {}) }
+      if (Object.keys(cat).length) next[entry.category] = cat
+      else delete next[entry.category]
+      return Object.keys(next).length ? next : null
+    })
+    setAppliedFixes(a => a.filter(x => x !== entry))
+    toast('Back to the standard rule for this run.', 'success', 3000)
   }
 
   async function handleCancel() {
@@ -1863,7 +1183,8 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
   const [overlayMaster, setOverlayMaster] = useState(false)
   const [isMaximized, setIsMaximized] = useState(false)
   
-  const events = result?.schedule || result?.events || []
+  // Back-to-back halves of one class show as one block
+  const events = useMemo(() => joinAdjacentHalves(result?.schedule || result?.events || []), [result])
   
   const combinedEventsForGrid = useMemo(() => {
     if (!overlayMaster) return events
@@ -1909,12 +1230,13 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
         ? createPortal(<div id="tour-wiz-nav" style={{ display: 'flex', alignItems: 'center', gap: 10 }}><WizTopBar step={wizStep} maxReached={maxReached} onStepClick={goStep} /></div>, portalTarget) 
         : <div id="tour-wiz-nav" style={{ display: 'flex', alignItems: 'center', gap: 10 }}><WizTopBar step={wizStep} maxReached={maxReached} onStepClick={goStep} /></div>
       }
+      <WizMobileStepper step={wizStep} maxReached={maxReached} onStepClick={goStep} />
 
       <div className="wiz-body">
         <div key={wizStep} className={`wiz-slide wiz-slide-${slideDir}${(wizStep === 3 && statusState === 'running') ? ' no-scroll' : ''}${wizStep === 1 ? ' step1-slide' : ''}`}>
 
           {wizStep === 1 && (
-            <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            <div className="sch-step1-wrap">
               <StepHeader
                 number={1}
                 title="Queue & Room Setup"
@@ -1996,7 +1318,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                   </div>
 
                   <div id="tour-room-selection" style={{ background: 'var(--surface)', border: `1px solid ${G.border}`, borderRadius: 12, overflow: 'hidden', boxShadow: '0 2px 12px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-                    <div style={{ padding: '12px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
+                    <div style={{ padding: '12px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, flexShrink: 0 }}>
                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <div style={{ width: 34, height: 34, borderRadius: 9, background: 'var(--bg)', display: 'flex', alignItems: 'center', justifyContent: 'center', border: `1px solid ${G.border}`, overflow: 'hidden', flexShrink: 0 }}>
                              <img src={roomsIcon} alt="" style={{ width: 20, height: 20, objectFit: 'contain' }} />
@@ -2141,6 +1463,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                               <div style={{ fontSize: 11.5, color: G.muted, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}>
                                 {sch.eventCount != null && <span style={{ fontWeight: 600 }}>{sch.eventCount} events</span>}
                               </div>
+                              {sch.status === 'draft' && sch.rejectionFeedback && (
+                                <div style={{ marginTop: 7, padding: '6px 10px', borderRadius: 8, background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(220, 38, 38, 0.28)', color: '#B91C1C', fontSize: 11.5, fontWeight: 500, lineHeight: 1.4 }}>
+                                  {sch.rejectionFeedback}
+                                </div>
+                              )}
                               
                               {sch.status === 'draft' && !isRenaming && (
                                 <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
@@ -2203,7 +1530,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
               />
 
               {statusState === 'running' && (
-                <div className="fadein sch-card" style={{ flex:1, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', gap:14, padding:'16px 28px', position:'relative', overflow:'hidden', minHeight:0 }}>
+                <div className="fadein sch-card sch-running-card" style={{ flex:1, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', gap:14, padding:'16px 28px', position:'relative', overflow:'hidden', minHeight:0 }}>
                   <div style={{ position:'absolute', inset:0, background:`linear-gradient(160deg, ${G.meadowSoft} 0%, var(--surface) 55%, ${G.bg} 100%)`, pointerEvents:'none' }} />
 
                   <div style={{ position:'relative', zIndex:1, flexShrink:0 }}>
@@ -2224,19 +1551,70 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
               )}
 
               {statusState !== 'running' && (
+                <>
                 <div className="sch-card" id="tour-solver-engine">
                   <div className="sch-card-header">
-                    <div style={{ flex: 1 }}>
-                      <h2 className="sch-card-title">Solver engine</h2>
+                    <div style={{ flex: '1 1 200px', minWidth: 0 }}>
+                      <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
+                        <h2 className="sch-card-title" style={{ margin:0 }}>Solver engine</h2>
+                        {pinnedCount > 0 && (
+                          <span style={{ fontSize:10.5, fontWeight:700, padding:'2px 8px', borderRadius:999, background:'var(--meadow-soft)', color:'var(--meadow-text)', border:'1px solid var(--meadow-border)', whiteSpace:'nowrap' }}>
+                            {pinnedCount} pinned
+                          </span>
+                        )}
+                      </div>
                       <p className="sch-card-sub" style={{ marginTop: 0 }}>{totalRoomsPicked} room{totalRoomsPicked === 1 ? '' : 's'} selected to evaluate.</p>
                     </div>
-                    <button className="action-btn solve" onClick={handleGenerate} disabled={!canGenerate} style={{ padding:'11px 26px', fontSize:13.5, flexShrink:0 }}>
+                    <div className="sch-solve-controls">
+                      <div id="tour-solver-mode" style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap', justifyContent:'flex-start' }}>
+                      <div style={{ display:'inline-flex', padding:2, borderRadius:9, background:'var(--bg)', border:'1px solid var(--border)' }}>
+                        <button type="button" onClick={() => setGenerationMode('auto')}
+                          style={{ padding:'5px 11px', borderRadius:7, border:'none', cursor:'pointer', fontSize:11.5, fontWeight:700, fontFamily:"'Inter',sans-serif",
+                            background: generationMode === 'auto' ? 'var(--surface)' : 'transparent', color: generationMode === 'auto' ? G.ink : G.muted,
+                            boxShadow: generationMode === 'auto' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none' }}>
+                          Automated
+                        </button>
+                        <button type="button" disabled={!canGenerate} onClick={() => { setGenerationMode('manual'); openManualModal() }}
+                          style={{ padding:'5px 11px', borderRadius:7, border:'none', cursor: canGenerate ? 'pointer' : 'not-allowed', fontSize:11.5, fontWeight:700, fontFamily:"'Inter',sans-serif",
+                            background: generationMode === 'manual' ? 'var(--meadow-soft)' : 'transparent', color: generationMode === 'manual' ? 'var(--meadow-text)' : G.muted,
+                            opacity: canGenerate ? 1 : 0.5 }}>
+                          Manual
+                        </button>
+                      </div>
+                      {generationMode === 'manual' && (
+                        <button type="button" onClick={openManualModal} disabled={!canGenerate}
+                          style={{ display:'inline-flex', alignItems:'center', gap:6, padding:'7px 12px', whiteSpace:'nowrap', borderRadius:8,
+                            border:'1px solid var(--meadow-border)', background:'var(--meadow-soft)', color:'var(--meadow-text)', fontSize:12, fontWeight:700,
+                            cursor: canGenerate ? 'pointer' : 'not-allowed', opacity: canGenerate ? 1 : 0.5 }}>
+                          {pinnedCount > 0 ? `Edit picks (${pinnedCount})` : 'Place classes'}
+                        </button>
+                      )}
+                      <button type="button" onClick={() => setRulesOpen(true)} disabled={!canGenerate}
+                        title="Change the placement rules for this generation only. Nothing is saved."
+                        style={{ display:'inline-flex', alignItems:'center', gap:6, padding:'7px 12px', whiteSpace:'nowrap', borderRadius:8,
+                          border: `1px solid ${policyOverride ? 'var(--meadow-border)' : 'var(--border)'}`,
+                          background: policyOverride ? 'var(--meadow-soft)' : 'var(--surface)', color: policyOverride ? 'var(--meadow-text)' : G.muted,
+                          fontSize:12, fontWeight:700, cursor: canGenerate ? 'pointer' : 'not-allowed', opacity: canGenerate ? 1 : 0.5 }}>
+                        {policyOverride ? 'Rules for this run (changed)' : 'Rules for this run'}
+                      </button>
+                    </div>
+                    <button className="action-btn solve" onClick={handleGenerate} disabled={!canGenerate} style={{ padding:'10px 22px', fontSize:13, flexShrink:0, whiteSpace:'nowrap' }}>
                       {statusState === 'complete' || statusState === 'failed'
-                        ? <><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.2"/></svg> Re-generate</>
-                        : <><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start Solver</>
+                        ? <><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.2"/></svg> Re-generate</>
+                        : <><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polygon points="5 3 19 12 5 21 5 3"/></svg> {generationMode === 'manual' && pinnedCount === 0 ? 'Place classes' : 'Start Solver'}</>
                       }
                     </button>
+                    </div>
                   </div>
+
+                  {policyOverride && (
+                    <div role="status" style={{ display:'flex', flexWrap:'wrap', alignItems:'center', gap:10, padding:'10px 20px', background:'var(--meadow-soft)', borderBottom:`1px solid ${G.meadowBorder}`, fontSize:12.5, color:'var(--meadow-text)', fontWeight:600 }}>
+                      <span style={{ fontWeight:800 }}>Rules changed for this run only</span>
+                      <span style={{ flex:1, minWidth:200 }}>{describeOverride(policyOverride).join(' · ')}</span>
+                      <button type="button" className="solve-action-btn ghost" style={{ padding:'5px 11px', fontSize:12 }} onClick={() => setRulesOpen(true)}>Edit</button>
+                      <button type="button" className="solve-action-btn ghost" style={{ padding:'5px 11px', fontSize:12 }} onClick={() => { setPolicyOverride(null); setAppliedFixes([]) }}>Use the standard rules</button>
+                    </div>
+                  )}
 
                   <div className="sch-card-body">
                     <div id="tour-phase-timeline">
@@ -2260,7 +1638,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                           </div>
                           <div>
                             <div style={{ fontSize:16, fontWeight:800, color:'#92400E', marginBottom:3 }}>Solver Is Busy</div>
-                            <div style={{ fontSize:13.5, color:'#92400E', fontWeight:500 }}>Only one schedule can be generated system-wide at a time — another coordinator (or the admin) currently has the solver running. Your room selection is unaffected — wait a bit and try again.</div>
+                            <div style={{ fontSize:13.5, color:'#92400E', fontWeight:500 }}>Only one schedule can be generated system-wide at a time — another program chair (or the Dean) currently has the solver running. Your room selection is unaffected — wait a bit and try again.</div>
                           </div>
                         </div>
                         <div className="solve-result-actions">
@@ -2309,6 +1687,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                           </div>
                         </div>
                         <div className="solve-result-actions">
+                          {failure && (
+                            <button className="solve-action-btn ghost" onClick={() => setFailureOpen(true)}>
+                              See how to fix it
+                            </button>
+                          )}
                           <button className="solve-action-btn ghost" onClick={() => goStep(1)}>
                             Adjust Room Selection
                           </button>
@@ -2342,6 +1725,285 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                     )}
                   </div>
                 </div>
+
+                {/* Program-scoped Faculty Assignment & Load Plan card (matches Solver engine card) */}
+                <div className="sch-card" style={{ marginTop: 14 }}>
+                  <div className="sch-card-header" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <div className="sch-card-title">Faculty Assignment</div>
+                        <span style={{
+                          fontSize: 10.5, fontWeight: 700, padding: '2px 8px', borderRadius: 99,
+                          background: 'var(--meadow-soft)', color: 'var(--meadow-text)', border: '1px solid var(--meadow-border)',
+                        }}>
+                          {coordinatorProgram} Load Plan
+                        </span>
+                        <ReadinessInfoBadge
+                          title="Schedule First vs. Plan Loads First"
+                          label="How Faculty Assignment works"
+                          items={[
+                            { label: 'Schedule first (Recommended)', text: 'Places class times and rooms first, then automatically assigns the best-fit teachers from your Faculty Pool.' },
+                            { label: 'Plan loads first', text: `Lets you decide who teaches each ${coordinatorProgram} section ahead of time, then builds the timetable around your Load Plan.` },
+                            { label: 'Strict mode', text: 'By default, if a room or time slot is too tight, the solver asks before adjusting a planned assignment. Turn on Strict mode to stop instead of changing any planned teacher.' },
+                          ]}
+                        />
+                      </div>
+                      <div className="sch-card-sub">
+                        {assignmentStrategy === 'load_first'
+                          ? `Builds the timetable around ${coordinatorProgram}'s saved Load Plan.`
+                          : 'Builds the timetable first, then assigns the best-fit teachers from your Faculty Pool.'}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      <div
+                        role="radiogroup"
+                        aria-label="Faculty assignment strategy"
+                        style={{ display: 'inline-flex', padding: 2, borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg)', gap: 2 }}
+                      >
+                        {[
+                          ['time_first', 'Schedule first'],
+                          ['load_first', 'Plan loads first'],
+                        ].map(([key, lbl]) => {
+                          const active = assignmentStrategy === key
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => selectAssignmentStrategy(key)}
+                              style={{
+                                padding: '5px 11px',
+                                borderRadius: 6,
+                                border: 'none',
+                                background: active ? 'var(--meadow-soft)' : 'transparent',
+                                color: active ? 'var(--meadow-text)' : 'var(--muted)',
+                                fontSize: 12,
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                fontFamily: 'inherit',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {lbl}
+                            </button>
+                          )
+                        })}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setLoadPlanModalOpen(true)}
+                        disabled={stopRequested}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '7px 13px',
+                          borderRadius: 8,
+                          border: assignmentStrategy === 'load_first' ? 'none' : '1px solid var(--meadow-border)',
+                          background: assignmentStrategy === 'load_first'
+                            ? 'linear-gradient(135deg, var(--meadow), var(--meadow-deep))'
+                            : 'var(--meadow-soft)',
+                          color: assignmentStrategy === 'load_first' ? '#fff' : 'var(--meadow-text)',
+                          fontSize: 12,
+                          fontWeight: 700,
+                          cursor: stopRequested ? 'not-allowed' : 'pointer',
+                          fontFamily: 'inherit',
+                          whiteSpace: 'nowrap',
+                          boxShadow: assignmentStrategy === 'load_first' ? '0 2px 8px rgba(0,0,0,0.18)' : 'none',
+                        }}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
+                          <rect x="3" y="4" width="18" height="16" rx="2" />
+                          <line x1="8" y1="9" x2="16" y2="9" />
+                          <line x1="8" y1="13" x2="14" y2="13" />
+                        </svg>
+                        Open Load Plan
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="sch-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {/* Compact 2-tile status strip: Faculty Pool + Load Plan progress */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 10 }}>
+                      {/* Pool tile */}
+                      <div style={{
+                        padding: '10px 13px',
+                        borderRadius: 10,
+                        border: '1px solid var(--border)',
+                        background: 'var(--bg)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted2)' }}>
+                            Faculty Pool
+                          </div>
+                          <div style={{ fontSize: 13, fontWeight: 800, color: 'var(--ink)', marginTop: 2 }}>
+                            {facultyPoolHealth.restricted
+                              ? `${facultyPoolHealth.poolCount} selected teachers`
+                              : `All ${facultyPoolHealth.totalDept} dept teachers`}
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 1 }}>
+                            {facultyPoolHealth.regCap}u remaining regular capacity
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate('/coordinator/faculty')}
+                          style={{
+                            padding: '5px 10px',
+                            borderRadius: 7,
+                            border: '1px solid var(--border)',
+                            background: 'var(--surface)',
+                            color: 'var(--ink)',
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            fontFamily: 'inherit',
+                          }}
+                        >
+                          Manage →
+                        </button>
+                      </div>
+
+                      {/* Load Plan progress tile */}
+                      {(() => {
+                        const totalMaj = loadPlanMeta.majorTotalSections || 0
+                        const plannedMaj = loadPlanMeta.majorPlannedCount || 0
+                        const pct = totalMaj > 0 ? Math.min(100, Math.round((plannedMaj / totalMaj) * 100)) : 0
+                        return (
+                          <div style={{
+                            padding: '10px 13px',
+                            borderRadius: 10,
+                            border: `1px solid ${loadPlanMeta.errorCount > 0 ? 'rgba(220,38,38,0.30)' : 'var(--border)'}`,
+                            background: 'var(--bg)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            justifyContent: 'center',
+                            gap: 6,
+                          }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted2)' }}>
+                                Saved Load Plan
+                              </span>
+                              <span style={{ fontSize: 11.5, fontWeight: 800, color: loadPlanMeta.errorCount > 0 ? '#dc2626' : plannedMaj > 0 ? 'var(--meadow-text)' : 'var(--muted)' }}>
+                                {loadPlanMeta.loading
+                                  ? 'Checking…'
+                                  : totalMaj > 0
+                                    ? `${plannedMaj} / ${totalMaj} majors planned${loadPlanMeta.errorCount > 0 ? ` · ${loadPlanMeta.errorCount} err` : ''}`
+                                    : 'No majors yet'}
+                              </span>
+                            </div>
+                            <div style={{ height: 5, borderRadius: 99, background: 'var(--hover)', overflow: 'hidden' }}>
+                              <div style={{
+                                width: `${pct}%`,
+                                height: '100%',
+                                background: loadPlanMeta.errorCount > 0 ? '#dc2626' : 'var(--meadow)',
+                                borderRadius: 99,
+                                transition: 'width .2s ease',
+                              }} />
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11, color: 'var(--muted)' }}>
+                              <span>
+                                {assignmentStrategy === 'load_first'
+                                  ? (plannedMaj > 0 ? 'Active for this generation' : 'Open Load Plan to assign teachers first')
+                                  : 'Optional — switch to "Plan loads first" to enforce'}
+                              </span>
+                              {assignmentStrategy === 'load_first' && (
+                                <label
+                                  title="Strict mode stops with an error instead of changing any planned teacher assignment."
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, fontWeight: 700, color: strictLoadPlan ? '#b45309' : 'var(--ink)', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={strictLoadPlan}
+                                    onChange={e => setStrictLoadPlan(e.target.checked)}
+                                    style={{ accentColor: 'var(--meadow)' }}
+                                  />
+                                  Strict mode
+                                </label>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })()}
+                    </div>
+
+                    {/* Live Faculty Pool sufficiency warning & suggestion */}
+                    {(facultyPoolHealth.isShort || facultyPoolHealth.isTight || facultyPoolHealth.uncoveredMajors.length > 0) && (
+                      <div
+                        role="alert"
+                        style={{
+                          padding: '10px 13px',
+                          borderRadius: 9,
+                          border: `1px solid ${facultyPoolHealth.isShort ? 'rgba(220,38,38,0.32)' : 'rgba(245,158,11,0.38)'}`,
+                          background: facultyPoolHealth.isShort ? 'rgba(220,38,38,0.06)' : 'rgba(245,158,11,0.08)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                          fontSize: 12,
+                          color: facultyPoolHealth.isShort ? '#991b1b' : '#92400e',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: '1 1 260px' }}>
+                          {facultyPoolHealth.isShort ? (
+                            <div>
+                              <strong>Not enough teachers selected:</strong> {facultyPoolHealth.poolCount} teacher{facultyPoolHealth.poolCount === 1 ? '' : 's'} can&apos;t cover all {facultyPoolHealth.demandUnits} units of classes. Add about <strong>{facultyPoolHealth.suggestedAdd} more teacher{facultyPoolHealth.suggestedAdd === 1 ? '' : 's'}</strong> on the Faculty page so no class is left unassigned.
+                            </div>
+                          ) : facultyPoolHealth.isTight ? (
+                            <div>
+                              <strong>Teacher load is tight:</strong> Some teachers will need extra load to cover all classes. Adding <strong>{facultyPoolHealth.suggestedAdd}+ teacher{facultyPoolHealth.suggestedAdd === 1 ? '' : 's'}</strong> will keep everyone within normal hours.
+                            </div>
+                          ) : null}
+                          {facultyPoolHealth.uncoveredMajors.length > 0 && (
+                            <div>
+                              <strong>Subjects without a teacher tagged:</strong> {facultyPoolHealth.uncoveredMajors.length} subject{facultyPoolHealth.uncoveredMajors.length === 1 ? '' : 's'} ({facultyPoolHealth.uncoveredMajors.slice(0, 4).join(', ')}{facultyPoolHealth.uncoveredMajors.length > 4 ? '…' : ''}) need a specialist tagged in Faculty → Deload &amp; Specs.
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigate('/coordinator/faculty')}
+                          style={{
+                            padding: '6px 11px',
+                            borderRadius: 7,
+                            border: `1px solid ${facultyPoolHealth.isShort ? 'rgba(220,38,38,0.35)' : 'rgba(245,158,11,0.45)'}`,
+                            background: 'var(--surface)',
+                            color: facultyPoolHealth.isShort ? '#dc2626' : '#b45309',
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            fontFamily: 'inherit',
+                          }}
+                        >
+                          Go to Faculty →
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Saved manual plans, plans for this round first */}
+                <ManualPlansPanel
+                  plans={manualPlans}
+                  activePlanId={activePlanId}
+                  currentTerm={{ semester: roundSemester, academicYear: roundAY || '' }}
+                  busy={stopRequested || planBusy || !isMyTurn}
+                  onResume={id => resumePlan(id)}
+                  onNew={() => startNewPlan()}
+                  onRename={renameManualPlan}
+                  onDelete={deleteManualPlan}
+                />
+                </>
               )}
             </div>
           )}
@@ -2363,7 +2025,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
               ) : (
                 <>
                   {resultStats && (
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 110px), 1fr))', gap: 10 }}>
                       {[
                         { val: events.length, label: 'Total Events' },
                         { val: resultStats.courses, label: 'Courses' },
@@ -2381,11 +2043,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
 
                   <div className="sch-card" id="tour-review-result">
                     <div className="sch-card-header" style={{ flexWrap: 'wrap', gap: 12 }}>
-                      <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 10, minWidth: 200 }}>
+                      <div style={{ flex: '1 1 160px', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0 }}>
                         <h2 className="sch-card-title">Generated Result</h2>
                         <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 11, fontWeight: 700, background: G.meadowSoft, color: 'var(--meadow-text)' }}>{filteredEvents.length} of {events.length} shown</span>
                       </div>
-                      <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', flex: '1 1 220px', minWidth: 0, justifyContent: 'flex-end' }}>
                         <div style={{ display: 'flex', background: G.hover, borderRadius: 8, padding: 4 }}>
                           <button onClick={() => setReviewViewMode('grid')}
                             style={{ padding: '6px 12px', fontSize: 11, fontWeight: 600, borderRadius: 6, cursor: 'pointer', border: 'none', background: reviewViewMode === 'grid' ? 'var(--surface)' : 'transparent', color: reviewViewMode === 'grid' ? G.ink : G.muted2, boxShadow: reviewViewMode === 'grid' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none' }}>
@@ -2396,11 +2058,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                             List
                           </button>
                         </div>
-                        <div style={{ position: 'relative' }}>
+                        <div style={{ position: 'relative', flex: '1 1 160px', maxWidth: 240 }}>
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={G.muted2} strokeWidth="2.5" style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}>
                             <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
                           </svg>
-                          <input className="cp-inp" placeholder="Search events..." value={resultSearch} onChange={e => setResultSearch(e.target.value)} style={{ width: 220, padding: '8px 10px 8px 32px', fontSize: 12 }} />
+                          <input className="cp-inp" placeholder="Search events..." value={resultSearch} onChange={e => setResultSearch(e.target.value)} style={{ width: '100%', padding: '8px 10px 8px 32px', fontSize: 12 }} />
                         </div>
                         <button className="btn-danger" onClick={() => { setResult(null); goStep(3) }} style={{ padding: '8px 14px', fontSize: 12 }}>
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -2408,7 +2070,7 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                         </button>
                       </div>
                     </div>
-                    <div className="csh-table-wrap" style={{ maxHeight: reviewViewMode === 'grid' ? 500 : 380, overflowY: 'auto', overflowX: 'auto' }}>
+                    <div className="csh-table-wrap" role="region" tabIndex={0} aria-label="Generated schedule events" style={{ maxHeight: reviewViewMode === 'grid' ? 500 : 380, overflowY: 'auto', overflowX: 'auto' }}>
                       {reviewViewMode === 'table' ? (
                         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                           <thead style={{ position: 'sticky', top: 0, zIndex: 1 }}>
@@ -2487,11 +2149,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                         })()
                       )}
                     </div>
-                    <div id="tour-save-schedule" style={{ padding: '18px 20px', borderTop: `1px solid ${G.border}`, display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center', background: 'var(--bg)' }}>
+                    <div id="tour-save-schedule" style={{ padding: '16px 18px', borderTop: `1px solid ${G.border}`, display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', background: 'var(--bg)' }}>
                       <div style={{ width: 38, height: 38, borderRadius: 10, background: G.meadowSoft, border: `1px solid ${G.meadowBorder}`, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke={G.meadowDeep} strokeWidth="2.5"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
                       </div>
-                      <div style={{ flex: 1, minWidth: 220 }}>
+                      <div style={{ flex: '1 1 180px', minWidth: 0 }}>
                         <label style={{ fontSize: 11.5, fontWeight: 700, color: G.muted2, display: 'block', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.5px' }}>Save As</label>
                         <input className="cp-inp" value={saveName} onChange={e => setSaveName(e.target.value)} placeholder="e.g. 1st Sem Draft A"
                           onKeyDown={e => e.key === 'Enter' && saveName.trim() && handleSaveSchedule()} style={{ fontSize: 13.5 }} />
@@ -2507,11 +2169,11 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                   </div>
 
                   {saved && (
-                    <div className="fadein sch-card" style={{ padding: '20px', display: 'flex', alignItems: 'center', gap: 16, background: G.meadowSoft, border: `1px solid ${G.meadowBorder}` }}>
+                    <div className="fadein sch-card" style={{ padding: '16px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14, background: G.meadowSoft, border: `1px solid ${G.meadowBorder}` }}>
                       <div style={{ width: 44, height: 44, borderRadius: '50%', background: 'var(--meadow-soft)', border: '1.5px solid var(--mint)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--meadow)" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>
                       </div>
-                      <div style={{ flex: 1 }}>
+                      <div style={{ flex: '1 1 200px', minWidth: 0 }}>
                         <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--meadow-text)', marginBottom: 2 }}>Saved as a draft</div>
                         <div style={{ fontSize: 13, color: 'var(--meadow-text)', opacity: 0.8, fontWeight: 500 }}>Your schedule is safe. You can find it in your My Schedules list to submit for approval when you're ready.</div>
                       </div>
@@ -2537,22 +2199,23 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
       </div>
 
       <div className="wiz-footer">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           {wizStep > 1 && (
             <button className="wiz-nav-btn back" onClick={() => goStep(wizStep - 1)}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>
               Back
             </button>
           )}
-          <span style={{ fontSize: 13, color: G.muted2, fontWeight: 500 }}>
-            Step {wizStep} of 4 — <span style={{ color: G.ink, fontWeight: 700 }}>{WIZ_STEPS[wizStep - 1].label}</span>
+          <span className="wiz-step-indicator" style={{ fontSize: 13, color: G.muted2, fontWeight: 500 }}>
+            <span className="hide-mobile">Step {wizStep} of 4 — <span style={{ color: G.ink, fontWeight: 700 }}>{WIZ_STEPS[wizStep - 1].label}</span></span>
+            <span className="show-mobile-inline">Step <strong style={{ color: G.ink }}>{wizStep}/4</strong></span>
           </span>
         </div>
-        <div>
+        <div style={{ flexShrink: 0 }}>
           {wizStep === 1 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               {roomsDirty && (
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: '#92400E' }}>
+                <span className="hide-mobile" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: '#92400E' }}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke='#F59E0B' strokeWidth="2.5" style={{ flexShrink: 0 }}><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
                   Save your room selection to continue
                 </span>
@@ -2564,54 +2227,56 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
                 disabled={roomsDirty}
                 title={roomsDirty ? 'Save your room selection before continuing' : undefined}
               >
-                Continue to Readiness
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+                <span className="hide-mobile">Continue to Readiness</span>
+                <span className="show-mobile-inline">Next: Readiness</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
               </button>
             </div>
           )}
           {wizStep === 2 && (
             <button id="tour-wiz-next" className="wiz-nav-btn next" onClick={() => goStep(3)}>
-              Continue to Generate
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+              <span className="hide-mobile">Continue to Generate</span>
+              <span className="show-mobile-inline">Next: Generate</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
           )}
           {wizStep === 3 && statusState === 'idle' && (
             <button id="tour-wiz-next" className="wiz-nav-btn solve-main next" onClick={handleGenerate} disabled={!canGenerate}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-              Start Solver
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              {generationMode === 'manual' && pinnedCount === 0 ? 'Place classes' : 'Start Solver'}
             </button>
           )}
           {wizStep === 3 && statusState === 'running' && (
-            <div style={{ display:'flex', alignItems:'center', gap:10 }}>
-              <div style={{ display:'flex', alignItems:'center', gap:10, padding:'10px 20px', borderRadius:10, background:G.meadowSoft, border:`1px solid ${G.meadowBorder}` }}>
-                <svg className="spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={G.meadowDeep} strokeWidth="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+            <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+              <div className="wiz-running-pill">
+                <svg className="spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={G.meadowDeep} strokeWidth="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
                 <span style={{ fontSize:13.5, fontWeight:700, color: 'var(--meadow-text)' }}>
-                  {stopRequested ? 'Stopping…' : `Solving… ${progress}%`}
+                  <span className="hide-mobile">{stopRequested ? 'Stopping…' : `Solving… ${progress}%`}</span>
+                  <span className="show-mobile-inline">{stopRequested ? 'Stopping…' : `${progress}%`}</span>
                 </span>
               </div>
               <button
                 onClick={handleCancel}
                 disabled={stopRequested}
-                style={{ display:'inline-flex', alignItems:'center', gap:7, padding:'10px 18px', borderRadius:10, border:'1.5px solid #FECACA', background:'rgba(220, 38, 38, 0.05)', color:'#EF4444', fontSize:13, fontWeight:700, cursor: stopRequested ? 'default' : 'pointer', opacity: stopRequested ? 0.6 : 1, fontFamily:"'Inter',sans-serif", transition:'all .15s' }}
-                onMouseEnter={e => { if (!stopRequested) e.currentTarget.style.background='rgba(239, 68, 68, 0.1)' }}
-                onMouseLeave={e => { if (!stopRequested) e.currentTarget.style.background='rgba(220, 38, 38, 0.05)' }}
+                className="wiz-stop-btn"
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
                 {stopRequested ? 'Stopping…' : 'Stop'}
               </button>
             </div>
           )}
           {wizStep === 3 && statusState === 'complete' && (
             <button className="wiz-nav-btn next" onClick={() => goStep(4)}>
-              Continue to Review
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+              <span className="hide-mobile">Continue to Review</span>
+              <span className="show-mobile-inline">Next: Review</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
           )}
         </div>
       </div>
 
       {showRoomWarningModal && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(14,42,32,0.6)", backdropFilter: "blur(4px)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setShowRoomWarningModal(false)}>
+        <div style={{ position: "fixed", inset: 0, background: "var(--backdrop)", backdropFilter: "blur(4px)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setShowRoomWarningModal(false)}>
           <div onClick={e => e.stopPropagation()} style={{ background: "var(--surface)", borderRadius: 16, boxShadow: "0 20px 40px rgba(0,0,0,0.15)", maxWidth: 450, width: "100%", padding: 24 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
               <div style={{ width: 40, height: 40, borderRadius: '50%', background: G.amberSoft, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, border: '1px solid #FDE68A' }}>
@@ -2650,6 +2315,86 @@ function CoordinatorCheckPanel({ semester, masterEvents }) {
         </div>
       )}
 
+      <ManualTourComponent />
+      <ManualPlacementModal
+        key={activePlanId || 'no-plan'}
+        planLabel={activePlan?.name || ''}
+        onStartTour={startManualTour}
+        onOpenLoadPlan={() => setLoadPlanModalOpen(true)}
+        loadPlanVersion={loadPlanVersion}
+        fetchLoadPlan={coordGetLoadPlan}
+        savepoints={savepoints}
+        onCreateSavepoint={addSavepoint}
+        onDeleteSavepoint={removeSavepoint}
+        onLoadSavepoint={loadSavepointFull}
+        sync={{ state: syncStatus.state, dirty: !!(activePlan?.dirty || activePlan?.metaDirty) }}
+        autosave={{ state: autosave.state, at: autosave.at || activePlan?.updatedAt || null }}
+        initialSkippedReqs={manualSkipped}
+        onSkippedReqsChange={setManualSkipped}
+        open={manualModalOpen}
+        onClose={() => { flushPlanSave(); setManualModalOpen(false); setManualResume(null) }}
+        semester={roundSemester}
+        phaseOrder={phaseOrder}
+        fetchRequirements={fetchManualRequirements}
+        fetchRecommendations={fetchManualRecommendations}
+        initialLockedByReq={manualLockedByReq}
+        onLockedByReqChange={(byReq, flatEvs) => {
+          setManualLockedByReq(byReq)
+          setManualLockedEvents(flatEvs)
+        }}
+        onFinishAndSolve={lockedEvs => {
+          flushPlanSave()
+          addSavepoint('Before solve', null, 'auto')
+          setManualModalOpen(false)
+          const r = manualResumeRef.current
+          handleGenerate(lockedEvs, r ? { resume: { from: r.from, freePhases: [] } } : {})
+        }}
+      />
+      <LoadPlanModal
+        open={loadPlanModalOpen}
+        semester={roundSemester}
+        programLabel={coordinatorProgram}
+        api={coordLoadPlanApi}
+        onClose={() => setLoadPlanModalOpen(false)}
+        onSaved={(res) => {
+          const issues = res?.issues || []
+          setLoadPlanMeta({
+            loading: false,
+            plannedCount: Number(res?.plannedCount || 0),
+            totalSections: Number(res?.totalSections ?? loadPlanMeta.totalSections),
+            majorPlannedCount: Number(res?.majorPlannedCount ?? res?.plannedCount ?? 0),
+            majorTotalSections: Number(res?.majorTotalSections ?? res?.totalSections ?? loadPlanMeta.majorTotalSections),
+            errorCount: issues.filter(i => i.severity === 'error').length,
+            warnCount: issues.filter(i => i.severity === 'warning').length,
+          })
+          setLoadPlanVersion(v => v + 1)
+        }}
+      />
+      {failureOpen && failure && (
+        <SolveFailureModal
+          failure={failure}
+          applied={appliedFixes}
+          settingsScope="run"
+          onClose={() => setFailureOpen(false)}
+          onApplyFix={applyFailureFix}
+          onUndo={undoAppliedFix}
+          onRetryPart={failure?.partial?.resumable
+            ? () => { setFailureOpen(false); handleGenerate(null, { resume: resumeFrom() }) }
+            : undefined}
+          onStartOver={() => { setFailureOpen(false); handleGenerate(null) }}
+          onReview={() => { setFailureOpen(false); goStep(1) }}
+        />
+      )}
+      <PerRunRulesModal
+        open={rulesOpen}
+        onClose={() => setRulesOpen(false)}
+        override={policyOverride}
+        onApply={o => { setPolicyOverride(o); setAppliedFixes([]) }}
+        loadPolicy={getSchedulingPolicy}
+        activeDays={(globalSettings?.days || []).length ? globalSettings.days : ALL_DAYS.slice(0, 6)}
+        startHour={Number(globalSettings?.time?.start_time) || 7}
+        endHour={Number(globalSettings?.time?.end_time) || 21}
+      />
       <ToastContainer toasts={toasts} />
     </div>
   )

@@ -13,12 +13,38 @@ export const HOME_DEPT = 'CCS'   // later: derive from the logged-in user's depa
 // modal, flip this to true (everyone is then listed for minors).
 export const MINOR_ALLOW_HOME = false
 
-const MINOR_PREFIXES = ['GEC', 'MAT', 'PE', 'NSTP', 'GE']
+export const DEFAULT_MINOR_PREFIXES = ['GEC', 'GE', 'MAT', 'PE', 'PATHFIT', 'NSTP']
+
+export function normalizeMinorPrefixes(raw) {
+  if (!Array.isArray(raw)) return [...DEFAULT_MINOR_PREFIXES]
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    const code = String(item || '').replace(/\s+/g, '').trim().toUpperCase()
+    if (code && !seen.has(code)) {
+      seen.add(code)
+      out.push(code)
+    }
+  }
+  return out
+}
+
+const resolvePrefixes = (prefixesOrDept) => {
+  if (Array.isArray(prefixesOrDept)) return normalizeMinorPrefixes(prefixesOrDept)
+  if (prefixesOrDept && Array.isArray(prefixesOrDept.minorPrefixes)) {
+    return normalizeMinorPrefixes(prefixesOrDept.minorPrefixes)
+  }
+  return DEFAULT_MINOR_PREFIXES
+}
 
 const normDept = v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase()
 
-export const isMinorCode = code =>
-  MINOR_PREFIXES.some(p => String(code || '').toUpperCase().startsWith(p))
+export const isMinorCode = (code, prefixesOrDept = DEFAULT_MINOR_PREFIXES) => {
+  const list = resolvePrefixes(prefixesOrDept)
+  if (!list.length) return false
+  const upper = String(code || '').trim().toUpperCase()
+  return list.some(p => upper.startsWith(p))
+}
 
 export const isHomeFaculty = (f, home = HOME_DEPT) => {
   const d = normDept(f?.Department)
@@ -34,9 +60,9 @@ export const isOtherDept = (f, home = HOME_DEPT) => !isHomeFaculty(f, home)
  * Safety net: if a minor has NO other-department faculty yet, list everyone so
  * the dean is never left with an empty picker (scope === 'fallback').
  */
-export function eligiblePoolInfo(facultyList, courseCode, home = HOME_DEPT) {
+export function eligiblePoolInfo(facultyList, courseCode, home = HOME_DEPT, minorPrefixes = DEFAULT_MINOR_PREFIXES) {
   const list = Array.isArray(facultyList) ? facultyList : []
-  if (isMinorCode(courseCode)) {
+  if (isMinorCode(courseCode, minorPrefixes)) {
     if (MINOR_ALLOW_HOME) return { pool: list, scope: 'all' }
     const other = list.filter(f => isOtherDept(f, home))
     return other.length
@@ -46,5 +72,5 @@ export function eligiblePoolInfo(facultyList, courseCode, home = HOME_DEPT) {
   return { pool: list.filter(f => isHomeFaculty(f, home)), scope: 'home' }
 }
 
-export const eligiblePool = (facultyList, courseCode, home = HOME_DEPT) =>
-  eligiblePoolInfo(facultyList, courseCode, home).pool
+export const eligiblePool = (facultyList, courseCode, home = HOME_DEPT, minorPrefixes = DEFAULT_MINOR_PREFIXES) =>
+  eligiblePoolInfo(facultyList, courseCode, home, minorPrefixes).pool

@@ -2,6 +2,7 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import gcLogo  from '../assets/GClogo.png'
 import cssLogo from '../assets/CSSlogo.png'
+import { getCachedDepartment } from '../hooks/useDepartment'
 
 function formatStatus(status) {
   if (!status) return 'N/A'
@@ -501,8 +502,11 @@ export async function buildFacultyLoadPDFBlob(events, faculty, scheduleMeta = {}
   const model = buildLoadModel(mergedEvents, faculty)
 
   // ── Letterhead ────────────────────────────────────────────────────────
+  const dept = getCachedDepartment()
+  const deptName = dept?.name || 'College of Computer Studies'
   try {
-    const [leftData, rightData] = await Promise.all([loadImage(gcLogo), loadImage(cssLogo)])
+    const deptLogo = dept?.logoDataUrl || (dept?.code === 'CCS' ? cssLogo : gcLogo)
+    const [leftData, rightData] = await Promise.all([loadImage(gcLogo), loadImage(deptLogo)])
     doc.addImage(leftData, 'PNG', m, m, 28, 28)
     doc.addImage(rightData, 'PNG', w - m - 28, m, 28, 28)
   } catch (e) {
@@ -514,7 +518,7 @@ export async function buildFacultyLoadPDFBlob(events, faculty, scheduleMeta = {}
     .setFont('helvetica', 'bold').setFontSize(14)
     .text('GORDON COLLEGE', w / 2, m + 12, { align: 'center' })
     .setFont('helvetica', 'bold').setFontSize(12)
-    .text('College of Computer Studies', w / 2, m + 18, { align: 'center' })
+    .text(deptName, w / 2, m + 18, { align: 'center' })
   doc.setFont('helvetica', 'normal').setFontSize(9)
     .text('Olongapo City Sports Complex, Donor St., East Tapinac, Olongapo City', w / 2, m + 24, { align: 'center' })
     .text('Tel. No. (047) 224-2089 loc. 314', w / 2, m + 28.5, { align: 'center' })

@@ -13,17 +13,27 @@ import { useScheduleStore, useSolverStore } from '../store/scheduleStore'
  * user currently is.
  */
 export function useSolverPolling(toast) {
-  const { processId, status, setProgress, setStatus, setError } = useSolverStore()
-  const setEvents = useScheduleStore(s => s.setEvents)
+  const processId = useSolverStore(s => s.processId)
+  const status = useSolverStore(s => s.status)
   const pollRef = useRef(null)
-  const notify = toast || (() => {})
+  const inFlightRef = useRef(false)
+  const toastRef = useRef(toast)
+
+  useEffect(() => {
+    toastRef.current = toast
+  }, [toast])
 
   useEffect(() => {
     if (status !== 'running' || !processId) return
 
-    pollRef.current = setInterval(async () => {
+    const notify = (...args) => toastRef.current?.(...args)
+
+    const pollOnce = async () => {
+      if (inFlightRef.current) return
+      inFlightRef.current = true
       try {
         const s = await getSolveStatus(processId)
+        const solver = useSolverStore.getState()
 
         // 'stopping' means a cancel was requested but the solver hasn't
         // actually unwound yet (it only checks between phases, which can
@@ -31,23 +41,40 @@ export function useSolverPolling(toast) {
         // the UI doesn't flash back to 0% while it waits.
         if (s.status === 'stopping') return
 
-        setProgress(s.progress)
+        solver.setProgress(s.progress)
+        if (s.phaseName || s.detail || typeof s.phase === 'number') {
+          solver.setPhaseInfo({
+            phase: s.phase,
+            totalPhases: s.totalPhases,
+            phaseName: s.phaseName,
+            phaseKey: s.phaseKey ?? null,
+            detail: s.detail ?? null,
+          })
+        }
+
+        if (s.status === 'awaiting_approval' && s.approval) {
+          solver.setPendingApproval(s.approval)
+        } else if (solver.pendingApproval) {
+          solver.setPendingApproval(null)
+        }
 
         if (s.status === 'complete') {
           clearInterval(pollRef.current)
-          setStatus('complete')
+          solver.setPendingApproval(null)
+          solver.setLoadPlanReport(s.load_plan_report || null)
+          solver.setStatus('complete')
           try {
             const res = await getResult()
-            setEvents(res.schedule || [])
+            useScheduleStore.getState().setEvents(res.schedule || [])
             notify('Schedule generated successfully!', 'success')
           } catch (err) {
             console.error('Failed to fetch result:', err)
-            setStatus('failed')
+            solver.setStatus('failed')
             notify('Schedule generation completed but failed to load results', 'error', 5000)
           }
         } else if (s.status === 'cancelled') {
           clearInterval(pollRef.current)
-          setStatus('idle')
+          solver.setStatus('idle')
           notify('Schedule generation was cancelled.', 'info', 3000)
         } else if (s.status === 'failed') {
           clearInterval(pollRef.current)
@@ -60,17 +87,25 @@ export function useSolverPolling(toast) {
               errMsg = `${reasons}\n\nSuggested Fix: ${suggestions}`
             }
           }
-          setError(errMsg)
-          setStatus('failed')
+          solver.setError(errMsg)
+          solver.setStatus('failed')
           notify('Solver failed to find a valid schedule.', 'error', 5000)
         }
-      } catch (err) {
+      } catch {
         clearInterval(pollRef.current)
-        setStatus('failed')
+        useSolverStore.getState().setStatus('failed')
         notify('Lost connection while checking solver status.', 'error', 5000)
+      } finally {
+        inFlightRef.current = false
       }
-    }, 1200)
+    }
 
-    return () => clearInterval(pollRef.current)
+    pollOnce()
+    pollRef.current = setInterval(pollOnce, 650)
+
+    return () => {
+      clearInterval(pollRef.current)
+      inFlightRef.current = false
+    }
   }, [status, processId])
 }

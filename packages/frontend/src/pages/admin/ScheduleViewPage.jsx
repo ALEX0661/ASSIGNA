@@ -1,680 +1,28 @@
+import { useTour } from '../../hooks/useTour.jsx'
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
 import { useParams, useLocation, useNavigate } from 'react-router-dom'
 import { useScheduleStore } from '../../store/scheduleStore'
-import { getSchedules, getRooms, getFaculty, saveSchedule, finalizeSchedule, unfinalizeSchedule, updateScheduleMeta, getSubmittedSchedule, getMasterSchedule, deleteSaved, getTime, getResult, renameAdminSchedule } from '../../services/api'
-import PublishModal, { usePublishImpact, clearPublishImpactCache } from '../../components/ScheduleView/PublishModal'
-import { buildConflictMap, DAYS, getEventId, getMergedIds, svIsOtherDept } from '../../components/ScheduleView/svHelpers'
-import { TV, ConflictSummaryBar, Toast, FilterButton, FilterRow, PendingChangesBar, PendingChangesModal, ProgramLegend, ModalOverlay, ModalHeader } from '../../components/ScheduleView/svPrimitives'
-import { useFilters, useDragDrop } from '../../components/ScheduleView/svHooks'
-import { FilterModal, FacultyFilterModal, RoomFilterModal, OverrideConfirmModal, DeleteScheduleModal } from '../../components/ScheduleView/FilterModals'
-import TimeGrid from '../../components/ScheduleView/TimeGrid'
-import SessionModal from '../../components/ScheduleView/SessionModal'
-import VersionHistoryModal from '../../components/VersionHistoryModal'
+import { getSchedules, getRooms, getFaculty, getCourses, getSchedulingPolicy, saveSchedule, finalizeSchedule, unfinalizeSchedule, updateScheduleMeta, getSubmittedSchedule, getMasterSchedule, deleteSaved, getTime, getResult, renameAdminSchedule } from '../../services/api'
+import PublishModal, { usePublishImpact, clearPublishImpactCache } from '../../components/schedule-view/PublishModal'
+import { buildConflictMap, DAYS, getEventId, getMergedIds, joinAdjacentHalves, svIsOtherDept } from '../../components/schedule-view/svHelpers'
+import { TV, ConflictSummaryBar, Toast, FilterButton, FilterRow, PendingChangesBar, PendingChangesModal, ProgramLegend, ModalOverlay, ModalHeader, InfoBadge } from '../../components/schedule-view/svPrimitives'
+import { useFilters, useDragDrop } from '../../components/schedule-view/svHooks'
+import { FilterModal, FacultyFilterModal, RoomFilterModal, OverrideConfirmModal, DeleteScheduleModal } from '../../components/schedule-view/FilterModals'
+import TimeGrid from '../../components/schedule-view/TimeGrid'
+import SessionModal from '../../components/schedule-view/SessionModal'
+import PolicyComplianceBox from '../../components/schedule-view/PolicyComplianceBox'
+import { auditSchedulePolicy } from '../../utils/policyAudit'
+import VersionHistoryModal from '../../components/schedule-view/VersionHistoryModal'
 import { exportScheduleToExcel } from '../../utils/exportScheduleToExcel'
 import { exportAvailableRoomsToExcel } from '../../utils/exportAvailableRoomsToExcel'
 import { exportScheduleToPDF } from '../../utils/exportScheduleToPDF'
 import { computeRoomAvailability } from '../../utils/roomAvailability'
 import scheduleImage from '../../assets/SCHEDULE.png'
 import { useUnsavedChangesGuard } from '../../hooks/useUnsavedChangesGuard' // adjust path to match your project structure
-import UnsavedChangesModal from '../../components/UnsavedChangesModal' // adjust path to match your project structure
-
-
-/* ── Page-scoped styles ────────────────────────────────────────────────────── */
-if (!document.getElementById('sv-page-style')) {
-  const s = document.createElement('style')
-  s.id = 'sv-page-style'
-  s.textContent = `
-    @keyframes svSlideIn   { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:translateY(0)} }
-    @keyframes svFadeIn    { from{opacity:0} to{opacity:1} }
-    @keyframes svSpinAnim  { to{transform:rotate(360deg)} }
-    @keyframes spin        { to{transform:rotate(360deg)} }
-    @keyframes svPulse     { 0%,100%{opacity:1} 50%{opacity:.35} }
-    @keyframes svShimmer   { 0%{background-position:-400px 0} 100%{background-position:400px 0} }
-
-    .sv-day-btn {
-      padding:6px 13px; border-radius:20px; font-size:12px; font-weight:500;
-      cursor:pointer; border:1px solid var(--border); background: var(--surface); color:var(--muted);
-      transition:all .15s; font-family:'Inter',sans-serif; white-space:nowrap;
-    }
-    .sv-day-btn:hover  { background:var(--hover); color:var(--ink); }
-    .sv-day-btn.active {
-      background:var(--meadow); color:#fff;
-      border-color:transparent; box-shadow:0 2px 8px var(--meadow-border);
-    }
-
-    .sv-icon-btn {
-      display:inline-flex; align-items:center; justify-content:center;
-      width:30px; height:30px; border-radius:8px; border:1px solid var(--border);
-      background: var(--surface); color:var(--muted); cursor:pointer; transition:all .15s;
-      flex-shrink:0; padding:0;
-    }
-    .sv-icon-btn:hover:not(:disabled)  { background:var(--meadow-soft); color:var(--meadow); border-color:var(--meadow-border); }
-    .sv-icon-btn.active { background:var(--meadow-soft); border-color:var(--mint); color:var(--ink); }
-
-    .sv-search {
-      padding:7px 12px 7px 32px; border-radius:20px; border:1px solid var(--border);
-      font-size:12.5px; font-family:'Inter',sans-serif; color:var(--ink);
-      background: var(--surface); outline:none; width:190px; transition:all .15s;
-    }
-    .sv-search:focus { border-color:var(--mint); box-shadow:0 0 0 3px rgba(0,0,0,.12); width:220px; }
-    .sv-search::placeholder { color:#6B8C7A; }
-
-    .sv-chip {
-      padding:3px 10px; border-radius:20px; font-size:11px; cursor:pointer;
-      border:1px solid var(--border); background: var(--surface); color:var(--muted); font-weight:400;
-      font-family:'Inter',sans-serif; transition:all .15s; white-space:nowrap;
-    }
-    .sv-chip:hover  { background:var(--hover); color:var(--ink); border-color:var(--meadow-border); }
-    .sv-chip.active { border-color:var(--mint); background:var(--meadow-soft); color:var(--ink); font-weight:600; }
-
-    .sv-sched-wrap { position:relative; display:inline-flex; align-items:center; }
-    .sv-sched-select {
-      appearance:none; -webkit-appearance:none;
-      padding:6px 28px 6px 30px; border-radius:9px;
-      border:1.5px solid var(--border); font-size:12px;
-      font-family:'Inter',sans-serif; color:var(--ink);
-      background: var(--surface); cursor:pointer; outline:none;
-      font-weight:500; transition:border-color .15s, box-shadow .15s;
-      min-width:140px; max-width:210px;
-    }
-    .sv-sched-select:hover  { border-color:var(--meadow-border); }
-    .sv-sched-select:focus  { border-color:var(--mint); box-shadow:0 0 0 3px rgba(0,0,0,.12); }
-    .sv-sched-select:disabled { opacity:.6; cursor:default; }
-
-    .sv-save-btn {
-      display:inline-flex; align-items:center; gap:5px;
-      padding:6px 10px; border-radius:9px; border:1.5px solid var(--border);
-      background: var(--surface); color:var(--ink); font-size:12px; font-weight:600;
-      font-family:'Inter',sans-serif; cursor:pointer; transition:all .2s;
-      white-space:nowrap; flex-shrink:0;
-    }
-    .sv-save-btn:hover:not(:disabled) { background:var(--meadow-soft); border-color:var(--mint); }
-    .sv-save-btn:disabled { opacity:.65; cursor:default; }
-    .sv-save-btn.saved  { background:#ecfdf5; border-color:var(--mint); color:var(--meadow); }
-    .sv-save-btn.failed { background:#fff8f8; border-color:#fca5a5; color:#dc2626; }
-    .sv-save-btn.unsaved { background:#fffbeb; border-color:#fde68a; color:#d97706; }
-
-    .sv-view-group { display:flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; background: var(--surface); }
-    .sv-view-btn {
-      display:flex; align-items:center; gap:5px; padding:5px 11px;
-      font-size:11.5px; font-family:'Inter',sans-serif;
-      border:none; cursor:pointer; transition:all .15s; white-space:nowrap;
-    }
-    .sv-view-btn.active { background:var(--meadow-soft); color:var(--ink); font-weight:700; }
-    .sv-view-btn:not(.active) { background:transparent; color:var(--muted); font-weight:400; }
-    .sv-view-btn:not(.active):hover { background:var(--hover); color:var(--ink); }
-
-    .sv-shimmer {
-      background: linear-gradient(90deg,var(--hover) 25%,var(--border) 50%,var(--hover) 75%);
-      background-size: 400px 100%;
-      animation: svShimmer 1.2s ease-in-out infinite;
-      border-radius:6px;
-    }
-
-    .sv-stats-row {
-      display:flex; background: var(--surface); border:1px solid var(--border);
-      border-radius:10px; overflow:hidden;
-      box-shadow:0 1px 4px rgba(0,0,0,.06);
-      margin-bottom:14px;
-    }
-    .sv-stat-cell {
-      flex:1; padding:9px 14px; min-width:0;
-      border-right:1px solid var(--border);
-      display:flex; flex-direction:column; gap:1px;
-    }
-    .sv-stat-cell:last-child { border-right:none; }
-
-    .sv-save-status-saved { background:#ecfdf5; border-color:var(--mint); }
-    .sv-save-status-saving { background:#fffbeb; border-color:#fde68a; }
-    .sv-save-status-unsaved { background:#fef2f2; border-color:#fecaca; }
-    .sv-save-status-ready { background:var(--surface); border-color:var(--border); }
-    
-    /* Smart save button styles */
-    .sv-smart-save-btn {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 10px;
-      border-radius: 9px;
-      border: 1.5px solid;
-      font-family: 'Inter', sans-serif;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all .2s;
-      white-space: nowrap;
-      flex-shrink: 0;
-      min-width: auto;
-    }
-    .sv-smart-save-btn:disabled {
-      opacity: .65;
-      cursor: default;
-    }
-    .sv-smart-save-btn.sv-save-status-saved {
-      background: #ecfdf5;
-      border-color: var(--mint);
-      color: var(--meadow);
-    }
-    .sv-smart-save-btn.sv-save-status-saving {
-      background: #fffbeb;
-      border-color: #fde68a;
-      color: #d97706;
-    }
-    .sv-smart-save-btn.sv-save-status-unsaved {
-      background: #fef2f2;
-      border-color: #fecaca;
-      color: #dc2626;
-    }
-    .sv-smart-save-btn.sv-save-status-ready {
-      background: var(--surface);
-      border-color: #d1d5db;
-      color: var(--muted);
-    }
-    .sv-smart-save-btn:hover:not(:disabled) {
-      transform: translateY(-1px);
-      box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-    }
-    .sv-smart-save-icon {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-    }
-    .sv-smart-save-text {
-      display: flex;
-      flex-direction: column;
-      gap: 1px;
-      min-width: 0;
-    }
-    .sv-smart-save-label {
-      font-weight: 600;
-      line-height: 1;
-    }
-    .sv-smart-save-subtitle {
-      font-size: 10px;
-      opacity: 0.7;
-      font-weight: 500;
-      line-height: 1;
-    }
-    
-    /* Version History Modal */
-    .sv-version-modal {
-      position: fixed;
-      inset: 0;
-      background: rgba(0,0,0,0.5);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 1000;
-      animation: svFadeIn 0.2s ease;
-    }
-    .sv-version-content {
-      background: white;
-      border-radius: 12px;
-      width: 90%;
-      max-width: 400px;
-      max-height: 80vh;
-      display: flex;
-      flex-direction: column;
-      box-shadow: 0 20px 40px rgba(0,0,0,0.2);
-      animation: svSlideIn 0.25s ease;
-    }
-    .sv-version-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 16px 20px;
-      border-bottom: 1px solid #e5e7eb;
-    }
-    .sv-version-header h3 {
-      margin: 0;
-      font-size: 16px;
-      font-weight: 700;
-      color: var(--ink);
-    }
-    .sv-version-close {
-      background: none;
-      border: none;
-      font-size: 24px;
-      cursor: pointer;
-      color: #6b7280;
-      padding: 4px;
-      line-height: 1;
-    }
-    .sv-version-close:hover {
-      color: var(--ink);
-    }
-    .sv-version-list {
-      overflow-y: auto;
-      flex: 1;
-      padding: 8px 20px 20px;
-    }
-    .sv-version-item {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding: 12px 0;
-      border-bottom: 1px solid #f3f4f6;
-    }
-    .sv-version-item:last-child {
-      border-bottom: none;
-    }
-    .sv-version-item.current {
-      background: rgba(34, 197, 94, 0.05);
-      margin: 0 -20px 8px;
-      padding: 12px 20px;
-      border-radius: 8px;
-      border-bottom: 1px solid var(--meadow-border);
-    }
-    .sv-version-badge {
-      background: #f3f4f6;
-      color: #6b7280;
-      padding: 4px 8px;
-      border-radius: 6px;
-      font-size: 11px;
-      font-weight: 700;
-      font-family: monospace;
-      flex-shrink: 0;
-    }
-    .sv-version-item.current .sv-version-badge {
-      background: var(--meadow);
-      color: white;
-    }
-    .sv-version-details {
-      flex: 1;
-      min-width: 0;
-    }
-    .sv-version-label {
-      font-size: 13px;
-      font-weight: 600;
-      color: var(--ink);
-    }
-    .sv-version-meta {
-      font-size: 11px;
-      color: #6b7280;
-      margin-top: 2px;
-    }
-  `
-  document.head.appendChild(s)
-}
-
-/* ── Inline spinner ──────────────────────────────────────────────────────── */
-function Spinner({ full = false }) {
-  const svg = (
-    <svg
-      width={full ? 30 : 14} height={full ? 30 : 14}
-      viewBox="0 0 24 24" fill="none"
-      stroke={full ? 'var(--meadow)' : TV.deep} strokeWidth="2.2"
-      style={{ animation: 'svSpinAnim .75s linear infinite', flexShrink: 0 }}
-    >
-      <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
-    </svg>
-  )
-  if (!full) return svg
-  return (
-    <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:'100%', minHeight:300, gap:12 }}>
-      {svg}
-      <span style={{ fontSize:13, color:'var(--muted2)', fontFamily:'Inter,sans-serif' }}>Loading schedule…</span>
-    </div>
-  )
-}
-
-/* ── Empty state ─────────────────────────────────────────────────────────── */
-function EmptyState({ hasFilters, onClear }) {
-  return (
-    <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:280, gap:12 }}>
-      <div style={{ display:'flex', alignItems:'center', justifyContent:'center', marginBottom: 8 }}>
-        <img src={scheduleImage} alt="Empty Sessions" style={{ width: 80, height: 'auto', opacity: 0.9 }} />
-      </div>
-      <div style={{ textAlign:'center' }}>
-        <p style={{ fontSize:13.5, fontWeight:600, color:TV.text, marginBottom:4 }}>No sessions found</p>
-        <p style={{ fontSize:12, color:'var(--muted2)' }}>
-          {hasFilters ? 'Try adjusting your filters.' : 'No events scheduled for this day.'}
-        </p>
-      </div>
-      {hasFilters && (
-        <button onClick={onClear} style={{ padding:'7px 16px', fontSize:12, fontWeight:600, borderRadius:8, border:`1px solid ${TV.border}`, background: 'var(--surface)', color:TV.deep, cursor:'pointer', fontFamily:'Inter,sans-serif' }}>
-          Clear Filters
-        </button>
-      )}
-    </div>
-  )
-}
-
-/* ── Stats row ───────────────────────────────────────────────────────────── */
-function StatsRow({ items }) {
-  return (
-    <div className="sv-stats-row">
-      {items.map(s => (
-        <div key={s.label} className="sv-stat-cell">
-          <span style={{ fontSize:9, fontWeight:700, color:'var(--muted2)', textTransform:'uppercase', letterSpacing:'.8px', whiteSpace:'nowrap' }}>
-            {s.label}
-          </span>
-          <div style={{ display:'flex', alignItems:'baseline', gap:4 }}>
-            <span style={{ fontSize:19, fontWeight:800, color:s.accent || TV.deep, lineHeight:1.15 }}>
-              {s.value}
-            </span>
-            {s.sub && (
-              <span style={{ fontSize:9.5, color:'var(--muted2)', whiteSpace:'nowrap' }}>{s.sub}</span>
-            )}
-          </div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-/* ── Schedule dropdown ───────────────────────────────────────────────────── */
-function ScheduleDropdown({ names, activeName, loading, initLoading, onChange, schedulesMeta }) {
-  // Always work with plain strings to avoid [object Object] key errors
-  const toStr = (n) => typeof n === 'string' ? n : (n?.name || n?.id || String(n))
-
-  const getLabel = (n) => {
-    const sName = toStr(n)
-    const meta = (schedulesMeta || []).find(s => (s.id || s.name) === sName)
-    let label = meta?.name || sName
-    
-    // Differentiate source for professional look. Names made by the naming
-    // convention already end in "(Dean ...)" / "(Coordinators ...)", so only
-    // older names without that tag need the suffix.
-    const alreadyTagged = /\((Dean|Coordinators)( v\d+)?(, .*)?\)$/.test(label)
-    if (!alreadyTagged) {
-      if (meta?.source === 'queue') {
-        label = `${label} (Official Queue)`
-      } else if (meta?.source === 'admin') {
-        label = `${label} (Dean)`
-      }
-    }
-
-    return meta?.finalized ? `${label} ★` : label
-  }
-  return (
-    <div className="sv-sched-wrap">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={TV.muted} strokeWidth="2"
-        style={{ position:'absolute', left:11, pointerEvents:'none', zIndex:1 }}>
-        <rect x="3" y="4" width="18" height="18" rx="2"/>
-        <line x1="3" y1="10" x2="21" y2="10"/>
-        <line x1="16" y1="2" x2="16" y2="6"/>
-        <line x1="8" y1="2" x2="8" y2="6"/>
-      </svg>
-      <select
-        className="sv-sched-select"
-        value={activeName || ''}
-        onChange={e => e.target.value && onChange(e.target.value)}
-        disabled={loading || initLoading}
-      >
-        {initLoading ? (
-          <option value="">Loading…</option>
-        ) : (
-          <>
-            {!activeName && <option value="">— Select schedule —</option>}
-            {names.map(n => {
-              const sName = toStr(n)
-              return <option key={sName} value={sName}>{getLabel(n)}</option>
-            })}
-          </>
-        )}
-      </select>
-      <div style={{ position:'absolute', right:10, pointerEvents:'none', display:'flex', alignItems:'center' }}>
-        {(loading || initLoading) ? <Spinner /> : (
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke={TV.muted} strokeWidth="2.2">
-            <polyline points="6 9 12 15 18 9"/>
-          </svg>
-        )}
-      </div>
-    </div>
-  )
-}
-
-/* ── Smart save component with integrated status ──────────────────────────── */
-function SmartSaveButton({ 
-  state, 
-  onClick, 
-  hasUnsavedChanges, 
-  scheduleMeta, 
-  activeName,
-  className = ""
-}) {
-  const getContent = () => {
-    switch (state) {
-      case 'saving':
-        return {
-          icon: <Spinner />,
-          label: 'Saving…',
-          subtitle: null,
-          bgClass: 'sv-save-status-saving',
-          disabled: true
-        }
-      case 'saved':
-        if (!hasUnsavedChanges) {
-          const lastSaved = scheduleMeta?.savedAt
-          const timeAgo = lastSaved ? formatTimeAgo(lastSaved) : null
-          return {
-            icon: <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>,
-            label: 'Saved',
-            subtitle: timeAgo || null,
-            bgClass: 'sv-save-status-saved',
-            disabled: false
-          }
-        }
-        // Fall through to unsaved if there are changes
-      case 'idle':
-      default:
-        if (hasUnsavedChanges) {
-          return {
-            icon: <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>,
-            label: 'Save Changes',
-            subtitle: 'Click to save',
-            bgClass: 'sv-save-status-unsaved',
-            disabled: false
-          }
-        } else {
-          // If we're viewing a restored preview, the doc's `version` field is
-          // stale (it still reflects the pre-restore save) — show the
-          // version that's actually loaded instead.
-          const version = scheduleMeta?.restoredFromVersion ?? scheduleMeta?.version
-          const lastSaved = scheduleMeta?.restoredAt ?? scheduleMeta?.savedAt
-          const timeAgo = lastSaved ? formatTimeAgo(lastSaved) : null
-          const sub = [version > 1 ? `v${version}` : null, timeAgo].filter(Boolean).join(' · ')
-          return {
-            icon: <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>,
-            label: 'Save',
-            subtitle: sub || null,
-            bgClass: 'sv-save-status-ready',
-            disabled: false
-          }
-        }
-    }
-  }
-
-  const { icon, label, subtitle, bgClass, disabled } = getContent()
-
-  return (
-    <button
-      className={`sv-smart-save-btn ${bgClass} ${className}`}
-      onClick={onClick}
-      disabled={disabled}
-      title={hasUnsavedChanges ? 'You have unsaved changes' : 'Save schedule'}
-    >
-      <div className="sv-smart-save-icon">{icon}</div>
-      <div className="sv-smart-save-text">
-        <div className="sv-smart-save-label">{label}</div>
-        {subtitle && <div className="sv-smart-save-subtitle">{subtitle}</div>}
-      </div>
-    </button>
-  )
-}
-
-/* ── Version History Component ──────────────────────────────────────────── */
-function VersionHistory({ versionHistory, currentVersion, onClose }) {
-  if (!versionHistory || versionHistory.length === 0) {
-    return (
-      <div className="sv-version-modal">
-        <div className="sv-version-content">
-          <div className="sv-version-header">
-            <h3>Version History</h3>
-            <button onClick={onClose} className="sv-version-close">×</button>
-          </div>
-          <div style={{ padding: '20px', textAlign: 'center', color: TV.muted }}>
-            No previous versions found
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-    <div className="sv-version-modal" onClick={onClose}>
-      <div className="sv-version-content" onClick={e => e.stopPropagation()}>
-        <div className="sv-version-header">
-          <h3>Version History</h3>
-          <button onClick={onClose} className="sv-version-close">×</button>
-        </div>
-        <div className="sv-version-list">
-          {/* Current version */}
-          <div className="sv-version-item current">
-            <div className="sv-version-badge">v{currentVersion}</div>
-            <div className="sv-version-details">
-              <div className="sv-version-label">Current Version</div>
-              <div className="sv-version-meta">Active • In memory</div>
-            </div>
-          </div>
-          
-          {/* Previous versions */}
-          {versionHistory.map((version, index) => (
-            <div key={index} className="sv-version-item">
-              <div className="sv-version-badge">v{version.version}</div>
-              <div className="sv-version-details">
-                <div className="sv-version-label">
-                  Saved {formatTimeAgo(version.savedAt)}
-                </div>
-                <div className="sv-version-meta">
-                  {new Date(version.savedAt).toLocaleString('en-PH', { timeZone:'Asia/Manila', month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit', hour12:true })}
-                  {version.eventCount ? ` · ${version.eventCount} events` : ''}
-                  {version.user ? ` · ${version.user}` : ''}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-function formatTimeAgo(dateInput) {
-  if (!dateInput) return null
-  // Always parse from the raw value — backend sends UTC ISO strings
-  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput
-  const diff = Date.now() - date.getTime()
-  const seconds = Math.floor(diff / 1000)
-  const minutes = Math.floor(diff / (1000 * 60))
-  const hours   = Math.floor(diff / (1000 * 60 * 60))
-  const days    = Math.floor(diff / (1000 * 60 * 60 * 24))
-
-  if (seconds < 10) return 'just now'
-  if (seconds < 60) return `${seconds}s ago`
-  if (minutes === 1) return '1 min ago'
-  if (minutes < 60) return `${minutes}m ago`
-  if (hours === 1)  return '1 hr ago'
-  if (hours < 24)   return `${hours}h ago`
-  if (days === 1)   return '1 day ago'
-  if (days < 7)     return `${days}d ago`
-  return date.toLocaleDateString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric' })
-}
-
-/* ── Export menu button — one button, choice of what to export ─────────────── */
-function ExportMenuButton({ onExportSchedule, onExportRooms, onExportSchedulePdf, disabled }) {
-  const [open, setOpen] = useState(false)
-  const itemStyle = {
-    display: 'flex', alignItems: 'center', gap: 8, width: '100%',
-    padding: '9px 14px', fontSize: 12.5, fontWeight: 600, color: 'var(--ink)',
-    background: 'transparent', border: 'none', cursor: 'pointer',
-    fontFamily: 'Inter, sans-serif', textAlign: 'left',
-  }
-  return (
-    <div style={{ position: 'relative', flexShrink: 0 }}>
-      <button
-        className="sv-save-btn"
-        onClick={() => setOpen(o => !o)}
-        disabled={disabled}
-        title="Export"
-      >
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-          <polyline points="7 10 12 15 17 10"/>
-          <line x1="12" y1="15" x2="12" y2="3"/>
-        </svg>
-        Export
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
-          style={{ marginLeft: 1, transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }}>
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
-      </button>
-      {open && (
-        <>
-          {/* Click-outside catcher */}
-          <div onClick={() => setOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 998 }} />
-          <div style={{
-            position: 'absolute', top: 'calc(100% + 6px)', right: 0, zIndex: 999,
-            background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 10,
-            boxShadow: '0 12px 32px rgba(0,0,0,.16)', minWidth: 210, overflow: 'hidden',
-          }}>
-            <button
-              onClick={() => { setOpen(false); onExportSchedule() }}
-              style={{ ...itemStyle, borderBottom: '1px solid var(--border)' }}
-              onMouseEnter={e => e.currentTarget.style.background = 'var(--meadow-soft)'}
-              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-              Schedule (.xlsx)
-            </button>
-            <button
-              onClick={() => { setOpen(false); onExportSchedulePdf() }}
-              style={{ ...itemStyle, borderBottom: '1px solid var(--border)' }}
-              onMouseEnter={e => e.currentTarget.style.background = 'var(--meadow-soft)'}
-              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>
-                <line x1="9" y1="15" x2="15" y2="15"/><line x1="9" y1="11" x2="15" y2="11"/>
-              </svg>
-              Schedule (.pdf)
-            </button>
-            <button
-              onClick={() => { setOpen(false); onExportRooms() }}
-              style={itemStyle}
-              onMouseEnter={e => e.currentTarget.style.background = 'var(--meadow-soft)'}
-              onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/>
-                <path d="M9 9v.01"/><path d="M9 12v.01"/><path d="M9 15v.01"/><path d="M9 18v.01"/>
-              </svg>
-              Available Rooms (.xlsx)
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
-
-// True when a session has no instructor yet (blank or TBA)
-const svIsTBA = ev => !ev.faculty || ev.faculty === 'TBA'
-
-/* ════════════════════════════════════════════════════════════════════════════
-   Main page
-   ════════════════════════════════════════════════════════════════════════════ */
-import { useTour } from '../../hooks/useTour.jsx'
-
-const TOUR_SEEN_KEY = 'adminScheduleView_tourSeen'
-function isOnboardingCompleted() {
-  try { return localStorage.getItem(TOUR_SEEN_KEY) === '1' } catch { return true }
-}
-function markOnboardingCompleted() {
-  try { localStorage.setItem(TOUR_SEEN_KEY, '1') } catch {}
-}
+import UnsavedChangesModal from '../../components/common/UnsavedChangesModal' // adjust path to match your project structure
+import { Spinner, flashCard, EmptyState, StatsRow, ScheduleDropdown, SmartSaveButton, VersionHistory, formatTimeAgo, ExportMenuButton, svIsTBA, TOUR_SEEN_KEY, isOnboardingCompleted, markOnboardingCompleted } from './parts/ScheduleViewPage.parts'
+import { useIsMobile } from '../../hooks/useIsMobile'
+import { useLandscapeMaximize } from '../../hooks/useLandscapeMaximize'
 
 export default function ScheduleViewPage({ isSubmittedView = false, embeddedId = null, onClose = null, onSaveOverride = null, adminActions = null, masterEvents = [], masterTerm = null, isMasterView = false, masterProgramEvents = null }) {
   const { name: urlName, id: urlId } = useParams()
@@ -771,6 +119,9 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
   const [gridSize,          setGridSize]       = useState('normal') // 'compact' | 'normal' | 'maximize'
   const [maximizeDensity,   setMaximizeDensity] = useState('normal') // density inside fullscreen: 'compact' | 'normal'
   const [maximizeFilterOpen, setMaximizeFilterOpen] = useState(false)
+  const isMobile = useIsMobile(767)
+  const { overlayStyle, isCompactLandscape, enterLandscapeMaximize, exitLandscapeMaximize } = useLandscapeMaximize(gridSize === 'maximize')
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const [openModal,         setOpenModal]     = useState(null)
   const [showPendingModal,  setShowPendingModal] = useState(false)
   const [filterMerged,      setFilterMerged]  = useState(false)
@@ -778,6 +129,10 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
   const [filterLec,         setFilterLec]     = useState(false)
   const [filterLab,         setFilterLab]     = useState(false)
   const [showAvailableOnly, setShowAvailableOnly] = useState(false)
+  const [filterPolicyNotes, setFilterPolicyNotes] = useState(false)
+  const [schedulingPolicy,  setSchedulingPolicy]  = useState(null)
+  const [policyLoaded,      setPolicyLoaded]      = useState(false)   // true once the policy request has finished (even if it failed)
+  const [masterCoursesList, setMasterCoursesList] = useState([])
 
   /* ── Schedule metadata (AY / Semester / Finalized) ─────────────────────── */
   const [schedAY,           setSchedAY]       = useState('')
@@ -832,12 +187,21 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
 
   /* ── Bootstrap ──────────────────────────────────────────────────────────── */
   useEffect(() => {
-    Promise.all([getRooms(), getFaculty(), getTime().catch(() => null)])
-      .then(([r, f, t]) => { 
+    Promise.all([
+      getRooms(),
+      getFaculty(),
+      getTime().catch(() => null),
+      getSchedulingPolicy().catch(() => null),
+      getCourses().catch(() => []),
+    ])
+      .then(([r, f, t, pol, crs]) => { 
         setMasterRooms(r); 
         setMasterFaculty(f);
         if (t && t.start_time != null) setGlobalStartHour(Number(t.start_time));
         if (t && t.end_time != null) setGlobalEndHour(Number(t.end_time));
+        if (pol) setSchedulingPolicy(pol.policy ?? pol);
+        setPolicyLoaded(true);
+        if (Array.isArray(crs)) setMasterCoursesList(crs);
       })
       .catch(() => {})
     getSchedules()
@@ -864,13 +228,14 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
         // both 404 or return the wrong thing for this. `nameOrId` here is
         // the raw queueId (embeddedId with the "master_" prefix stripped).
         const data = await getMasterSchedule(nameOrId)
-        setLocalEvents(data.schedule || []); setEvents(data.schedule || []); setPristineEvents(data.schedule || []); setId(idToMatch)
+        const masterJoined = joinAdjacentHalves(data.schedule || [])
+        setLocalEvents(masterJoined); setEvents(masterJoined); setPristineEvents(masterJoined); setId(idToMatch)
         setPast([]); setFuture([])
         setActiveName(`master_${nameOrId}`); setName(`master_${nameOrId}`)
         setSchedAY(data.academicYear || ''); setSchedSem(data.semester || '')
         setSchedFinalized(data.status === 'finalized'); setMetaDirty(false)
         setHasUnsavedChanges(false)
-        setScheduleMeta({ version: 1, eventCount: (data.schedule || []).length })
+        setScheduleMeta({ version: 1, eventCount: masterJoined.length })
       } else if (isSubmittedView) {
         const data = await getSubmittedSchedule(nameOrId)
         // Self-heal: a prior bug could save the master-overlay "ghost"
@@ -905,7 +270,8 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
         setScheduleMeta({ version: 1, eventCount: displaySchedule.length })
       } else {
         const data = await getSchedules(nameOrId)
-        setLocalEvents(data.events); setEvents(data.events); setPristineEvents(data.events); setId(idToMatch)
+        const joined = joinAdjacentHalves(data.events)
+        setLocalEvents(joined); setEvents(joined); setPristineEvents(joined); setId(idToMatch)
         setPast([]); setFuture([])
         setActiveName(nameOrId); setName(nameOrId)
         setSchedAY(data.academicYear || ''); setSchedSem(data.semester || '')
@@ -943,6 +309,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
         const r = await getResult()
         evs = Array.isArray(r?.schedule) ? r.schedule : []
       }
+      evs = joinAdjacentHalves(evs)
       setLocalEvents(evs); setEvents(evs); setPristineEvents(evs); setId(name)
       setPast([]); setFuture([])
       setActiveName(name); setName(name)
@@ -1006,7 +373,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
     
     // Same convention as the backend (schedule_naming.py):
     // "... (Dean)" -> "... (Dean v2)", "... (Dean, Label)" -> "... (Dean v2, Label)"
-    const tagged = baseName.match(/^(.*) \((Dean|Coordinators)((?:, .*)?)\)$/)
+    const tagged = baseName.match(/^(.*) \((Dean|Coordinators|Program Chairs)((?:, .*)?)\)$/)
     if (tagged) {
       let v = 2
       let candidate
@@ -1382,7 +749,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
   async function handleExport() {
     if (!allEvents.length) return
     const { exportEvents, exportName } = getFilteredExportEvents()
-    await exportScheduleToExcel(exportEvents, exportName)
+    await exportScheduleToExcel(exportEvents, exportName, { academicYear: schedAY, semester: schedSem })
   }
 
   /* ── Export room availability ────────────────────────────────────────────── */
@@ -1442,6 +809,33 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
     restorePending(next)
   }
 
+  // Keyboard shortcuts: Ctrl+S (Save), Ctrl+Z (Undo), Ctrl+Y / Ctrl+Shift+Z (Redo)
+  const shortcutRef = useRef({})
+  shortcutRef.current = { undo, redo, handleSave, locked: !!schedFinalized, hasModal: !!(selectedEvent || openModal || showPendingModal) }
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      const key = e.key.toLowerCase()
+      const tag = (e.target?.tagName || '').toLowerCase()
+      const isEditing = tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable
+      if (key === 's') {
+        e.preventDefault()
+        if (!shortcutRef.current.locked) shortcutRef.current.handleSave()
+        return
+      }
+      if (isEditing || shortcutRef.current.hasModal || shortcutRef.current.locked) return
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        shortcutRef.current.undo()
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        e.preventDefault()
+        shortcutRef.current.redo()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
 
   /* ── Derived data ───────────────────────────────────────────────────────── */
   const [showMasterOverlay, setShowMasterOverlay] = useState(false)
@@ -1495,17 +889,42 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
   // Derived from ALL events — never filtered — so badges are always accurate
   const mergedIds = useMemo(() => getMergedIds(allEvents), [allEvents])
 
+  // Policy & constraint compliance audit across current schedule events
+  const policyAudit = useMemo(
+    () => auditSchedulePolicy(
+      allEvents.filter(e => !e._isOtherProgram),
+      schedulingPolicy,
+      masterCoursesList
+    ),
+    [allEvents, schedulingPolicy, masterCoursesList]
+  )
+
+  // Locate on Grid (Policy notes). Audit items carry `eventKey` / `eventRef`, not
+  // `eventId`, so resolve the id from whichever is present. The effect below waits
+  // for the right day to render (and clears filters if they hide the card), then
+  // scrolls to it and pulses a ring on it.
+  const [locateTarget, setLocateTarget] = useState(null)
+  const handleLocatePolicyEvent = useCallback((item) => {
+    const id = item.eventId ?? item.eventKey ?? (item.eventRef ? getEventId(item.eventRef) : null)
+    if (id == null) return
+    const ev = allEvents.find(e => String(getEventId(e)) === String(id)) || item.eventRef
+    const day = (ev && DAYS.includes(ev.day) && ev.day) || (DAYS.includes(item.day) ? item.day : null)
+    if (day) setActiveDay(day)
+    setLocateTarget({ id: String(id), day, cleared: false })
+  }, [allEvents])
+
   const dayEvents = useMemo(() => {
     let evs = rawDayEvents
     if (filterMerged) evs = evs.filter(e => mergedIds.has(getEventId(e)))
     if (filterExtUnassigned) evs = evs.filter(e => svIsTBA(e) && svIsOtherDept(e.courseCode))
+    if (filterPolicyNotes) evs = evs.filter(e => policyAudit.byEventId.has(getEventId(e)))
     if (filterLec && !filterLab) evs = evs.filter(e => !e.session?.toUpperCase().includes('LAB'))
     if (filterLab && !filterLec) evs = evs.filter(e =>  e.session?.toUpperCase().includes('LAB'))
     return evs
-  }, [rawDayEvents, filterMerged, filterExtUnassigned, filterLec, filterLab, mergedIds])
+  }, [rawDayEvents, filterMerged, filterExtUnassigned, filterPolicyNotes, policyAudit, filterLec, filterLab, mergedIds])
 
-  const localHasFilters = hasFilters || filterMerged || filterExtUnassigned || filterLec || filterLab || showAvailableOnly
-  const handleClearAll  = () => { clearFilters(); setFilterMerged(false); setFilterExtUnassigned(false); setFilterLec(false); setFilterLab(false); setShowAvailableOnly(false) }
+  const localHasFilters = hasFilters || filterMerged || filterExtUnassigned || filterPolicyNotes || filterLec || filterLab || showAvailableOnly
+  const handleClearAll  = () => { clearFilters(); setFilterMerged(false); setFilterExtUnassigned(false); setFilterPolicyNotes(false); setFilterLec(false); setFilterLab(false); setShowAvailableOnly(false) }
 
   const overrideFn = useCallback(async () => {
     // Admin mode doesn't save individual session overrides to the network.
@@ -1600,6 +1019,95 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
     return m
   }, [allEvents])
 
+  // Per-day badge counts while ANY filter is on (search, program, year, block, session,
+  // faculty, room, conflicts, unassigned, merged, ext. unassigned, policy notes, LEC/LAB).
+  // Same predicate as the export filter, applied to every day instead of only activeDay.
+  const filteredDayCounts = useMemo(() => {
+    const q = (searchQuery || "").trim().toLowerCase()
+    const anyOn = !!q || filterFac.size > 0 || filterPrograms.size > 0 || filterYears.size > 0
+      || filterRooms.size > 0 || filterBlocks.size > 0 || filterSessions.size > 0
+      || filterConflicts || filterUnassigned || filterMerged || filterExtUnassigned
+      || filterPolicyNotes || filterLec || filterLab
+    if (!anyOn) return null
+    const conflictIds = new Set()
+    if (filterConflicts) {
+      DAYS.forEach(d => {
+        for (const k of buildConflictMap(allEvents.filter(e => e.day === d)).keys()) conflictIds.add(k)
+      })
+    }
+    const m = {}
+    DAYS.forEach(d => { m[d] = 0 })
+    for (const ev of allEvents) {
+      if (!(ev.day in m)) continue
+      if (q) {
+        const ok = (ev.courseCode || "").toLowerCase().includes(q)
+          || (ev.block || "").toLowerCase().includes(q)
+          || (ev.faculty || "").toLowerCase().includes(q)
+          || (q.length >= 3 && (ev.title || "").toLowerCase().includes(q))
+        if (!ok) continue
+      }
+      if (filterFac.size      > 0 && !filterFac.has(ev.faculty))       continue
+      if (filterPrograms.size > 0 && !filterPrograms.has(ev.program))  continue
+      if (filterYears.size    > 0 && !filterYears.has(ev.year))        continue
+      if (filterRooms.size    > 0 && !filterRooms.has(ev.room))        continue
+      if (filterBlocks.size   > 0 && !filterBlocks.has(ev.block))      continue
+      if (filterSessions.size > 0 && !filterSessions.has(ev.session))  continue
+      if (filterConflicts && !conflictIds.has(getEventId(ev)))         continue
+      if (filterUnassigned && (ev.faculty && ev.faculty !== "TBA"))    continue
+      const id = getEventId(ev)
+      if (filterMerged && !mergedIds.has(id))                          continue
+      if (filterExtUnassigned && !(svIsTBA(ev) && svIsOtherDept(ev.courseCode))) continue
+      if (filterPolicyNotes && !policyAudit.byEventId.has(id))         continue
+      const isLab = ev.session?.toUpperCase().includes("LAB")
+      if (filterLec && !filterLab && isLab)                            continue
+      if (filterLab && !filterLec && !isLab)                           continue
+      m[ev.day]++
+    }
+    return m
+  }, [allEvents, mergedIds, policyAudit, searchQuery, filterFac, filterPrograms, filterYears, filterRooms,
+      filterBlocks, filterSessions, filterConflicts, filterUnassigned, filterMerged, filterExtUnassigned,
+      filterPolicyNotes, filterLec, filterLab])
+
+  const renderDayBadge = (d) => {
+    if (filteredDayCounts) {
+      const n = filteredDayCounts[d] || 0
+      const on = activeDay === d
+      return (
+        <span title={`${n} of ${dayCounts[d] || 0} sessions match the filters`}
+          style={{
+            display: "inline-block", marginLeft: 6, minWidth: 18, height: 16, lineHeight: "16px",
+            padding: "0 6px", borderRadius: 999, textAlign: "center", fontSize: 10, fontWeight: 700,
+            fontVariantNumeric: "tabular-nums", letterSpacing: ".2px",
+            background: on ? "rgba(255,255,255,.22)" : n ? TV.pale : "transparent",
+            color: on ? "#fff" : TV.deep,
+            boxShadow: !on && n ? `inset 0 0 0 1px ${TV.light}` : "none",
+            opacity: n || on ? 1 : .4,
+          }}>
+          {n}
+        </span>
+      )
+    }
+    return dayCounts[d] > 0 ? (
+      <span style={{ marginLeft: 4, fontSize: 9.5, fontWeight: 700, opacity: activeDay === d ? 1 : .6 }}>{dayCounts[d]}</span>
+    ) : null
+  }
+
+  useEffect(() => {
+    if (!locateTarget) return
+    if (locateTarget.day && activeDay !== locateTarget.day) return
+    const t = setTimeout(() => {
+      const el = document.getElementById(`card-${locateTarget.id}`)
+      if (el) { flashCard(el); setLocateTarget(null); return }
+      if (!locateTarget.cleared) {
+        handleClearAll()
+        setLocateTarget(p => (p ? { ...p, cleared: true } : p))
+      } else {
+        setLocateTarget(null)
+      }
+    }, 150)
+    return () => clearTimeout(t)
+  }, [locateTarget, activeDay, dayEvents]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const [currentFindIndex, setCurrentFindIndex] = useState(0)
 
   const findMatches = useMemo(() => {
@@ -1658,7 +1166,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
     ...(dd.pendingOverrides.size > 0 ? [{ label:'Pending', value: dd.pendingOverrides.size, accent: '#F59E0B', sub: 'unsaved' }] : []),
   ]
 
-  const Sep = () => <div style={{ width:1, height:20, background:TV.border, flexShrink:0 }} />
+  const Sep = () => <div className="hide-mobile" style={{ width:1, height:20, background:TV.border, flexShrink:0 }} />
 
   /* ════════════════════ RENDER ════════════════════════════════════════════ */
   if (initLoading) {
@@ -1715,19 +1223,19 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
   }
 
   return (
-    <div className="page" style={{ padding:'15px 15px 30px', overflowX:'hidden', width:'100%', minWidth:0 }}>
+    <div className="page" style={{ padding: isMobile ? '10px 10px 24px' : '15px 15px 30px', overflowX:'hidden', width:'100%', minWidth:0 }}>
       {TourElement}
       {/* ── Header ───────────────────────────────────────────────────────── */}
-      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8, marginBottom:20, minWidth:0 }}>
-        <div style={{ display:'flex', alignItems:'center', gap:10, minWidth:0, flex:'1 1 0' }}>
+      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', flexWrap:'wrap', gap: isMobile ? 8 : 10, marginBottom: isMobile ? 10 : 20, minWidth:0 }}>
+        <div style={{ display:'flex', alignItems:'center', gap:10, minWidth:0, flex:'1 1 260px', flexWrap:'wrap' }}>
           {isEditingName ? (
-            <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+            <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap', width:'100%' }}>
               <input
                 autoFocus value={tempName}
                 onChange={e => setTempName(e.target.value)}
                 onKeyDown={e => e.key === 'Enter' && handleSaveName()}
                 disabled={renameState === 'saving'}
-                style={{ fontSize:20, fontWeight:700, padding:'4px 10px', borderRadius:8, border:`2px solid ${TV.mid}`, outline:'none', width:230, fontFamily:'Inter,sans-serif' }}
+                style={{ fontSize:18, fontWeight:700, padding:'4px 10px', borderRadius:8, border:`2px solid ${TV.mid}`, outline:'none', width:'min(230px, 100%)', fontFamily:'Inter,sans-serif' }}
               />
               <button onClick={handleSaveName} disabled={renameState === 'saving'} style={{ padding:'6px 14px', background:TV.deep, color: '#fff', border:'none', borderRadius:8, fontWeight:600, cursor:'pointer', fontFamily:'Inter,sans-serif' }}>
                 {renameState === 'saving' ? 'Saving…' : 'Save'}
@@ -1735,31 +1243,103 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
               <button onClick={() => setIsEditingName(false)} disabled={renameState === 'saving'} style={{ padding:'6px 14px', background: 'var(--surface)', border:`1px solid ${TV.border}`, borderRadius:8, fontWeight:600, cursor:'pointer', fontFamily:'Inter,sans-serif' }}>Cancel</button>
               {renameState === 'error' && <span style={{fontSize:11, color:'#EF4444', fontWeight:600}}>Error saving name</span>}
             </div>
+          ) : isMobile ? (
+            <div style={{ display:'flex', flexDirection:'column', gap:8, width:'100%', minWidth:0 }}>
+              {((!embeddedId && !onClose && !isMasterView) || (activeName && allEvents.length > 0 && !isSubmittedView && !isMasterView)) && (
+                <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8, flexWrap:'wrap', width:'100%' }}>
+                  <div>
+                    {!embeddedId && !onClose && !isMasterView && (
+                      <button onClick={() => guardedNavigate('/dashboard/schedule')} style={{ background: 'var(--surface)', border: `1px solid ${TV.border}`, borderRadius: 7, padding: '5px 10px 5px 7px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: TV.muted, boxShadow: '0 1px 2px rgba(0,0,0,0.05)', fontSize: 12, fontWeight: 600, gap: 4 }} title="Back to Schedules">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                        Back
+                      </button>
+                    )}
+                  </div>
+                  {activeName && allEvents.length > 0 && !isSubmittedView && !isMasterView && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {schedFinalized ? (
+                        <>
+                          <span style={{ display:'inline-flex', alignItems:'center', gap:4, padding:'4px 10px', borderRadius:99, fontSize:11, fontWeight:700, background:'var(--meadow-soft)', color: 'var(--meadow-text)', border:'1px solid var(--meadow-border)' }}>
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                            Finalized
+                          </span>
+                          <button onClick={() => setShowUnfinalizeModal(true)} disabled={finalizingState === 'working'}
+                            style={{ padding:'5px 11px', borderRadius:8, border:'1.5px solid var(--border)', background:'var(--surface)', color:'var(--ink)', fontSize:11, fontWeight:600, cursor: finalizingState === 'working' ? 'default' : 'pointer', fontFamily:'Inter,sans-serif', transition:'all 0.15s' }}>
+                            {finalizingState === 'working' ? 'Removing…' : 'Unfinalize'}
+                          </button>
+                        </>
+                      ) : (
+                        <button onClick={handleFinalizeClick} disabled={finalizingState === 'working'}
+                          style={{ display:'inline-flex', alignItems:'center', gap:5, padding:'5px 12px', borderRadius:8, border:'none', background:'var(--meadow)', color: '#fff', fontSize:11.5, fontWeight:600, cursor: finalizingState === 'working' ? 'default' : 'pointer', fontFamily:'Inter,sans-serif', transition:'all 0.15s' }}>
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                          {finalizingState === 'working' ? 'Finalizing…' : 'Finalize'}
+                        </button>
+                      )}
+                      <button onClick={() => setShowDeleteModal(true)} disabled={deletingState === 'working'}
+                        style={{ padding:'5px 11px', borderRadius:8, border:'1.5px solid var(--border)', background:'var(--surface)', color:'var(--red)', fontSize:11.5, fontWeight:600, cursor: deletingState === 'working' ? 'default' : 'pointer', fontFamily:'Inter,sans-serif', display: 'inline-flex', alignItems: 'center', gap: 4, transition: 'all 0.15s', opacity: deletingState === 'working' ? 0.7 : 1 }}>
+                        {deletingState === 'working' ? (
+                          <svg className="sv-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>
+                        ) : (
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+                        )}
+                        {deletingState === 'working' ? 'Deleting...' : 'Delete'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display:'flex', alignItems:'center', gap:6, minWidth:0, maxWidth:'100%' }}>
+                  <h1 className="page-title" style={{ margin:0, fontSize:17, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', flex:'0 1 auto', minWidth:0 }}>
+                    {isMasterView ? 'Master Schedule' : (activeName || 'Untitled Schedule')}
+                  </h1>
+                  {activeName && !isMasterView && !isSubmittedView && (
+                    <button
+                      onClick={() => { setTempName(activeName); setIsEditingName(true) }}
+                      style={{ background:'transparent', border:'none', cursor:'pointer', color:'var(--muted2)', display:'flex', alignItems:'center', padding:4, borderRadius:6, flexShrink:0 }}
+                      title="Rename"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                      </svg>
+                    </button>
+                  )}
+                </div>
+                {activeName && schedAY && schedSem && (
+                  <div style={{ fontSize:11.5, marginTop:2, display:'flex', alignItems:'center', gap:12, color:'var(--muted2)', fontWeight:500 }}>
+                    {schedAY} • {schedSem}
+                  </div>
+                )}
+              </div>
+            </div>
           ) : (
-            <div style={{ display:'flex', alignItems:'center', gap:16 }}>
-              <div>
-                  <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+            <div style={{ display:'flex', alignItems:'center', gap:12, flexWrap:'wrap', minWidth:0, flex:1 }}>
+              <div style={{ minWidth:0 }}>
+                  <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap', minWidth:0, maxWidth:'100%' }}>
                     {!embeddedId && !onClose && !isMasterView && (
                       <button onClick={() => guardedNavigate('/dashboard/schedule')} style={{ background: 'transparent', border: `1px solid ${TV.border}`, borderRadius: 6, padding: '4px 10px 4px 6px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: TV.muted, boxShadow: '0 1px 2px rgba(0,0,0,0.05)', fontSize: 12, fontWeight: 500, gap: 4, marginRight: 4 }} title="Back to Schedules">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
                         Back
                       </button>
                     )}
-                    <h1 className="page-title" style={{ margin:0, fontSize:18, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', maxWidth:'28ch' }}>
-                      {isMasterView ? 'Master Schedule' : (activeName || 'Untitled Schedule')}
-                    </h1>
-                    {activeName && !isMasterView && !isSubmittedView && (
-                      <button
-                        onClick={() => { setTempName(activeName); setIsEditingName(true) }}
-                        style={{ background:'transparent', border:'none', cursor:'pointer', color:'var(--muted2)', display:'flex', alignItems:'center', padding:4, borderRadius:6 }}
-                        title="Rename"
-                      >
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-                        </svg>
-                      </button>
-                    )}
+                    <div style={{ display:'flex', alignItems:'center', gap:6, minWidth:0, maxWidth:'100%' }}>
+                      <h1 className="page-title" style={{ margin:0, fontSize:18, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap', maxWidth:'min(28ch, 100%)', flex:'0 1 auto', minWidth:0 }}>
+                        {isMasterView ? 'Master Schedule' : (activeName || 'Untitled Schedule')}
+                      </h1>
+                      {activeName && !isMasterView && !isSubmittedView && (
+                        <button
+                          onClick={() => { setTempName(activeName); setIsEditingName(true) }}
+                          style={{ background:'transparent', border:'none', cursor:'pointer', color:'var(--muted2)', display:'flex', alignItems:'center', padding:4, borderRadius:6, flexShrink:0 }}
+                          title="Rename"
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                          </svg>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 
                 {/* Academic Year & Semester - under the name */}
@@ -1807,7 +1387,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           )}
         </div>
         {!isEditingName && (
-          <div id="tour-sv-save" style={{ display:'flex', gap:5, alignItems:'center', flexShrink:0 }}>
+          <div id="tour-sv-save" style={{ display:'flex', gap:5, alignItems:'center', flexWrap:'wrap', maxWidth:'100%', minWidth:0, width: isMobile ? '100%' : undefined }}>
             {/* Embedded views (submission review / master-schedule fix mode)
                 open one specific schedule the caller chose — letting the
                 admin switch to some other saved schedule from here doesn't
@@ -1909,7 +1489,23 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
       </div>
 
       {/* ── Stats ────────────────────────────────────────────────────────── */}
-      {allEvents.length > 0 && <StatsRow items={statItems} />}
+      {allEvents.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+          <div style={{ flex: 1, minWidth: 0 }}><StatsRow items={statItems} /></div>
+          {!isMobile && (
+          <InfoBadge
+            align="right"
+            title="Schedule Overview Metrics"
+            text="Live counts for the currently loaded schedule."
+            items={[
+              { label: 'Total Sessions', desc: 'All class meetings placed in this schedule.' },
+              { label: 'Rooms & Faculty', desc: 'Distinct rooms and instructors utilized.' },
+              { label: 'Conflicts & Unassigned', desc: 'Overlapping sessions or classes still marked TBA.' },
+            ]}
+          />
+          )}
+        </div>
+      )}
 
       {/* ── Pending changes bar ───────────────────────────────────────────── */}
       {/* Appears below stats, above day selector — amber, prominent */}
@@ -1960,9 +1556,20 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
  
       {/* ── Filters bar ──────────────────────────────────────────────────── */}
       {allEvents.length > 0 && (
-        <div id="tour-sv-tools" style={{ background: 'var(--surface)', border:`1px solid ${TV.border}`, borderRadius:12, padding:'11px 14px', marginBottom:14, display:'flex', flexDirection:'column', gap:10 }}>
-          <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap' }}>
-            <div style={{ position:'relative', flexShrink:0 }}>
+        <div id="tour-sv-tools" style={{ background: 'var(--surface)', border:`1px solid ${TV.border}`, borderRadius:12, padding: isMobile ? '8px 10px' : '11px 14px', marginBottom: isMobile ? 10 : 14, display:'flex', flexDirection:'column', gap: isMobile ? 8 : 10 }}>
+          <div style={{ display:'flex', alignItems:'center', gap: isMobile ? 6 : 8, flexWrap:'wrap' }}>
+            {!isMobile && (
+            <InfoBadge
+              title="Search & Filters"
+              text="Narrow down visible classes on the grid or list. Active filters also apply when you export to Excel or PDF."
+              items={[
+                { label: 'Search & Arrows', desc: 'Type a course, section, or instructor and step through matches.' },
+                { label: 'Program / Year / Block / Session', desc: 'Filter by curriculum group or Lecture vs. Laboratory.' },
+                { label: 'Quick Toggles', desc: 'Isolate Conflicts, Merged blocks, Unassigned (TBA) classes, or highlight Available Rooms.' },
+              ]}
+            />
+            )}
+            <div style={{ position:'relative', flex: isMobile ? '1 1 130px' : '0 0 auto', minWidth: 0 }}>
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={TV.muted} strokeWidth="2"
                 style={{ position:'absolute', left:10, top:'50%', transform:'translateY(-50%)', pointerEvents:'none' }}>
                 <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
@@ -1972,6 +1579,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 placeholder="Filter grid..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
+                style={isMobile ? { width: '100%' } : undefined}
               />
             </div>
 
@@ -1994,6 +1602,54 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
               </div>
             )}
 
+            {isMobile && (() => {
+              const activeCount = filterPrograms.size + filterYears.size + filterBlocks.size + filterFac.size + filterRooms.size + (filterConflicts ? 1 : 0) + (filterMerged ? 1 : 0) + (filterUnassigned ? 1 : 0) + (filterExtUnassigned ? 1 : 0) + (filterLec ? 1 : 0) + (filterLab ? 1 : 0) + (showAvailableOnly ? 1 : 0)
+              return (
+                <div style={{ display:'flex', alignItems:'center', gap:6, flexShrink:0 }}>
+                  <button
+                    type="button"
+                    onClick={() => setMobileFiltersOpen(v => !v)}
+                    style={{
+                      display:'inline-flex', alignItems:'center', gap:5,
+                      padding:'6px 10px', borderRadius:8, fontSize:12, fontWeight:600,
+                      fontFamily:'Inter,sans-serif', cursor:'pointer',
+                      background: (mobileFiltersOpen || activeCount > 0) ? TV.accentBg : 'var(--surface)',
+                      color: (mobileFiltersOpen || activeCount > 0) ? TV.accent : TV.navy,
+                      border: `1px solid ${(mobileFiltersOpen || activeCount > 0) ? TV.accentBorder : TV.border}`,
+                      whiteSpace:'nowrap',
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>
+                    </svg>
+                    Filters
+                    {activeCount > 0 && (
+                      <span style={{
+                        display:'inline-flex', alignItems:'center', justifyContent:'center',
+                        minWidth:16, height:16, padding:'0 4px', borderRadius:99,
+                        background:TV.accent, color:'#fff', fontSize:10, fontWeight:700,
+                      }}>{activeCount}</span>
+                    )}
+                  </button>
+                  {localHasFilters && (
+                    <button
+                      type="button"
+                      onClick={handleClearAll}
+                      title="Clear all filters"
+                      style={{
+                        padding:'6px 8px', borderRadius:8, fontSize:11.5, fontWeight:600,
+                        color:'#EF4444', background:'rgba(220, 38, 38, 0.05)',
+                        border:'1px solid #fecaca', cursor:'pointer',
+                        fontFamily:'Inter,sans-serif', lineHeight:1,
+                      }}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              )
+            })()}
+            {(!isMobile || mobileFiltersOpen) && (<>
             <Sep />
             <FilterRow label="Program">
               <div style={{ display:'flex', gap:5, flexWrap:'wrap' }}>
@@ -2141,10 +1797,21 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 ✕ Clear all
               </button>
             )}
+            </>)}
           </div>
 
           {/* Legend */}
-          <div style={{ display:'flex', alignItems:'center', gap:14, paddingTop:10, borderTop:`1px solid ${TV.border}` }}>
+          <div style={{ display: isMobile && !mobileFiltersOpen ? 'none' : 'flex', alignItems:'center', gap:14, paddingTop:10, borderTop:`1px solid ${TV.border}`, flexWrap:'wrap' }}>
+            <InfoBadge
+              title="Session Card Status Legend"
+              text="Visual indicators shown on timetable cards:"
+              items={[
+                { label: 'Normal', desc: 'Standard conflict-free class session.' },
+                { label: 'Merge', desc: 'Two sections intentionally sharing the same room and time.' },
+                { label: 'Conflict', desc: 'Overlapping room, faculty, or student section that needs resolution.' },
+                { label: 'Unassigned', desc: 'Session without an assigned instructor (TBA).' },
+              ]}
+            />
             {[
               { bg: 'var(--surface)', border:TV.border, label:'Normal', color:'var(--muted2)' },
               { bg:TV.pale, border:TV.light, label:'Merge', color:TV.deep,
@@ -2167,8 +1834,14 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
 
 {/* ── Day selector + View toggles ───────────────────────────────────── */}
       {allEvents.length > 0 && (
-        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8, marginBottom:16, flexWrap:'wrap' }}>
-          <div id="tour-sv-days" style={{ display:'flex', gap:6, flexWrap:'wrap' }}>
+        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', gap:8, marginBottom: isMobile ? 10 : 16, flexWrap:'wrap' }}>
+          <div id="tour-sv-days" style={{ display:'flex', gap:6, flexWrap:'wrap', alignItems:'center' }}>
+            {!isMobile && (
+            <InfoBadge
+              title="Day Selector & Cross-Day Drag"
+              text="Click a day tab to view its timetable. While dragging a session card, hover over another day tab to switch days and drop the class onto that day."
+            />
+            )}
             {DAYS.map(d => (
               <button key={d} onClick={() => setActiveDay(d)}
                 onDragEnter={() => setActiveDay(d)}
@@ -2176,23 +1849,31 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 onDrop={(e) => dd.handleDayDrop(e, d)}
                 className={`sv-day-btn${activeDay===d?' active':''}`}>
                 {d.slice(0,3)}
-                {dayCounts[d] > 0 && (
-                  <span style={{ marginLeft:4, fontSize:9.5, fontWeight:700, opacity: activeDay===d ? 1 : .6 }}>
-                    {dayCounts[d]}
-                  </span>
-                )}
+                {renderDayBadge(d)}
               </button>
             ))}
           </div>
 
-          <div style={{ display:'flex', gap:6, alignItems:'center', flexShrink:0 }}>
+          <div style={{ display:'flex', gap:6, alignItems:'center', flexWrap:'wrap', maxWidth:'100%' }}>
+            {!isMobile && (
+            <InfoBadge
+              align="right"
+              title="View Mode, Density & History"
+              text="Customize how the schedule is displayed:"
+              items={[
+                { label: 'Undo / Redo', desc: 'Step backward or forward through your recent edits.' },
+                { label: 'Grid vs. List', desc: 'Switch between the room-by-time visual matrix and a sortable list.' },
+                { label: 'Compact / Normal / Maximize', desc: 'Adjust row height or open fullscreen Maximize mode.' },
+              ]}
+            />
+            )}
             <div style={{ display:'flex', gap:6, alignItems:'center', borderRight: `1px solid ${TV.border}`, paddingRight: 8, marginRight: 2 }}>
-              <button onClick={undo} disabled={past.length === 0} className="sv-icon-btn" title="Undo" style={{ opacity: past.length === 0 ? 0.4 : 1, cursor: past.length === 0 ? 'not-allowed' : 'pointer' }}>
+              <button onClick={undo} disabled={past.length === 0} className="sv-icon-btn" title="Undo (Ctrl+Z)" style={{ opacity: past.length === 0 ? 0.4 : 1, cursor: past.length === 0 ? 'not-allowed' : 'pointer' }}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>
                 </svg>
               </button>
-              <button onClick={redo} disabled={future.length === 0} className="sv-icon-btn" title="Redo" style={{ opacity: future.length === 0 ? 0.4 : 1, cursor: future.length === 0 ? 'not-allowed' : 'pointer' }}>
+              <button onClick={redo} disabled={future.length === 0} className="sv-icon-btn" title="Redo (Ctrl+Y)" style={{ opacity: future.length === 0 ? 0.4 : 1, cursor: future.length === 0 ? 'not-allowed' : 'pointer' }}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/>
                 </svg>
@@ -2221,7 +1902,31 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 </button>
               ))}
             </div>
-            <div className="sv-view-group">
+            {isMobile && (
+              <button
+                onClick={() => {
+                  setViewMode('grid')
+                  setMaximizeDensity('compact')
+                  enterLandscapeMaximize(() => setGridSize('maximize'))
+                }}
+                title="Maximize grid in landscape"
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                  padding: '5px 10px', borderRadius: 8,
+                  border: '1px solid var(--meadow-border)',
+                  background: 'var(--meadow-soft)', color: 'var(--meadow-text)',
+                  fontSize: 11.5, fontWeight: 700, cursor: 'pointer',
+                  fontFamily: 'Inter, sans-serif', whiteSpace: 'nowrap',
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
+                  <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+                  <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+                </svg>
+                Maximize
+              </button>
+            )}
+            <div className="sv-view-group" style={{ display: isMobile ? 'none' : undefined }}>
               {[
                 ['compact',  'Compact',  (
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -2243,7 +1948,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 )],
               ].map(([size, label, icon], i, arr) => (
                 <button key={size}
-                  onClick={() => setGridSize(size)}
+                  onClick={() => size === 'maximize' ? enterLandscapeMaximize(() => setGridSize('maximize')) : setGridSize(size)}
                   title={`${label} density`}
                   className={`sv-view-btn${gridSize === size ? ' active' : ''}`}
                   style={{ borderRight: i < arr.length - 1 ? `1px solid ${TV.border}` : 'none' }}
@@ -2281,103 +1986,126 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           mergedIds={mergedIds}
         />
       ) : gridSize === 'maximize' ? (
-        /* ── Fullscreen overlay for maximize mode ── */
-        <div style={{
-          position: 'fixed', inset: 0, zIndex: 200,
-          background: 'var(--surface)',
-          display: 'flex', flexDirection: 'column',
-          fontFamily: 'Inter, sans-serif',
-        }}>
+        /* ── Fullscreen overlay for maximize mode (landscape on portrait devices) ── */
+        <div style={overlayStyle}>
 
           {/* ── Top bar: Unified Header (Name + Days + Controls) ── */}
           <div style={{
             flexShrink: 0,
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            padding: '0 16px', height: 56, // Slightly taller to comfortably fit day buttons
+            padding: isCompactLandscape ? '0 max(8px, env(safe-area-inset-top, 0px))' : '0 16px',
+            height: isCompactLandscape ? 42 : 56,
+            gap: isCompactLandscape ? 6 : 10,
+            overflow: 'hidden', flexWrap: 'nowrap',
             borderBottom: `1px solid ${TV.border}`,
             background: 'linear-gradient(to bottom,var(--surface),var(--bg))',
           }}>
             
             {/* Left: name + stats + conflict */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: 1 }}>
-              {!embeddedId && !onClose && !isMasterView && (
-                <>
-                  <button onClick={() => guardedNavigate('/dashboard/schedule')} style={{ background: 'transparent', border: `1px solid ${TV.border}`, borderRadius: 6, padding: '4px 10px 4px 6px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: TV.muted, boxShadow: '0 1px 2px rgba(0,0,0,0.05)', fontSize: 12, fontWeight: 500, gap: 4 }} title="Back to Schedules">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
-                    Back
-                  </button>
-                  <div style={{ width: 1, height: 16, background: TV.border }} />
-                </>
-              )}
-              <span style={{ fontSize: 13.5, fontWeight: 700, color: TV.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 180 }}>
-                {activeName || 'Schedule'}
-              </span>
-              <div style={{ width: 1, height: 16, background: TV.border }} />
-              <span style={{ fontSize: 11, color: TV.muted, whiteSpace: 'nowrap', flexShrink: 0 }}>
-                {dayEvents.length} session{dayEvents.length !== 1 ? 's' : ''}
-              </span>
-              <ConflictSummaryBar conflictMap={conflictMap} compact />
-            </div>
+            {(!isCompactLandscape || conflictMap.size > 0) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: isCompactLandscape ? 6 : 12, minWidth: 0, flex: isCompactLandscape ? '0 0 auto' : 1 }}>
+                {!isCompactLandscape && !embeddedId && !onClose && !isMasterView && (
+                  <>
+                    <button onClick={() => exitLandscapeMaximize(() => guardedNavigate('/dashboard/schedule'))} style={{ background: 'transparent', border: `1px solid ${TV.border}`, borderRadius: 6, padding: '4px 10px 4px 6px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: TV.muted, boxShadow: '0 1px 2px rgba(0,0,0,0.05)', fontSize: 12, fontWeight: 500, gap: 4 }} title="Back to Schedules">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                      Back
+                    </button>
+                    <div style={{ width: 1, height: 16, background: TV.border }} />
+                  </>
+                )}
+                {!isCompactLandscape && (
+                  <>
+                    <span style={{ fontSize: 13.5, fontWeight: 700, color: TV.text, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 180 }}>
+                      {activeName || 'Schedule'}
+                    </span>
+                    <div style={{ width: 1, height: 16, background: TV.border }} />
+                    <span style={{ fontSize: 11, color: TV.muted, whiteSpace: 'nowrap', flexShrink: 0, fontWeight: 600 }}>
+                      {dayEvents.length} session{dayEvents.length !== 1 ? 's' : ''}
+                    </span>
+                  </>
+                )}
+                <ConflictSummaryBar conflictMap={conflictMap} compact />
+              </div>
+            )}
 
-            {/* Center: Day Switcher */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+            {/* Center: Day Switcher (sole horizontally scrollable strip in compact landscape) */}
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: isCompactLandscape ? 4 : 5,
+              flex: isCompactLandscape ? '1 1 auto' : '0 0 auto', minWidth: 0,
+              overflowX: isCompactLandscape ? 'auto' : 'visible',
+              WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none', padding: '2px 0',
+            }}>
               {DAYS.map(d => (
                 <button key={d} onClick={() => setActiveDay(d)}
                   onDragEnter={() => setActiveDay(d)}
                   onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move' }}
                   onDrop={(e) => dd.handleDayDrop(e, d)}
                   className={`sv-day-btn${activeDay === d ? ' active' : ''}`}
-                  style={{ padding: '5px 12px', fontSize: 11 }}>
+                  style={{ padding: isCompactLandscape ? '4px 9px' : '5px 12px', fontSize: isCompactLandscape ? 10.5 : 11, flexShrink: 0 }}>
                   {d.slice(0, 3)}
-                  {dayCounts[d] > 0 && (
-                    <span style={{ marginLeft: 4, fontSize: 9.5, fontWeight: 700, opacity: activeDay === d ? 1 : .6 }}>
-                      {dayCounts[d]}
-                    </span>
-                  )}
+                  {renderDayBadge(d)}
                 </button>
               ))}
             </div>
 
-            {/* Right: undo/redo + density + filter + exit */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, flex: 1, justifyContent: 'flex-end' }}>
+            {/* Right: undo/redo + density + filter + exit (always pinned and reachable) */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: isCompactLandscape ? 5 : 8, flexShrink: 0, flex: isCompactLandscape ? '0 0 auto' : 1, justifyContent: 'flex-end' }}>
               
-              <div style={{ display:'flex', gap:6, alignItems:'center', borderRight: `1px solid ${TV.border}`, paddingRight: 8 }}>
-                <button onClick={undo} disabled={past.length === 0} className="sv-icon-btn" title="Undo" style={{ opacity: past.length === 0 ? 0.4 : 1, cursor: past.length === 0 ? 'not-allowed' : 'pointer', width: 28, height: 28 }}>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>
-                  </svg>
-                </button>
-                <button onClick={redo} disabled={future.length === 0} className="sv-icon-btn" title="Redo" style={{ opacity: future.length === 0 ? 0.4 : 1, cursor: future.length === 0 ? 'not-allowed' : 'pointer', width: 28, height: 28 }}>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/>
-                  </svg>
-                </button>
-              </div>
-
-              <div className="sv-view-group">
-                {[
-                  ['compact', 'Compact', (
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="9" x2="21" y2="9"/>
-                      <line x1="3" y1="13" x2="21" y2="13"/><line x1="3" y1="17" x2="21" y2="17"/><line x1="3" y1="21" x2="21" y2="21"/>
+              {!isCompactLandscape && (
+                <div style={{ display:'flex', gap: 6, alignItems:'center', borderRight: `1px solid ${TV.border}`, paddingRight: 8 }}>
+                  <button onClick={undo} disabled={past.length === 0} className="sv-icon-btn" title="Undo (Ctrl+Z)" style={{ opacity: past.length === 0 ? 0.4 : 1, cursor: past.length === 0 ? 'not-allowed' : 'pointer', width: 28, height: 28 }}>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>
                     </svg>
-                  )],
-                  ['normal', 'Normal', (
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="11" x2="21" y2="11"/>
-                      <line x1="3" y1="17" x2="21" y2="17"/>
-                    </svg>
-                  )],
-                ].map(([density, label, icon], i, arr) => (
-                  <button key={density} onClick={() => setMaximizeDensity(density)}
-                    className={`sv-view-btn${maximizeDensity === density ? ' active' : ''}`}
-                    style={{ borderRight: i < arr.length - 1 ? `1px solid ${TV.border}` : 'none' }}>
-                    {icon} {label}
                   </button>
-                ))}
-              </div>
+                  <button onClick={redo} disabled={future.length === 0} className="sv-icon-btn" title="Redo (Ctrl+Y)" style={{ opacity: future.length === 0 ? 0.4 : 1, cursor: future.length === 0 ? 'not-allowed' : 'pointer', width: 28, height: 28 }}>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/>
+                    </svg>
+                  </button>
+                </div>
+              )}
 
-              {localHasFilters && (
+              {isCompactLandscape ? (
+                <button
+                  type="button"
+                  onClick={() => setMaximizeDensity(d => d === 'compact' ? 'normal' : 'compact')}
+                  title="Switch grid density"
+                  style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0,
+                    padding: '4px 8px', borderRadius: 7, border: `1px solid ${TV.border}`,
+                    background: 'var(--surface)', color: TV.text, fontSize: 10.5, fontWeight: 600,
+                    cursor: 'pointer', fontFamily: 'Inter, sans-serif', whiteSpace: 'nowrap',
+                  }}
+                >
+                  {maximizeDensity === 'compact' ? 'Compact' : 'Normal'}
+                </button>
+              ) : (
+                <div className="sv-view-group" style={{ flexShrink: 0 }}>
+                  {[
+                    ['compact', 'Compact', (
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="9" x2="21" y2="9"/>
+                        <line x1="3" y1="13" x2="21" y2="13"/><line x1="3" y1="17" x2="21" y2="17"/><line x1="3" y1="21" x2="21" y2="21"/>
+                      </svg>
+                    )],
+                    ['normal', 'Normal', (
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="11" x2="21" y2="11"/>
+                        <line x1="3" y1="17" x2="21" y2="17"/>
+                      </svg>
+                    )],
+                  ].map(([density, label, icon], i, arr) => (
+                    <button key={density} onClick={() => setMaximizeDensity(density)}
+                      className={`sv-view-btn${maximizeDensity === density ? ' active' : ''}`}
+                      style={{ borderRight: i < arr.length - 1 ? `1px solid ${TV.border}` : 'none' }}>
+                      {icon} {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {!isCompactLandscape && localHasFilters && (
                 <div style={{ transform: 'scale(0.85)', transformOrigin: 'right center', display:'flex', alignItems:'center', background: 'var(--surface)', border:`1px solid ${TV.border}`, borderRadius:20, overflow: 'hidden', height: 31, padding: '0 4px 0 12px' }}>
                   <span style={{ fontSize: 11, fontWeight: 600, color: TV.deep, marginRight: 8, whiteSpace: 'nowrap' }}>
                     {activeDayEvents.length} found
@@ -2397,12 +2125,12 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
               )}
 
               <button onClick={() => setMaximizeFilterOpen(true)} style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 6,
-                  padding: '5px 12px', borderRadius: 8,
+                  display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0,
+                  padding: isCompactLandscape ? '4px 8px' : '5px 12px', borderRadius: 8,
                   border: `1px solid ${localHasFilters ? TV.mid : TV.border}`,
                   background: localHasFilters ? TV.pale : 'var(--surface)',
                   color: localHasFilters ? TV.deep : TV.muted,
-                  fontSize: 12, fontWeight: localHasFilters ? 700 : 500,
+                  fontSize: isCompactLandscape ? 10.5 : 12, fontWeight: localHasFilters ? 700 : 500,
                   cursor: 'pointer', fontFamily: 'Inter, sans-serif',
                   transition: 'all .15s',
                 }}>
@@ -2417,15 +2145,18 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 )}
               </button>
 
-              <button onClick={() => setGridSize('normal')} style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 6,
-                  padding: '5px 12px', borderRadius: 8, border: `1px solid ${TV.border}`,
-                  background: 'var(--surface)', color: TV.deep, fontSize: 12, fontWeight: 600,
+              <button onClick={() => exitLandscapeMaximize(() => setGridSize('normal'))} style={{
+                  display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0,
+                  padding: isCompactLandscape ? '4px 10px' : '5px 12px', borderRadius: 8,
+                  border: isCompactLandscape ? 'none' : `1px solid ${TV.border}`,
+                  background: isCompactLandscape ? 'var(--meadow)' : 'var(--surface)',
+                  color: isCompactLandscape ? '#fff' : TV.deep,
+                  fontSize: isCompactLandscape ? 11 : 12, fontWeight: 700,
                   cursor: 'pointer', fontFamily: 'Inter, sans-serif', transition: 'all .15s',
                 }}
-                onMouseEnter={e => { e.currentTarget.style.background = TV.pale; e.currentTarget.style.borderColor = TV.mid }}
-                onMouseLeave={e => { e.currentTarget.style.background = 'var(--surface)'; e.currentTarget.style.borderColor = TV.border }}>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                onMouseEnter={e => { if (!isCompactLandscape) { e.currentTarget.style.background = TV.pale; e.currentTarget.style.borderColor = TV.mid } }}
+                onMouseLeave={e => { if (!isCompactLandscape) { e.currentTarget.style.background = 'var(--surface)'; e.currentTarget.style.borderColor = TV.border } }}>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                   <polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/>
                   <line x1="10" y1="14" x2="21" y2="3"/><line x1="3" y1="21" x2="14" y2="10"/>
                 </svg>
@@ -2435,7 +2166,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           </div>
 
           {/* ── Grid fills remaining space ── */}
-          <div style={{ flex: 1, overflow: 'hidden', padding: '0 16px' }}>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: isCompactLandscape ? '0 6px' : '0 16px' }}>
             {visibleRooms.length === 0
               ? <EmptyState hasFilters={localHasFilters} onClear={handleClearAll} />
               : (
@@ -2455,6 +2186,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                   allEvents={allEvents}
                   availabilityMap={availabilityMap}
                   highlightAvailable={showAvailableOnly}
+                  policyMap={policyAudit.byEventId}
                 />
               )
             }
@@ -2465,28 +2197,32 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
             <ModalOverlay onClose={() => setMaximizeFilterOpen(false)}>
               <div style={{
                 background: 'var(--surface)', borderRadius: 14,
-                width: 680, maxWidth: '94vw', maxHeight: '88vh',
+                width: isCompactLandscape ? 'min(660px, 94%)' : 680,
+                maxWidth: '96%',
+                maxHeight: '94%',
+                minHeight: 0,
                 display: 'flex', flexDirection: 'column',
                 boxShadow: '0 24px 64px rgba(0,0,0,0.22)',
                 border: `1px solid ${TV.border}`,
                 fontFamily: 'Inter, sans-serif',
                 overflow: 'hidden',
               }}>
-                <div style={{ padding: '16px 20px 0' }}>
+                <div style={{ padding: isCompactLandscape ? '10px 14px 0' : '16px 20px 0' }}>
                   <ModalHeader
                     title="Filters"
-                    subtitle={localHasFilters ? 'Some filters are active' : 'Narrow down what you see in the grid'}
+                    subtitle={isCompactLandscape ? undefined : (localHasFilters ? 'Some filters are active' : 'Narrow down what you see in the grid')}
+                    fontSize={isCompactLandscape ? 14 : 16}
                     onClose={() => setMaximizeFilterOpen(false)}
                   />
                 </div>
 
-                <div style={{ flex: 1, overflowY: 'auto', padding: '12px 20px 20px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+                <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: isCompactLandscape ? '8px 14px 12px' : '12px 20px 20px', display: 'flex', flexDirection: 'column', gap: isCompactLandscape ? 10 : 18 }}>
 
                   {/* Row 1: Search & Quick Filters */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: 20 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: isCompactLandscape ? 'minmax(160px, 0.9fr) 1.5fr' : '1fr 1.2fr', gap: isCompactLandscape ? 10 : 20 }}>
                     <div>
                       <p style={{ fontSize: 9.5, fontWeight: 700, color: TV.muted, textTransform: 'uppercase', letterSpacing: '.7px', marginBottom: 6 }}>Search</p>
-                      <div style={{ position: 'relative', marginBottom: 12 }}>
+                      <div style={{ position: 'relative', marginBottom: isCompactLandscape ? 4 : 12 }}>
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={TV.muted} strokeWidth="2" style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}>
                           <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
                         </svg>
@@ -2538,7 +2274,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                   <div style={{ height: 1, background: TV.border, width: '100%' }} />
 
                   {/* Row 2: Program, Year, Block */}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: isCompactLandscape ? 'repeat(3, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: isCompactLandscape ? 10 : 16 }}>
                     <div>
                       <p style={{ fontSize: 9.5, fontWeight: 700, color: TV.muted, textTransform: 'uppercase', letterSpacing: '.7px', marginBottom: 6 }}>Program</p>
                       <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -2562,7 +2298,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                   <div style={{ height: 1, background: TV.border, width: '100%' }} />
 
                   {/* Row 3: Faculty, Room, Session Modal Triggers */}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: isCompactLandscape ? 'repeat(3, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))', gap: isCompactLandscape ? 10 : 16 }}>
                     <div>
                       <p style={{ fontSize: 9.5, fontWeight: 700, color: TV.muted, textTransform: 'uppercase', letterSpacing: '.7px', marginBottom: 6 }}>Faculty</p>
                       <FilterButton active={filterFac.size > 0} count={filterFac.size} onClick={() => { setMaximizeFilterOpen(false); setOpenModal('faculty') }} />
@@ -2584,7 +2320,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
 
                 {/* Footer */}
                 <div style={{
-                  flexShrink: 0, padding: '12px 20px', borderTop: `1px solid ${TV.border}`,
+                  flexShrink: 0, padding: isCompactLandscape ? '8px 14px' : '12px 20px', borderTop: `1px solid ${TV.border}`,
                   display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg)',
                 }}>
                   <span style={{ fontSize: 11.5, color: TV.muted, fontWeight: 500 }}>
@@ -2621,6 +2357,29 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           padding:'12px 14px 0',
         }}>
           <div id="tour-sv-conflicts"><ConflictSummaryBar conflictMap={conflictMap} /></div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8, padding: '4px 2px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, fontWeight: 600, color: TV.muted }}>
+              <InfoBadge
+                title="Interactive Timetable Grid"
+                text="How to work with sessions on the timetable grid:"
+                items={[
+                  { label: 'Click a Card', desc: 'Open the session editor to change faculty, room, day, or time.' },
+                  { label: 'Drag & Drop', desc: 'Drag any editable card to a new room column or time slot.' },
+                  { label: 'Merge / Split', desc: 'Combine adjacent halves or split a multi-hour session.' },
+                ]}
+              />
+              <span>Timetable Grid · {activeDay} ({activeDayEvents.length} session{activeDayEvents.length === 1 ? '' : 's'})</span>
+            </div>
+          </div>
+          <PolicyComplianceBox
+            audit={policyAudit}
+            usingDefaultPolicy={policyLoaded && policyAudit?.usedDefaultPolicy}
+            variant="grid-banner"
+            activeDay={activeDay}
+            filterPolicyOnly={filterPolicyNotes}
+            onToggleFilterPolicy={() => setFilterPolicyNotes(v => !v)}
+            onLocateEvent={handleLocatePolicyEvent}
+          />
           {visibleRooms.length === 0
             ? <EmptyState hasFilters={localHasFilters} onClear={handleClearAll} />
             : (
@@ -2649,6 +2408,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
                 allEvents={allEvents}
                 availabilityMap={availabilityMap}
                 highlightAvailable={showAvailableOnly}
+                policyMap={policyAudit.byEventId}
               />
             )
           }
@@ -2664,6 +2424,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
           masterRooms={masterRooms}
           masterFacultyList={masterFacultyList}
           readOnly={schedFinalized}
+          policyInfo={policyAudit.byEventId.get(getEventId(selectedEvent)) ?? null}
           overrideFn={overrideFn} onMergeEvent={dd.mergeWithNext} onSplitEvent={dd.splitEvent}
           onSaved={(updates) => {
             setSelectedEvent(null)
@@ -2746,7 +2507,7 @@ export default function ScheduleViewPage({ isSubmittedView = false, embeddedId =
             onClick={e => e.stopPropagation()}>
             <h3 style={{ margin:0, fontSize:15, fontWeight:700, color: 'var(--ink)' }}>Move back to Draft?</h3>
             <p style={{ margin:'8px 0 20px', fontSize:12.5, color: 'var(--muted2)', lineHeight:1.5 }}>
-              <strong style={{ color: 'var(--ink)' }}>{activeName}</strong> will no longer be visible to faculty. If it came from a queue, that queue reopens so coordinators can resubmit. This isn't possible while a different queue is active.
+              <strong style={{ color: 'var(--ink)' }}>{activeName}</strong> will no longer be visible to faculty. If it came from a queue, that queue reopens so program chairs can resubmit. This isn't possible while a different queue is active.
             </p>
             <div style={{ display:'flex', gap:8, justifyContent:'flex-end' }}>
               <button onClick={() => setShowUnfinalizeModal(false)} disabled={finalizingState === 'working'}
