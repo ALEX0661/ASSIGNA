@@ -2,12 +2,16 @@ node_modules/
 __pycache__/
 *.pyc
 .env
+.env.*
+packages/backend/.env
+packages/frontend/.env
+packages/backend/app/core/.cache/
+_archive_for_review/
 *.json
 !package.json
 !pnpm-workspace.yaml
 dist/
 .vite/
-packages/backend/.env
 *.md
 firebase.json
 .firebaserc
@@ -15,3 +19,4 @@ venv/
 # Ignore temporary scripts in root
 /*.py
 ASSIGNA - Manuscript.docx
+firebase-debug.log*

@@ -7,10 +7,10 @@ async def coordinator_only(authorization: str = Header(...)):
     Returns the decoded token which includes coordinatorProgram."""
     user = await verify_token(authorization)
     if not user.get("isCoordinator"):
-        raise HTTPException(status_code=403, detail="Coordinator access required.")
+        raise HTTPException(status_code=403, detail="Program Chair access required.")
     if not user.get("coordinatorProgram"):
         raise HTTPException(
             status_code=403,
-            detail="No program assigned to this coordinator account."
+            detail="No program assigned to this Program Chair account."
         )
     return user

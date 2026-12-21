@@ -17,7 +17,7 @@ import re
 
 SOURCE_TAGS = {
     "admin": "Dean",
-    "queue": "Coordinators",
+    "queue": "Program Chairs",
 }
 
 

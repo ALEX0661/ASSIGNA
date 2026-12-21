@@ -28,6 +28,7 @@ and merged sections are never touched.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from collections import defaultdict
@@ -36,6 +37,7 @@ from dataclasses import dataclass, field
 from ortools.sat.python import cp_model
 
 from app.core.departments import is_minor_course
+from app.core.scheduling_policy import course_is_online
 from app.core.unit_balancing import REGULAR_END, REGULAR_START
 
 logger = logging.getLogger("schedule_repair")
@@ -68,17 +70,11 @@ class RepairReport:
 
 # ── small helpers ─────────────────────────────────────────────────────────────
 
-def _is_practicum(course: dict) -> bool:
-    code = course.get("courseCode", "")
-    return "PRACTICUM" in str(course.get("title", "")).upper() or "422" in code or "131" in code
-
-
-def _repairable_course(course: dict | None) -> bool:
-    if not course or _is_practicum(course):
+def _repairable_course(course: dict | None, department: str | None = None) -> bool:
+    if not course or course_is_online(course):
         return False
     code = str(course.get("courseCode", "")).upper()
-    if is_minor_course(code) or "NSTP" in code or "PE" in code or "PATHFIT" in code \
-            or code.startswith("GEC") or code.startswith("MAT"):
+    if is_minor_course(code, department=department):
         return False
     return True
 
@@ -125,13 +121,27 @@ def _rank_candidates(assigner, code: str, units: float):
     return [(f, room) for _k, f, room in ranked[:MAX_CANDIDATES]]
 
 
-def _make_hook(scheduler, assigner, f: dict, room_inside: float | None):
-    """Constraints that tie the section's new times to faculty `f`."""
-    name = f["name"]
+def add_faculty_time_constraints(
+    model,
+    sessions,
+    scheduler,
+    assigner,
+    f: dict,
+    room_inside: float | None,
+    busy: list[tuple[int, int]],
+    *,
+    minimize: bool = False,
+    out_penalty_terms: list | None = None,
+    out_penalty: int = 5,
+    tag_prefix: str = "fac",
+) -> None:
+    """Tie CP-SAT `sessions` to faculty `f`: busy exclusions, part-time window,
+    and full-time inside-8-to-5 unit budget (exact)."""
+    if not sessions:
+        return
     spd = scheduler.slots_per_day
     total = scheduler.total_inc
     sh, inc = assigner._start_hour, assigner._slot_inc
-    busy = list(assigner._faculty_slots.get(name, []))
     part_time = assigner._is_part_time(f)
     eps = 1e-6
 
@@ -140,47 +150,71 @@ def _make_hook(scheduler, assigner, f: dict, room_inside: float | None):
         end = start + dur * inc
         return end <= REGULAR_START + eps or start >= REGULAR_END - eps
 
-    def hook(model, sessions):
-        in_terms, out_flags = [], []
-        for k, sess in enumerate(sessions):
-            dur = sess["duration"]
-            allowed = []
-            for st in range(total):
-                if st % spd + dur > spd:
-                    continue
-                if assigner._overlaps(busy, st, st + dur):
-                    continue
-                if part_time and not assigner._respects_preferences(
-                        f, [{"day": scheduler.days[st // spd], "_start_slot": st, "_duration": dur}]):
-                    continue
-                allowed.append(st)
-            if not allowed:
-                model.Add(sess["start"] == -1)                  # no time works for this faculty
-                return
+    # Deduplicate merged sessions sharing the same start IntVar
+    uniq_sessions = []
+    seen_starts = set()
+    for sess in sessions:
+        sid_key = id(sess["start"])
+        if sid_key not in seen_starts:
+            seen_starts.add(sid_key)
+            uniq_sessions.append(sess)
+
+    in_terms, out_flags = [], []
+    for k, sess in enumerate(uniq_sessions):
+        dur = sess["duration"]
+        allowed = []
+        for st in range(total):
+            if st % spd + dur > spd:
+                continue
+            if assigner._overlaps(busy, st, st + dur):
+                continue
+            if part_time and not assigner._respects_preferences(
+                    f, [{"day": scheduler.days[st // spd], "_start_slot": st, "_duration": dur}]):
+                continue
+            allowed.append(st)
+        if not allowed:
+            model.Add(sess["start"] == -1)                  # no time works for this faculty
+            return
+        if busy or part_time:
             model.AddLinearExpressionInDomain(sess["start"], cp_model.Domain.FromValues(allowed))
 
-            if room_inside is None:
-                continue
-            outs = [st for st in allowed if outside(st, dur)]
-            ins = [st for st in allowed if not outside(st, dur)]
-            flag = model.NewBoolVar(f"out_{k}")
-            if outs:
-                model.AddLinearExpressionInDomain(
-                    sess["start"], cp_model.Domain.FromValues(outs)).OnlyEnforceIf(flag)
-            else:
-                model.Add(flag == 0)
-            if ins:
-                model.AddLinearExpressionInDomain(
-                    sess["start"], cp_model.Domain.FromValues(ins)).OnlyEnforceIf(flag.Not())
-            else:
-                model.Add(flag == 1)
-            units = int(round(dur * inc * SCALE))
-            in_terms.append(units - units * flag)
-            out_flags.append(flag)
+        if room_inside is None:
+            continue
+        outs = [st for st in allowed if outside(st, dur)]
+        ins = [st for st in allowed if not outside(st, dur)]
+        flag = model.NewBoolVar(f"{tag_prefix}_out_{k}")
+        if outs:
+            model.AddLinearExpressionInDomain(
+                sess["start"], cp_model.Domain.FromValues(outs)).OnlyEnforceIf(flag)
+        else:
+            model.Add(flag == 0)
+        if ins:
+            model.AddLinearExpressionInDomain(
+                sess["start"], cp_model.Domain.FromValues(ins)).OnlyEnforceIf(flag.Not())
+        else:
+            model.Add(flag == 1)
+        units = int(round(dur * inc * SCALE))
+        in_terms.append(units - units * flag)
+        out_flags.append(flag)
 
-        if room_inside is not None and in_terms:
-            model.Add(sum(in_terms) <= int((room_inside + eps) * SCALE))   # inside budget, exact
-            model.Minimize(sum(out_flags))                                  # prefer normal hours
+    if room_inside is not None and in_terms:
+        model.Add(sum(in_terms) <= int(math.floor((room_inside + 1e-4) * SCALE)))
+        if minimize and out_flags:
+            model.Minimize(sum(out_flags))
+        elif out_penalty_terms is not None and out_flags and out_penalty:
+            for fl in out_flags:
+                out_penalty_terms.append(-int(out_penalty) * fl)
+
+
+def _make_hook(scheduler, assigner, f: dict, room_inside: float | None):
+    """Constraints that tie the section's new times to faculty `f`."""
+    busy = list(assigner._faculty_slots.get(f["name"], []))
+
+    def hook(model, sessions):
+        add_faculty_time_constraints(
+            model, sessions, scheduler, assigner, f, room_inside, busy,
+            minimize=True, tag_prefix="rep",
+        )
 
     return hook
 
@@ -249,12 +283,17 @@ def repair_unassigned(
     for key, evs in sections.items():
         prog, year, code, blk = key
         course = courses.get((str(code), str(prog), str(year)))
-        if not _repairable_course(course):
+        if not _repairable_course(course, department=assigner.department):
             continue
         if any(_MERGED_ID.match(str(e.get("schedule_id", ""))) for e in evs):
             continue                                            # merged blocks share sessions
         if any(e.get("_start_slot") is None for e in evs):
             continue
+        if any(e.get("_locked") for e in evs):
+            continue                                            # manually locked by user
+        fixed_map = getattr(assigner, "fixed_assignments", None) or {}
+        if f"{prog}|{code}|{blk}" in fixed_map:
+            continue                                            # fixed by load plan
         n_spec = sum(1 for f in assigner.faculty_list if assigner._has_specialization(f, code))
         if n_spec == 0:
             continue                                            # nobody to move it for

@@ -146,6 +146,9 @@ class FacultyAssigner:
 
         # Undo log used only while the ejection chain runs (see _chain_place)
         self._journal: list[tuple] | None = None
+        # Optional pre-planned fixed section bindings: {"PROG|CODE|BLK": faculty_name}
+        self.fixed_assignments: dict[str, str] = {}
+        self._fixed_group_ids: set[int] = set()
 
     # ── Data loading ──────────────────────────────────────────────────────────
 
@@ -180,6 +183,7 @@ class FacultyAssigner:
         self._inside_units    = {f["name"]: 0.0 for f in self.faculty_list}
         self._outside_units   = {f["name"]: 0.0 for f in self.faculty_list}
         self._faculty_slots   = defaultdict(list)
+        self._fixed_group_ids = set()
         # Re-apply pre-booked faculty slots from approved schedules
         if self._pre_booked_faculty:
             for name, intervals in self._pre_booked_faculty.items():
@@ -314,9 +318,27 @@ class FacultyAssigner:
                 )
         return days, p_start, p_end
 
+    def _part_time_day_windows(self, faculty: dict) -> dict[str, tuple[float | None, float | None]]:
+        """Return {day_key: (start_hour, end_hour)} for any per-day overrides in preferredDayTimes."""
+        raw_map = faculty.get("preferredDayTimes")
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, tuple[float | None, float | None]] = {}
+        for day_name, bounds in raw_map.items():
+            if not isinstance(bounds, dict):
+                continue
+            dk = self._day_key(day_name)
+            if not dk:
+                continue
+            s = self._to_hour(bounds.get("start"))
+            e = self._to_hour(bounds.get("end"))
+            if s is not None or e is not None:
+                out[dk] = (s, e)
+        return out
+
     def _respects_preferences(self, faculty: dict, events: list[dict]) -> bool:
         """True unless this faculty is part-time AND any event in `events`
-        falls outside their preferred days or preferred time window.
+        falls outside their preferred days or preferred time window (per-day or global).
 
         Full-time faculty are never restricted here.
         """
@@ -324,15 +346,18 @@ class FacultyAssigner:
             return True
 
         days, p_start, p_end = self._part_time_prefs(faculty)
-        if not days and p_start is None and p_end is None:
+        day_windows = self._part_time_day_windows(faculty)
+        if not days and p_start is None and p_end is None and not day_windows:
             return True
 
         eps = 1e-6
         for ev in events:
-            if days and self._day_key(ev.get("day")) not in days:
+            dk = self._day_key(ev.get("day"))
+            if days and dk not in days:
                 return False
 
-            if p_start is None and p_end is None:
+            win_s, win_e = day_windows.get(dk, (p_start, p_end))
+            if win_s is None and win_e is None:
                 continue
             start_slot = ev.get("_start_slot")
             dur        = ev.get("_duration")
@@ -341,9 +366,9 @@ class FacultyAssigner:
 
             ev_start = self._start_hour + (start_slot % self._slots_per_day) * self._slot_inc
             ev_end   = ev_start + dur * self._slot_inc
-            if p_start is not None and ev_start < p_start - eps:
+            if win_s is not None and ev_start < win_s - eps:
                 return False
-            if p_end is not None and ev_end > p_end + eps:
+            if win_e is not None and ev_end > win_e + eps:
                 return False
         return True
 
@@ -381,7 +406,7 @@ class FacultyAssigner:
         """
         from app.core.firebase import get_courses
         title_map: dict[str, str] = {}
-        for c in get_courses():
+        for c in get_courses(self.department):
             code  = (c.get("courseCode") or "").strip().upper()
             title = (c.get("title")      or "").strip()
             if code and title:
@@ -551,7 +576,7 @@ class FacultyAssigner:
 
         # Minor courses need an explicit specialization. Load limits are a
         # group-level hard check done in _find_best via _fits_load().
-        if is_minor_course(course_code) and not self._has_specialization(faculty, course_code):
+        if is_minor_course(course_code, department=self.department) and not self._has_specialization(faculty, course_code):
             return False
 
         return True
@@ -619,6 +644,7 @@ class FacultyAssigner:
         preferred_days = faculty.get("preferredDays", [])
         pref_start     = float(faculty.get("preferredTimeStart", SLOT_START_HOUR))
         pref_end       = float(faculty.get("preferredTimeEnd", 21.0))
+        day_windows    = self._part_time_day_windows(faculty)
         slots_per_day  = 28  # (21 - 7) / 0.5
 
         day_hits  = 0
@@ -630,14 +656,18 @@ class FacultyAssigner:
             if preferred_days and ev.get("day") in preferred_days:
                 day_hits += 1
 
-            # Preferred time window
+            # Preferred time window (per-day override or global fallback)
             start_slot = ev.get("_start_slot")
             ev_units   = float(ev.get("units", 0))
             if start_slot is not None and ev_units:
+                dk = self._day_key(ev.get("day"))
+                win_s, win_e = day_windows.get(dk, (pref_start, pref_end))
+                win_s = pref_start if win_s is None else win_s
+                win_e = pref_end if win_e is None else win_e
                 local_slot    = start_slot % slots_per_day
                 ev_start_hour = SLOT_START_HOUR + local_slot * SLOT_INCREMENT
                 ev_end_hour   = ev_start_hour + ev_units
-                if ev_start_hour >= pref_start and ev_end_hour <= pref_end:
+                if ev_start_hour >= win_s and ev_end_hour <= win_e:
                     time_hits += 1
 
         # Scale proportionally: more matched events → higher bonus
@@ -909,7 +939,7 @@ class FacultyAssigner:
         for f in self.faculty_list:
             if not self._respects_preferences(f, group):
                 continue
-            if is_minor_course(code) and not self._has_specialization(f, code):
+            if is_minor_course(code, department=self.department) and not self._has_specialization(f, code):
                 continue
             out.append(f)
         out.sort(key=lambda f: self._score(f, code, group), reverse=True)
@@ -1018,9 +1048,10 @@ class FacultyAssigner:
         """Run the ejection chain on every TBA group. Returns the ones still TBA."""
         import time
         self._chain_deadline = time.monotonic() + CHAIN_TIME_BUDGET
+        initial_locked = set(self._fixed_group_ids)
         remaining: list[list[dict]] = []
         for g in tba_groups:
-            if self._chain_place(g, all_groups, 0, set()):
+            if self._chain_place(g, all_groups, 0, set(initial_locked)):
                 continue
             remaining.append(g)
         self._chain_deadline = float("inf")
@@ -1040,7 +1071,7 @@ class FacultyAssigner:
             for f in self.faculty_list:
                 if self._is_part_time(f):
                     continue
-                if is_minor_course(code) and not self._has_specialization(f, code):
+                if is_minor_course(code, department=self.department) and not self._has_specialization(f, code):
                     continue
                 if any(self._overlaps(self._faculty_slots[f["name"]], s, s + d) for (s, d) in slots):
                     continue
@@ -1113,6 +1144,8 @@ class FacultyAssigner:
         while improved and moves < MAX_REBALANCE_MOVES:
             improved = False
             for g in groups:
+                if id(g) in self._fixed_group_ids:
+                    continue
                 src_name = g[0].get("faculty")
                 src = by_name.get(src_name)
                 if src is None or not g[0].get("facultyAutoAssigned"):
@@ -1202,7 +1235,11 @@ class FacultyAssigner:
             kept[name].extend(intervals)
 
         clashes: list[list[dict]] = []
-        for g in groups:
+        ordered = (
+            sorted(groups, key=lambda g: 0 if id(g) in self._fixed_group_ids else 1)
+            if self._fixed_group_ids else groups
+        )
+        for g in ordered:
             name = g[0].get("faculty")
             if name in (None, "TBA") or name not in known:
                 continue
@@ -1246,7 +1283,11 @@ class FacultyAssigner:
             limit = compute_load_limits(f.get("status", "part-time"), 0, deload_total(f))["teach_max"]
             mine = sorted(
                 (g for g in groups if g[0].get("faculty") == name),
-                key=lambda g: (g[0].get("assignmentScore") is not None, g[0].get("assignmentScore") or 0),
+                key=lambda g: (
+                    1 if id(g) in self._fixed_group_ids else 0,
+                    g[0].get("assignmentScore") is not None,
+                    g[0].get("assignmentScore") or 0,
+                ),
             )
             while self._assigned_units.get(name, 0.0) > limit + 1e-6 and mine:
                 g = mine.pop(0)
@@ -1260,7 +1301,7 @@ class FacultyAssigner:
         """Plain language reason a group could not get a faculty."""
         code = group[0].get("courseCode", "")
         slots = self._unique_slots(group)
-        minor = is_minor_course(code)
+        minor = is_minor_course(code, department=self.department)
         spec_holders = [f for f in self.faculty_list if self._has_specialization(f, code)]
         if minor and not spec_holders:
             return "No faculty has this course as a specialization"
@@ -1354,6 +1395,66 @@ class FacultyAssigner:
                 codes, blocks, len(group), types,
             )
 
+        # ── Apply manually pinned faculty + fixed Load Plan assignments first ─
+        fixed_map = getattr(self, "fixed_assignments", None) or {}
+        fixed_group_map: dict[int, str] = {}
+        by_name = {f["name"]: f for f in self.faculty_list}
+
+        # 1) Preserve faculty explicitly chosen on manually pinned (_locked) sessions
+        for group in groups:
+            locked_facs = {
+                str(ev.get("faculty") or "").strip()
+                for ev in group
+                if ev.get("_locked")
+                and str(ev.get("faculty") or "").strip()
+                and str(ev.get("faculty") or "").strip().upper() != "TBA"
+            }
+            if len(locked_facs) != 1:
+                continue
+            fac_name = next(iter(locked_facs))
+            if fac_name not in by_name:
+                continue
+            slots = self._unique_slots(group)
+            if any(self._overlaps(self._faculty_slots[fac_name], s, s + d) for (s, d) in slots):
+                logger.warning(
+                    "Manually pinned faculty overlap for %s block %s (%s) — letting auto-assign resolve",
+                    group[0].get("courseCode", ""), group[0].get("block", "?"), fac_name,
+                )
+                continue
+            self._apply_assignment(fac_name, group[0].get("courseCode", ""), group)
+            fixed_group_map[id(group)] = fac_name
+
+        # 2) Apply fixed assignments from a pre-built Load Plan
+        if fixed_map:
+            for group in groups:
+                if id(group) in fixed_group_map:
+                    continue
+                chosen = {
+                    fixed_map[f"{ev.get('program', '')}|{ev.get('courseCode', '')}|{ev.get('block', '')}"]
+                    for ev in group
+                    if f"{ev.get('program', '')}|{ev.get('courseCode', '')}|{ev.get('block', '')}" in fixed_map
+                }
+                if len(chosen) != 1:
+                    continue
+                fac_name = next(iter(chosen))
+                if fac_name not in by_name:
+                    continue
+                slots = self._unique_slots(group)
+                if any(self._overlaps(self._faculty_slots[fac_name], s, s + d) for (s, d) in slots):
+                    logger.warning(
+                        "Fixed load-plan conflict for %s block %s (%s) — letting auto-assign resolve",
+                        group[0].get("courseCode", ""), group[0].get("block", "?"), fac_name,
+                    )
+                    continue
+                self._apply_assignment(fac_name, group[0].get("courseCode", ""), group)
+                fixed_group_map[id(group)] = fac_name
+        if fixed_group_map:
+            self._fixed_group_ids = set(fixed_group_map.keys())
+            logger.info(
+                "FacultyAssigner: locked %d fixed group(s) (manual pins + load plan)",
+                len(fixed_group_map),
+            )
+
         # ── Sort groups: fewest qualified faculty first (hardest to satisfy) ──
         def _rarity(group: list[dict]) -> tuple[int, int, int]:
             code = group[0].get("courseCode", "")
@@ -1372,6 +1473,8 @@ class FacultyAssigner:
         tba_groups: list[list[dict]] = []
 
         for group in groups:
+            if id(group) in fixed_group_map:
+                continue
             code = group[0].get("courseCode", "")
             best = self._find_best(code, group)
 
@@ -1427,6 +1530,7 @@ class FacultyAssigner:
                     self, groups,
                     time_limit=CPSAT_TIME_LIMIT,
                     allow_soft=CPSAT_ALLOW_SOFT,
+                    fixed_groups=fixed_group_map or None,
                 )
                 if self.cpsat_report.applied:
                     # the earlier TBA list is stale now

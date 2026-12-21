@@ -2,13 +2,14 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from firebase_admin import auth as firebase_auth
 from app.core.auth import admin_only, any_authenticated
 from app.core.firebase import db, refresh_faculty_cache, get_faculty as get_faculty_cache
-from app.core.globals import schedule_dict
+from app.core.globals import get_schedule_dict
 from app.core.unit_balancing import ( 
     compute_effective_max_units,
     build_faculty_load_map,
 )
 from app.models.faculty import Faculty, FacultyUpdate
-from app.core.departments import effective_dept
+from app.core.audit import log_activity, diff_fields, diff_specializations
+from app.core.departments import DEFAULT_DEPARTMENT, belongs_to_dept, doc_dept, effective_dept, user_dept
 import pandas as pd
 import io
 import re
@@ -17,6 +18,39 @@ import logging
 import base64
 
 logger = logging.getLogger("faculty")
+
+FACULTY_AUDIT_LABELS = {
+    "name": "Name", "email": "Email", "status": "Employment status",
+    "AcademicRank": "Academic rank", "Educational_attainment": "Educational attainment",
+    "Department": "Department", "SexAtBirth": "Sex", "max_units": "Max units",
+    "archived": "Archived", "coordinatorProgram": "Program",
+}
+PREF_AUDIT_LABELS = {
+    "preferredDays": "Preferred days", "preferredTimeStart": "Preferred start",
+    "preferredTimeEnd": "Preferred end", "preferredDayTimes": "Per-day times",
+}
+
+
+def audit_faculty_changes(user, dept, faculty_id, old, new):
+    """Shared by the Dean/self and Program Chair edit endpoints."""
+    changes = diff_fields(old, new, FACULTY_AUDIT_LABELS)
+    if "specializations" in new:
+        changes += diff_specializations(old.get("specializations"), new.get("specializations"))
+    if "deloading" in new:
+        def _d(x): return "; ".join(f"{i.get('label')} {i.get('units')}u" for i in (x or []))
+        if _d(old.get("deloading")) != _d(new.get("deloading")):
+            changes.append({"field": "deloading", "label": "Deloading", "from": _d(old.get("deloading")) or "—", "to": _d(new.get("deloading")) or "—"})
+    changes += diff_fields(old, new, PREF_AUDIT_LABELS)
+    name = new.get("name") or old.get("name") or faculty_id
+    caller = user.get("uid") or user.get("user_id")
+    cats = {c["field"] for c in changes}
+    only_specs = cats and cats <= {"specialization", "rating", "priority"}
+    action = "FACULTY_SPECIALIZATIONS_UPDATED" if only_specs else "FACULTY_PROFILE_UPDATED"
+    log_activity(action, user, "faculty", name, dept,
+                 (" (self-edit)" if caller == faculty_id else ""),
+                 changes=changes, target_uid=faculty_id, entity_type="faculty", entity_id=faculty_id)
+
+
 router = APIRouter()
 
 def _require_admin_or_coordinator(user: dict):
@@ -24,17 +58,17 @@ def _require_admin_or_coordinator(user: dict):
         return
     if user.get("coordinatorProgram"):
         return
-    raise HTTPException(403, "Dean or Coordinator access required.")
+    raise HTTPException(403, "Dean or Program Chair access required.")
 
-def _guard_department(user: dict, new_dept, existing_dept=None):
+def _guard_department(user: dict, new_dept, existing_dept=None, home_dept: str = DEFAULT_DEPARTMENT):
     """Only the Dean may move faculty into/out of another department.
 
-    Blank Department == home department, so blank -> "CCS" (what the edit form
-    sends for legacy records) is NOT a change and must pass.
+    Blank Department == home department, so blank -> `home_dept` (what the edit
+    form sends for legacy records) is NOT a change and must pass.
     """
     if user.get("role") == "admin":
         return
-    if effective_dept(new_dept) == effective_dept(existing_dept):
+    if effective_dept(new_dept, default=home_dept) == effective_dept(existing_dept, default=home_dept):
         return
     raise HTTPException(403, "Only the Dean can assign faculty to another department.")
 
@@ -199,9 +233,10 @@ def _parse_faculty_matrix(contents: bytes, sheet_names: list) -> list:
 @router.get("/")
 def get_all_faculty(include_archived: bool = False, user=Depends(any_authenticated)):
     role = user.get("role")
+    dept = user_dept(user)
 
     if role == "admin":
-        result = list(get_faculty_cache())  # served from in-memory cache (0 reads)
+        result = list(get_faculty_cache(dept))  # served from in-memory cache (0 reads)
         if not include_archived:
             result = [f for f in result if not f.get("archived", False)]
         return result
@@ -218,11 +253,37 @@ def get_all_faculty(include_archived: bool = False, user=Depends(any_authenticat
 
 @router.get("/me")
 def get_my_profile(user=Depends(any_authenticated)):
-    uid = user.get("uid") or user.get("user_id")
-    doc = db.collection("faculty").document(uid).get()
-    if doc.exists:
-        return {**doc.to_dict(), "id": doc.id}
-    raise HTTPException(404, "Faculty profile not found")
+    uid = (user.get("uid") or user.get("user_id") or "").strip()
+    email = (user.get("email") or "").strip()
+    email_lower = email.lower()
+
+    # 1. Fast path: check in-memory faculty cache (0 Firestore reads)
+    cached = get_faculty_cache()
+    if uid:
+        for f in cached:
+            if f.get("id") == uid:
+                return f
+    if email_lower:
+        for f in cached:
+            if (f.get("email") or "").strip().lower() == email_lower:
+                return f
+
+    # 2. Direct Firestore lookup in case cache is stale (e.g. newly migrated/created doc)
+    if uid:
+        doc = db.collection("faculty").document(uid).get()
+        if doc.exists:
+            refresh_faculty_cache()
+            return {**doc.to_dict(), "id": doc.id}
+
+    if email:
+        docs = list(db.collection("faculty").where("email", "==", email).limit(1).stream())
+        if not docs and email_lower != email:
+            docs = list(db.collection("faculty").where("email", "==", email_lower).limit(1).stream())
+        if docs:
+            refresh_faculty_cache()
+            return {**docs[0].to_dict(), "id": docs[0].id}
+
+    raise HTTPException(404, "Faculty profile not found for your account")
 
 
 @router.get("/{faculty_id}")
@@ -230,19 +291,23 @@ def get_faculty(faculty_id: str, user=Depends(any_authenticated)):
     doc = db.collection("faculty").document(faculty_id).get()
     if not doc.exists:
         raise HTTPException(404, "Faculty not found")
-    return {**doc.to_dict(), "id": doc.id}
+    data = doc.to_dict() or {}
+    if not belongs_to_dept(data, user_dept(user)):
+        raise HTTPException(403, "Faculty belongs to another department.")
+    return {**data, "id": doc.id}
 
 
 @router.post("/add")
 def add_faculty(data: dict, user=Depends(any_authenticated)):
     _require_admin_or_coordinator(user)
-    _guard_department(user, data.get("Department"), None)
+    dept = user_dept(user)
+    _guard_department(user, data.get("Department") or dept, dept)
     email = data.get("email", "").strip()
     name  = data.get("name",  "").strip()
 
-    # Check for duplicate names (use in-memory cache — 0 reads)
+    # Check for duplicate names within this department (0 reads)
     norm_name = re.sub(r"[^A-Z0-9]", "", name.upper())
-    for d_dict in get_faculty_cache():
+    for d_dict in get_faculty_cache(dept):
         n = (d_dict.get("name") or "").strip().upper()
         if re.sub(r"[^A-Z0-9]", "", n) == norm_name:
             raise HTTPException(400, f"A faculty member with the name '{name}' already exists.")
@@ -263,7 +328,7 @@ def add_faculty(data: dict, user=Depends(any_authenticated)):
             raise HTTPException(400, f"Could not create auth user: {exc}")
 
         try:
-            firebase_auth.set_custom_user_claims(uid, {"role": "faculty"})
+            firebase_auth.set_custom_user_claims(uid, {"role": "faculty", "isFaculty": True, "department": dept})
         except Exception as exc:
             firebase_auth.delete_user(uid)
             raise HTTPException(500, f"Could not set role claim: {exc}")
@@ -275,9 +340,15 @@ def add_faculty(data: dict, user=Depends(any_authenticated)):
 
     faculty_data = {k: v for k, v in data.items() if k != "initial_password"}
     faculty_data["max_units"] = initial_max
+    faculty_data["department"] = dept
+    if not (faculty_data.get("Department") or "").strip():
+        faculty_data["Department"] = dept
     faculty_data.setdefault("archived", False)
 
     db.collection("faculty").document(uid).set(faculty_data)
+    log_activity("FACULTY_CREATED", user, "faculty", name, dept,
+                 f"Added {name} ({status}){' with login account' if email else ''}",
+                 target_uid=uid, entity_type="faculty", entity_id=uid)
     refresh_faculty_cache()
 
     return {
@@ -300,16 +371,31 @@ def update_faculty(faculty_id: str, data: FacultyUpdate, user=Depends(any_authen
         raise HTTPException(403, "You can only update your own profile.")
     # -------------------------------
 
+    dept = user_dept(user)
     doc_ref = db.collection("faculty").document(faculty_id)
     doc     = doc_ref.get()
     if not doc.exists:
         raise HTTPException(404, "Faculty not found")
+    existing_doc_data = doc.to_dict() or {}
+    if not belongs_to_dept(existing_doc_data, dept):
+        raise HTTPException(403, "Faculty belongs to another department.")
 
     update_data = data.dict(exclude_unset=True)
+    if "photoDataUrl" in update_data:
+        raw_photo = update_data["photoDataUrl"]
+        if raw_photo is not None:
+            if not isinstance(raw_photo, str):
+                raise HTTPException(400, "photoDataUrl must be a string or null")
+            if raw_photo and not raw_photo.startswith("data:image/"):
+                raise HTTPException(400, "Invalid profile image format")
+            if len(raw_photo) > 120_000:
+                raise HTTPException(400, "Profile photo is too large (max ~90 KB)")
+            if raw_photo == "":
+                update_data["photoDataUrl"] = None
     print("DEBUG update_faculty incoming update_data:", update_data)
 
     if "Department" in update_data:
-        _guard_department(user, update_data["Department"], (doc.to_dict() or {}).get("Department"))
+        _guard_department(user, update_data["Department"], existing_doc_data.get("Department"), home_dept=dept)
 
     
 
@@ -325,13 +411,14 @@ def update_faculty(faculty_id: str, data: FacultyUpdate, user=Depends(any_authen
             update_data["name"] = first_name
 
     if "status" in update_data:
-        existing   = doc.to_dict() or {}
+        existing   = existing_doc_data
         new_status = update_data["status"]
-        load_map     = build_faculty_load_map(schedule_dict)
+        load_map     = build_faculty_load_map(get_schedule_dict(dept))
         course_count = load_map.get(existing.get("name", ""), {}).get("course_count", 0)
         update_data["max_units"] = compute_effective_max_units(new_status, course_count)
 
     doc_ref.update(update_data)
+    audit_faculty_changes(user, dept, faculty_id, existing_doc_data, update_data)
 
     if "name" in update_data:
         try:
@@ -352,11 +439,17 @@ def update_faculty(faculty_id: str, data: FacultyUpdate, user=Depends(any_authen
 @router.delete("/delete/{faculty_id}")
 def delete_faculty(faculty_id: str, user=Depends(any_authenticated)):
     _require_admin_or_coordinator(user)
+    dept = user_dept(user)
     doc_ref = db.collection("faculty").document(faculty_id)
-    if not doc_ref.get().exists:
+    doc = doc_ref.get()
+    if not doc.exists:
         raise HTTPException(404, "Faculty not found")
+    if not belongs_to_dept(doc.to_dict() or {}, dept):
+        raise HTTPException(403, "Faculty belongs to another department.")
 
     doc_ref.delete()
+    log_activity("FACULTY_DELETED", user, "faculty", (doc.to_dict() or {}).get("name", faculty_id), dept,
+                 "Faculty record and login account removed", target_uid=faculty_id, entity_type="faculty", entity_id=faculty_id)
 
     try:
         firebase_auth.delete_user(faculty_id)
@@ -378,16 +471,43 @@ def update_preferences(faculty_id: str, data: dict, user=Depends(any_authenticat
     role       = user.get("role")
     caller_uid = user.get("uid") or user.get("user_id")
     is_coordinator = bool(user.get("coordinatorProgram"))
+    dept = user_dept(user)
 
     if role != "admin" and not is_coordinator and caller_uid != faculty_id:
         raise HTTPException(403, "You can only update your own preferences.")
 
-    allowed     = {"preferredDays", "preferredTimeStart", "preferredTimeEnd"}
+    doc_ref = db.collection("faculty").document(faculty_id)
+    doc = doc_ref.get()
+    if not doc.exists:
+        raise HTTPException(404, "Faculty not found")
+    if not belongs_to_dept(doc.to_dict() or {}, dept):
+        raise HTTPException(403, "Faculty belongs to another department.")
+
+    allowed     = {"preferredDays", "preferredTimeStart", "preferredTimeEnd", "preferredDayTimes"}
     update_data = {k: v for k, v in data.items() if k in allowed}
     if not update_data:
         raise HTTPException(400, "No valid preference fields provided")
 
+    # Validate preference bounds
+    if "preferredDays" in update_data and not isinstance(update_data["preferredDays"], list):
+        raise HTTPException(400, "preferredDays must be a list of day names")
+    if "preferredTimeStart" in update_data and "preferredTimeEnd" in update_data:
+        try:
+            if float(update_data["preferredTimeEnd"]) <= float(update_data["preferredTimeStart"]):
+                raise HTTPException(400, "preferredTimeEnd must be after preferredTimeStart")
+        except (TypeError, ValueError):
+            raise HTTPException(400, "preferredTimeStart and preferredTimeEnd must be numbers")
+    if "preferredDayTimes" in update_data and update_data["preferredDayTimes"] is not None:
+        if not isinstance(update_data["preferredDayTimes"], dict):
+            raise HTTPException(400, "preferredDayTimes must be an object mapping day names to {start, end}")
+
+    _old_prefs = doc.to_dict() or {}
     db.collection("faculty").document(faculty_id).update(update_data)
+    _caller = user.get("uid") or user.get("user_id")
+    log_activity("FACULTY_PREFERENCES_UPDATED", user, "faculty", _old_prefs.get("name", faculty_id), dept,
+                 " (self-edit)" if _caller == faculty_id else "",
+                 changes=diff_fields(_old_prefs, update_data, PREF_AUDIT_LABELS),
+                 target_uid=faculty_id, entity_type="faculty", entity_id=faculty_id)
     refresh_faculty_cache()
     return {"updated": faculty_id}
 
@@ -395,23 +515,38 @@ def update_preferences(faculty_id: str, data: dict, user=Depends(any_authenticat
 @router.post("/assign")
 def assign_faculty(data: dict, user=Depends(any_authenticated)):
     _require_admin_or_coordinator(user)
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
     faculty_name = data.get("faculty_name")
     faculty_id   = data.get("faculty_id")
 
-    for event in schedule_dict.values():
+    old_faculties = set()
+    prog = None
+    for event in sched.values():
         if (event.get("courseCode") == data.get("courseCode")
                 and event.get("block")    == data.get("block")
                 and event.get("session")  == data.get("session")):
+            if event.get("faculty"):
+                old_faculties.add(event.get("faculty"))
+            prog = prog or event.get("program")
             event["faculty"]             = faculty_name
             event["facultyAutoAssigned"] = False
             event["assignmentScore"]     = None
 
-    _recalculate_units(faculty_name, faculty_id)
+    _recalculate_units(faculty_name, faculty_id, department=dept)
+    prev = ", ".join(sorted(old_faculties)) or "Unassigned"
+    if prev != (faculty_name or "Unassigned"):
+        label = f"{data.get('courseCode', '')} {data.get('session', '')} ({data.get('block', '')})".strip()
+        log_activity(
+            "FACULTY_ASSIGNED", user, "schedules", label or (faculty_name or ""), dept,
+            changes=[{"field": "faculty", "label": "Assigned faculty", "from": prev, "to": faculty_name or "Unassigned"}],
+            program=prog, target_uid=faculty_id, entity_type="schedule",
+        )
     return {"assigned": faculty_name}
 
 
-def _recalculate_units(faculty_name: str, faculty_id: str):
-    load_map = build_faculty_load_map(schedule_dict)
+def _recalculate_units(faculty_name: str, faculty_id: str, department: str = DEFAULT_DEPARTMENT):
+    load_map = build_faculty_load_map(get_schedule_dict(department))
     load     = load_map.get(faculty_name, {"assigned_units": 0, "course_count": 0})
 
     assigned_units = load["assigned_units"]
@@ -419,7 +554,10 @@ def _recalculate_units(faculty_name: str, faculty_id: str):
 
     try:
         doc    = db.collection("faculty").document(faculty_id).get()
-        status = doc.to_dict().get("status", "full-time") if doc.exists else "full-time"
+        doc_d  = doc.to_dict() if doc.exists else {}
+        if doc.exists and not belongs_to_dept(doc_d, department):
+            return
+        status = doc_d.get("status", "full-time") if doc.exists else "full-time"
     except Exception:
         status = "full-time"
 
@@ -437,6 +575,7 @@ def _recalculate_units(faculty_name: str, faculty_id: str):
 @router.post("/link-auth")
 def link_existing_auth_user(data: dict, user=Depends(any_authenticated)):
     _require_admin_or_coordinator(user)
+    dept       = user_dept(user)
     uid        = data.get("uid",        "").strip()
     old_doc_id = data.get("old_doc_id", "").strip()
 
@@ -448,26 +587,50 @@ def link_existing_auth_user(data: dict, user=Depends(any_authenticated)):
     except firebase_auth.UserNotFoundError:
         raise HTTPException(404, f"No Firebase Auth user found with UID {uid}")
 
-    firebase_auth.set_custom_user_claims(uid, {"role": "faculty"})
+    existing_claims = auth_user.custom_claims or {}
+    if existing_claims.get("isSuperAdmin") or existing_claims.get("role") == "super_admin":
+        raise HTTPException(403, "Cannot link a Super Admin account.")
+    if existing_claims.get("department") and effective_dept(existing_claims.get("department")) != effective_dept(dept):
+        raise HTTPException(403, "Auth account belongs to another department.")
 
     if old_doc_id and old_doc_id != uid:
         old_ref = db.collection("faculty").document(old_doc_id)
         old_doc = old_ref.get()
         if old_doc.exists:
-            db.collection("faculty").document(uid).set(old_doc.to_dict())
+            old_data = old_doc.to_dict() or {}
+            if not belongs_to_dept(old_data, dept):
+                raise HTTPException(403, "Faculty belongs to another department.")
+            firebase_auth.set_custom_user_claims(uid, {"role": "faculty", "isFaculty": True, "department": dept})
+            old_data["department"] = dept
+            if not (old_data.get("Department") or "").strip():
+                old_data["Department"] = dept
+            db.collection("faculty").document(uid).set(old_data)
             old_ref.delete()
         else:
+            firebase_auth.set_custom_user_claims(uid, {"role": "faculty", "isFaculty": True, "department": dept})
             db.collection("faculty").document(uid).set({
                 "name":  auth_user.display_name or "",
                 "email": auth_user.email or "",
+                "department": dept,
+                "Department": dept,
+                "archived": False,
             })
     elif not old_doc_id:
+        firebase_auth.set_custom_user_claims(uid, {"role": "faculty", "isFaculty": True, "department": dept})
         existing = db.collection("faculty").document(uid).get()
         if not existing.exists:
             db.collection("faculty").document(uid).set({
                 "name":  auth_user.display_name or "",
                 "email": auth_user.email or "",
+                "department": dept,
+                "Department": dept,
+                "archived": False,
             })
+    else:
+        existing = db.collection("faculty").document(uid).get()
+        if existing.exists and not belongs_to_dept(existing.to_dict() or {}, dept):
+            raise HTTPException(403, "Faculty belongs to another department.")
+        firebase_auth.set_custom_user_claims(uid, {"role": "faculty", "isFaculty": True, "department": dept})
 
     refresh_faculty_cache()
     return {
@@ -518,7 +681,7 @@ def extract_faculty_sheet(data: dict, user=Depends(any_authenticated)):
         
         # Match against existing Course List
         from app.core.firebase import get_courses
-        existing_courses = get_courses()
+        existing_courses = get_courses(user_dept(user))
         title_to_code = {c.get("title", "").strip().lower(): c.get("courseCode") for c in existing_courses if c.get("title")}
         
         for f in faculty:
@@ -588,15 +751,14 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
             return {k: _normalize(v[k]) for k in sorted(v)}
         return v
 
-    # Pre-fetch existing faculty to prevent duplicates by name
+    dept = user_dept(user)
+    # Pre-fetch existing faculty in this department to prevent duplicates by name
     existing_faculty = {}
-    docs = db.collection("faculty").stream()
-    for d in docs:
-        d_dict = d.to_dict()
+    for d_dict in get_faculty_cache(dept):
         n = (d_dict.get("name") or "").strip().upper()
         norm_n = re.sub(r"[^A-Z0-9]", "", n)
         if norm_n:
-            existing_faculty[norm_n] = d.id
+            existing_faculty[norm_n] = d_dict["id"]
 
     batch = db.batch()
 
@@ -612,7 +774,9 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
         if norm_name in existing_faculty:
             doc_id = existing_faculty[norm_name]
         else:
-            doc_id = re.sub(r"[^A-Z0-9]", "_", name.upper())[:120]
+            from app.core.departments import scoped_doc_id
+            base_id = re.sub(r"[^A-Z0-9]", "_", name.upper())[:100]
+            doc_id = scoped_doc_id(base_id, dept)
             existing_faculty[norm_name] = doc_id
 
         ref = db.collection("faculty").document(doc_id)
@@ -623,6 +787,8 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
             "status":             status,
             "specializations":    f.get("specializations", []),
             "archived":           False,
+            "department":         dept,
+            "Department":         f.get("Department") or dept,
         }
 
         # Only override initial_max if it's not present (preserve existing overrides)
@@ -632,7 +798,7 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
 
         # Coordinators may not use the Excel import to move faculty across departments.
         if f.get("Department") and user.get("role") != "admin":
-            if effective_dept(f.get("Department")) != effective_dept(existing_data.get("Department")):
+            if effective_dept(f.get("Department"), dept) != effective_dept(existing_data.get("Department"), dept):
                 failed.append({"faculty": f, "reason": "Only the Dean can assign faculty to another department."})
                 continue
 
@@ -670,6 +836,12 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
         logger.exception("Faculty batch commit failed")
         raise HTTPException(500, f"Database error during commit: {exc}")
 
+    if saved:
+        _lines = []
+        if created_names: _lines.append(f"created {len(created_names)}: " + ", ".join(created_names[:10]))
+        if updated_names: _lines.append(f"updated {len(updated_names)} (specializations/profile): " + ", ".join(updated_names[:10]))
+        if unchanged_names: _lines.append(f"unchanged {len(unchanged_names)}")
+        log_activity("FACULTY_IMPORTED", user, "faculty", "Excel import", dept, "; ".join(_lines), entity_type="faculty")
     refresh_faculty_cache()
     return {
         "committed": saved,
@@ -695,12 +867,15 @@ def update_faculty_credentials(faculty_id: str, data: dict, user=Depends(any_aut
     if password and len(password) < 6:
         raise HTTPException(400, "Password must be at least 6 characters.")
 
+    dept = user_dept(user)
     doc_ref = db.collection("faculty").document(faculty_id)
     doc     = doc_ref.get()
     if not doc.exists:
         raise HTTPException(404, "Faculty record not found.")
 
     faculty_data = doc.to_dict() or {}
+    if not belongs_to_dept(faculty_data, dept):
+        raise HTTPException(403, "Faculty belongs to another department.")
 
     try:
         firebase_auth.get_user(faculty_id)
@@ -714,6 +889,9 @@ def update_faculty_credentials(faculty_id: str, data: dict, user=Depends(any_aut
             firebase_auth.update_user(faculty_id, **update_kwargs)
         if email and email != faculty_data.get("email"):
             doc_ref.update({"email": email})
+        log_activity("FACULTY_CREDENTIALS_UPDATED", user, "accounts", faculty_data.get("name", faculty_id), dept,
+                     "; ".join(x for x in ([f"Email changed to {email}"] if email else []) + (["Password reset"] if password else [])),
+                     target_uid=faculty_id, entity_type="faculty", entity_id=faculty_id, sensitive=True)
         refresh_faculty_cache()
         return {"updated": faculty_id, "migrated": False}
 
@@ -743,7 +921,8 @@ def update_faculty_credentials(faculty_id: str, data: dict, user=Depends(any_aut
         raise HTTPException(400, f"Could not create Auth account: {exc}")
 
     try:
-        firebase_auth.set_custom_user_claims(new_uid, {"role": "faculty"})
+        fac_dept = doc_dept(faculty_data)
+        firebase_auth.set_custom_user_claims(new_uid, {"role": "faculty", "isFaculty": True, "department": fac_dept})
     except Exception as exc:
         firebase_auth.delete_user(new_uid)
         raise HTTPException(500, f"Could not assign faculty role: {exc}")
@@ -752,6 +931,12 @@ def update_faculty_credentials(faculty_id: str, data: dict, user=Depends(any_aut
     db.collection("faculty").document(new_uid).set(new_data)
     doc_ref.delete()
 
+    log_activity(
+        "FACULTY_ACCOUNT_ACTIVATED", user, "accounts",
+        faculty_data.get("name", new_uid), dept,
+        details=f"Activated login account ({email})",
+        target_uid=new_uid, entity_type="faculty", entity_id=new_uid, sensitive=True,
+    )
     refresh_faculty_cache()
     return {
         "updated":        new_uid,

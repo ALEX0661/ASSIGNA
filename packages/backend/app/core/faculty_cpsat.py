@@ -141,6 +141,7 @@ def optimize_assignment(
     allow_soft: bool = False,
     workers: int | None = None,
     stall_seconds: float = 2.0,      # stage 2 only: stop polishing when nothing improves for this long
+    fixed_groups: dict[int, str] | None = None,
 ) -> CpsatReport:
     """
     Re-solve the whole group -> faculty assignment exactly and apply it.
@@ -186,14 +187,28 @@ def optimize_assignment(
             "units":  _q(A._total_unit_cost(g)),
             "inside": _q(in_u),
             "prep":   A._prep_key(code),
-            "minor":  is_minor_course(code),
+            "minor":  is_minor_course(code, department=A.department),
         })
         cur.append(fidx.get(g[0].get("faculty")))
 
     # ── Candidates: gi -> {fi: (rating, priority, has_spec)} ──────────────────
     elig: list[dict[int, tuple[int, bool, bool]]] = []
+    fixed_fi_map: dict[int, int] = {}
     for gi, g in enumerate(groups):
         code = info[gi]["code"]
+        fixed_name = (fixed_groups or {}).get(id(g))
+        if fixed_name is not None and fixed_name in fidx:
+            fi_fix = fidx[fixed_name]
+            f_fix = facs[fi_fix]
+            booked = pre_fac.get(f_fix["name"])
+            if not (booked and any(A._overlaps(booked, s, s + du) for s, du in info[gi]["slots"])):
+                spec = A._has_specialization(f_fix, code)
+                rating = A._spec_rating(f_fix, code) if spec else 0
+                prio = bool(A._spec_priority(f_fix, code)) if spec else False
+                elig.append({fi_fix: (rating, prio, spec)})
+                fixed_fi_map[gi] = fi_fix
+                continue
+
         d: dict[int, tuple[int, bool, bool]] = {}
         for fi, f in enumerate(facs):
             if not A._respects_preferences(f, g):
@@ -229,6 +244,8 @@ def optimize_assignment(
             row.append(x[gi, fi])
         tba[gi] = m.NewBoolVar(f"tba_{gi}")
         m.AddExactlyOne(row + [tba[gi]])
+        if gi in fixed_fi_map:
+            m.Add(x[gi, fixed_fi_map[gi]] == 1)
 
     # No faculty in two overlapping slots: at most one group per faculty per slot.
     by_slot: dict[int, list[int]] = defaultdict(list)
@@ -293,8 +310,9 @@ def optimize_assignment(
         if part:
             tr = max(0, _q(PARTTIME_CAP) - deload)
             tr_h = tr
-            # hard 15 + 3 (if carried load already broke it, just allow no more)
-            hard_total = max(_q(PARTTIME_CAP + PARTTIME_BUFFER), base_units + deload)
+            fixed_units = sum(info[gi]["units"] for gi in mine if fixed_fi_map.get(gi) == fi)
+            # hard 15 + 3 (if carried/fixed load already broke it, just allow no more)
+            hard_total = max(_q(PARTTIME_CAP + PARTTIME_BUFFER), base_units + fixed_units + deload)
             m.Add(teach + deload <= hard_total)
             if teach_h + deload > hard_total:
                 hint_feasible = False

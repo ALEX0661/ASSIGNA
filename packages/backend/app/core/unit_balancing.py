@@ -43,11 +43,11 @@ def prep_key(course_code: str | None, title_map: dict[str, str] | None = None) -
     return title or code
 
 
-def build_title_map() -> dict[str, str]:
-    """courseCode.upper() -> title, from the live course cache."""
+def build_title_map(department: str = "CCS") -> dict[str, str]:
+    """courseCode.upper() -> title, from the live course cache for `department`."""
     try:
         from app.core.firebase import get_courses
-        courses = get_courses()
+        courses = get_courses(department)
     except Exception:
         return {}
     out: dict[str, str] = {}

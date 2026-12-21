@@ -1,97 +1,72 @@
 from ortools.sat.python import cp_model
 from collections import defaultdict
-from app.core.globals import schedule_dict, progress_state, running_processes, cancel_flags, failure_details, phase_state
+import threading
+import uuid
+from app.core.departments import effective_dept
+from app.core.globals import (
+    schedule_dict, progress_state, running_processes, cancel_flags,
+    failure_details, phase_state, last_compliance_report,
+    process_departments, plan_reports, pending_approvals,
+    set_schedule_dict, set_compliance_report,
+)
 from app.core.firebase import get_courses, get_rooms, get_time, get_days, load_all_caches
-from app.core.faculty_assigner import FacultyAssigner
+from app.core.faculty_assigner import FULLTIME_INSIDE_EXCESS_ALLOWANCE, FacultyAssigner
+from app.core.unit_balancing import REGULAR_END, REGULAR_START
+from app.core.scheduling_policy import (
+    DEFAULT_POLICY, get_policy, classify_course_code, compile_category, normalize_policy, audit_schedule_compliance,
+    course_contact_hours, course_is_online,
+)
+from app.core.scheduler_helpers import (
+    SchedulingPhase,
+    PHYSICAL_SESSION_LIMIT,
+    MAX_PHYSICAL_SESSIONS_PER_DAY,
+    ENABLE_MAJOR_TEMPLATES,
+    MAJOR_TEMPLATES,
+    MIN_SPLIT_SLOTS,
+    MAX_FULL_SLOTS,
+    PE_WEIGHT_WEEKEND,
+    PE_WEIGHT_EDGE,
+    PE_WEIGHT_NSTP_ADJACENT,
+    W_TIME_PREF,
+    W_SPREAD,
+    SOFT_GAP_LIMIT,
+    SOFT_IMPROVE_SECONDS,
+    MAJOR_TEMPLATE_TIERS,
+    DEFAULT_PHASE_ORDER,
+    PHASE_ORDER,
+    _STATUS_NAMES,
+    solver_status_name,
+    PHASE_LABELS,
+    PHASE_META,
+    _fmt_clock,
+    _fix,
+    _failure_payload,
+    partial_results,
+    _MAX_PARTIALS,
+    _store_partial,
+    last_policy_override,
+    merge_policy_override,
+    check_policy_override,
+    ResumeError,
+    get_partial,
+    prepare_resume,
+    validate_phase_order,
+    merge_contiguous_events,
+    _parse_time_str,
+    events_to_pre_bookings,
+    events_to_pre_booked_load,
+)
 import logging
+import copy
+import hashlib
+import json
 import math
 import random 
+import re
 from typing import List, Dict, Tuple, Set, Optional
 from enum import Enum
 
 logger = logging.getLogger("schedgeneration")
-
-# --- PHASES ---
-class SchedulingPhase(Enum):
-    NSTP = 1        # Phase 1: Strictly Fri/Sat only
-    GEC_MAT = 2     # Phase 2: Strict Mon-Thu Pattern + Timeframes
-    MAJORS_Y4 = 3   # Phase 3: Practicum
-    MAJORS_Y3 = 4   
-    MAJORS_Y2 = 5   
-    MAJORS_Y1 = 6
-    PE = 7          # Phase 7: Last (to fill edges)
-
-# --- Constants ---
-PHYSICAL_SESSION_LIMIT = 6 
-MAX_PHYSICAL_SESSIONS_PER_DAY = 2 
-
-# --- Mirrored-day templates for MAJORS_Y1..Y4 -------------------------------
-# Master switch. Flip to False to get byte-identical pre-change behaviour so
-# before/after solve times can be measured on the same data.
-ENABLE_MAJOR_TEMPLATES = True
-
-# Each requirement (one course-block's lecture OR lab) picks exactly ONE of:
-#   tid -> (day indices touched, layout)
-#   "same"   = one part on each day, identical intra-day offset (mirrored pair)
-#   "contig" = all parts back-to-back on a single day (re-merged into one
-#              event at extraction time, so the user sees one continuous block)
-# Day indices assume 0=Mon .. 5=Sat, the same assumption GEC/NSTP already bake in.
-MAJOR_TEMPLATES = {
-    0: ((0, 1), "same"),    # Mon + Tue mirrored
-    1: ((2,),   "contig"),  # Wed full
-    2: ((3, 4), "same"),    # Thu + Fri mirrored
-    3: ((5,),   "contig"),  # Sat full
-}
-
-MIN_SPLIT_SLOTS = 2   # never create a mirrored half shorter than 1 hour
-MAX_FULL_SLOTS  = 8   # never create a single continuous block longer than 4 hours
-
-# PE soft-preference weights [Plan B]. PE has no hard placement filter
-# anymore (see get_valid_domain) -- these just steer the PE phase's own
-# objective toward placements that are weekend, at the edge of the
-# section's day, or adjacent to that section's NSTP slot. Tune after
-# watching real PE-phase logs (each solve logs the actual hit-rate per tag).
-PE_WEIGHT_WEEKEND = 3
-PE_WEIGHT_EDGE = 2
-PE_WEIGHT_NSTP_ADJACENT = 1
-
-# Relaxation tiers tried in order when a majors phase will not solve.
-#   0 = the four templates above
-#   1 = the four templates + a full-day option on every other active day
-#   2 = legacy create_constrained_session() behaviour (no mirroring)
-MAJOR_TEMPLATE_TIERS = 3
-
-# The order solve() falls back to today: phases sorted by their enum value.
-# Exposed as a named constant so routers can advertise the default without
-# recomputing/duplicating the sort logic.
-DEFAULT_PHASE_ORDER = [p.name for p in sorted(SchedulingPhase, key=lambda p: p.value)]
-
-
-_STATUS_NAMES = {
-    cp_model.OPTIMAL: "OPTIMAL",
-    cp_model.FEASIBLE: "FEASIBLE",
-    cp_model.INFEASIBLE: "INFEASIBLE",
-    cp_model.MODEL_INVALID: "MODEL_INVALID",
-    cp_model.UNKNOWN: "UNKNOWN",
-}
-
-
-def solver_status_name(status) -> str:
-    return _STATUS_NAMES.get(status, str(status))
-
-
-def validate_phase_order(order: list) -> list:
-    """Validate that `order` is an exact permutation of all phase names.
-
-    Returns the corresponding list of SchedulingPhase members (in the
-    given order) on success. Raises ValueError otherwise.
-    """
-    valid_names = {p.name for p in SchedulingPhase}
-    if set(order) != valid_names or len(order) != len(valid_names):
-        raise ValueError(
-            f"phase_order must contain exactly these phases once each: {sorted(valid_names)}"
-        )
-    return [SchedulingPhase[name] for name in order]
 
 
 class HierarchicalScheduler:
@@ -134,6 +109,13 @@ class HierarchicalScheduler:
         self._pe_objective_terms = []
         self._pe_objective_expr_terms = []
         
+        # Soft objective terms from the policy (time-of-day preference, day
+        # spreading). Reset at the top of every _build_and_solve() call.
+        self._soft_terms = []
+        self._soft_stats = []
+        # Strict rules (merge / lunch) that made a class impossible, for the failure report
+        self._strict_notes = []
+
         # Track Practicum Load for Balancing (Mon-Wed vs Thu-Sat)
         self.practicum_load_early_week = 0 
         self.practicum_load_late_week = 0  
@@ -147,30 +129,434 @@ class HierarchicalScheduler:
 
         # Per-phase solver telemetry (before/after comparisons, §5.3 report)
         self.solve_stats = []
+        self.relaxed_phases = []
         # Current relaxation tier while a phase model is being built
         self._relax_tier = 0
-        
+
+        # Configurable placement policy (Settings -> Scheduling Policy). The
+        # defaults reproduce the previously hard-coded rules exactly. Loaded
+        # in load_data*(); compiled against the active days / time window in
+        # setup_time_parameters().
+        self.policy = normalize_policy(DEFAULT_POLICY)
+        self._cat_rt = {}
+        self.max_per_day = MAX_PHYSICAL_SESSIONS_PER_DAY
+        self._weekend_idx = {4, 5}
+
+        # Manual-mode placements the user locked in. Their requirements are
+        # removed from the CP-SAT model and their slots are pre-occupied.
+        self._locked_reqs = set()      # {(courseCode, block, 'lecture'|'lab')}
+        self._locked_events = []
+        # Classes carried over from an earlier failed attempt (see apply_resume). Kept apart
+        # from the manual placements: they are ordinary solver output, so the policy audit and
+        # the end-of-run merge treat them like any other class.
+        self._resumed_events = []
+        self._skip_phases = set()      # phases whose classes all came from the earlier attempt
+        self._fingerprint0 = None
+        self._owner = None             # program code for a coordinator run, None for the admin
+        self._policy_override = None   # this run's rule exceptions (never saved)
+        self._prebooked = None         # {"programs": {code: n}, "share": {room type: (used, capacity)}}
+
+        # Optional "Plan loads first" bindings & occupancy tracking
+        self.faculty_plan = None       # {"PROG|CODE|BLK": {"faculty": str, "mode": str}}
+        self.strict_load_plan = False  # If True, stop instead of degrading when a phase can't fit
+        self._plan_level = "all"       # "all" | "locked" | "none"
+        self._plan_assigner = None
+        self.faculty_occupied = defaultdict(set)
+        self.faculty_inside_used = defaultdict(float)
+        self._counted_faculty_slots = set()
+        self._plan_inside_budget = {}  # full-time faculty_name -> regular_room + 6.0
+        self.plan_releases = []
+        self.phase_plan_levels = {}
+        self._auto_approve_relaxations = False
+        self._declined_relaxation = None
+
+    def set_faculty_plan(self, plan_entries: Optional[dict], assigner, strict: bool = False) -> None:
+        """Enable load-first constraints from `{section_id: {faculty, mode}}`."""
+        from app.core.load_planner import build_sections, faculty_summary, normalize_plan_entries
+
+        clean = normalize_plan_entries(plan_entries)
+        self.faculty_plan = clean or None
+        self.strict_load_plan = bool(strict)
+        self._plan_assigner = assigner
+        self._plan_level = "all"
+        self.faculty_occupied = defaultdict(set)
+        self.faculty_inside_used = defaultdict(float)
+        self._counted_faculty_slots = set()
+        self._plan_inside_budget = {}
+        self.plan_releases = []
+        self.phase_plan_levels = {}
+        self._auto_approve_relaxations = False
+        self._declined_relaxation = None
+
+        if not self.faculty_plan or assigner is None:
+            return
+
+        dept = getattr(self, "department", "CCS")
+        sections = build_sections(dept, getattr(self, "semester_filter", None))
+        for row in faculty_summary(dept, sections, self.faculty_plan, _assigner=assigner):
+            if not row["partTime"] and row["insideBudget"] is not None:
+                self._plan_inside_budget[row["name"]] = float(row["insideBudget"])
+
+        # Seed occupancy if locked/resumed events were already injected before set_faculty_plan()
+        prior = list(self._locked_events) + list(self._resumed_events)
+        if prior:
+            self._record_faculty_occupancy(prior)
+
+    def _planned_faculty(self, prog: str, code: str, blk: str) -> Optional[str]:
+        if not self.faculty_plan or self._plan_level == "none":
+            return None
+        sid = f"{prog}|{code}|{blk}"
+        entry = self.faculty_plan.get(sid)
+        if not isinstance(entry, dict):
+            return None
+        fac = (entry.get("faculty") or "").strip()
+        if not fac or fac.upper() == "TBA":
+            return None
+        mode = (entry.get("mode") or "suggested").lower()
+        if self._plan_level == "locked" and mode != "locked":
+            return None
+        return fac
+
+    def _phase_plan_levels(self, p_courses: list[dict], base_timeout: int) -> list[tuple[str, int]]:
+        if not self.faculty_plan:
+            return [("none", base_timeout)]
+        modes = []
+        for c in p_courses:
+            prog = str(c.get("program") or "").strip()
+            code = str(c.get("courseCode") or "").strip()
+            try:
+                num_blocks = max(1, int(c.get("blocks", 1) or 1))
+            except (TypeError, ValueError):
+                num_blocks = 1
+            for b in range(num_blocks):
+                sid = f"{prog}|{code}|{chr(ord('A') + b)}"
+                entry = self.faculty_plan.get(sid)
+                if entry and (entry.get("faculty") or "").strip() and str(entry.get("faculty")).strip().upper() != "TBA":
+                    modes.append((entry.get("mode") or "suggested").lower())
+        if not modes:
+            return [("none", base_timeout)]
+        has_locked = any(m == "locked" for m in modes)
+        has_unlocked = any(m != "locked" for m in modes)
+        levels = [("all", base_timeout)]
+        if self.strict_load_plan:
+            return levels
+        if has_locked and has_unlocked:
+            levels.append(("locked", max(30, base_timeout // 2)))
+        levels.append(("none", max(30, base_timeout // 2)))
+        return levels
+
+    def _record_phase_releases(self, p_courses: list[dict], solved_level: str) -> None:
+        if not self.faculty_plan:
+            return
+        for c in p_courses:
+            prog = str(c.get("program") or "").strip()
+            code = str(c.get("courseCode") or "").strip()
+            try:
+                num_blocks = max(1, int(c.get("blocks", 1) or 1))
+            except (TypeError, ValueError):
+                num_blocks = 1
+            for b in range(num_blocks):
+                sid = f"{prog}|{code}|{chr(ord('A') + b)}"
+                entry = self.faculty_plan.get(sid)
+                if not entry:
+                    continue
+                fac = (entry.get("faculty") or "").strip()
+                if not fac or fac.upper() == "TBA":
+                    continue
+                mode = (entry.get("mode") or "suggested").lower()
+                if (solved_level == "locked" and mode != "locked") or solved_level == "none":
+                    self.plan_releases.append({
+                        "section": sid,
+                        "faculty": fac,
+                        "mode": mode,
+                        "reason": "Couldn't fit the timetable with this assignment; reassigned automatically",
+                    })
+
+    def _add_faculty_constraints(self, model, sessions, soft_terms=None) -> None:
+        """Add per-faculty NoOverlap, prior busy exclusions, part-time window,
+        and full-time inside-8-to-5 budget for every session in `sessions` that
+        has a planned faculty at the current `_plan_level`."""
+        if not self.faculty_plan or self._plan_level == "none" or not self._plan_assigner or not sessions:
+            return
+        from app.core.schedule_repair import add_faculty_time_constraints
+
+        by_fac = defaultdict(list)
+        for sess in sessions:
+            fac_name = self._planned_faculty(sess.get("prog", ""), sess.get("code", ""), sess.get("blk", ""))
+            if fac_name:
+                by_fac[fac_name].append(sess)
+        if not by_fac:
+            return
+
+        by_name = {f["name"]: f for f in self._plan_assigner.faculty_list}
+        for fi, (fac_name, fac_sess) in enumerate(by_fac.items()):
+            f_obj = by_name.get(fac_name)
+            if f_obj is None:
+                continue
+
+            uniq_sess = []
+            seen_starts = set()
+            for sess in fac_sess:
+                sid_key = id(sess["start"])
+                if sid_key not in seen_starts:
+                    seen_starts.add(sid_key)
+                    uniq_sess.append(sess)
+
+            fac_intervals = []
+            for idx, sess in enumerate(uniq_sess):
+                fac_intervals.append(
+                    model.NewIntervalVar(sess["start"], sess["duration"], sess["end"], f"fiv_{fi}_{idx}_{sess['id']}")
+                )
+
+            sorted_slots = sorted(self.faculty_occupied.get(fac_name, ()))
+            busy_intervals = []
+            if sorted_slots:
+                s_start = curr = sorted_slots[0]
+                for slot in sorted_slots[1:]:
+                    if slot == curr + 1:
+                        curr = slot
+                    else:
+                        fac_intervals.append(
+                            model.NewFixedSizeIntervalVar(s_start, curr - s_start + 1, f"fblk_{fi}_{s_start}")
+                        )
+                        busy_intervals.append((s_start, curr + 1))
+                        s_start = curr = slot
+                fac_intervals.append(
+                    model.NewFixedSizeIntervalVar(s_start, curr - s_start + 1, f"fblk_{fi}_{s_start}")
+                )
+                busy_intervals.append((s_start, curr + 1))
+
+            if len(fac_intervals) > 1:
+                model.AddNoOverlap(fac_intervals)
+
+            room_inside = None
+            if fac_name in self._plan_inside_budget:
+                room_inside = self._plan_inside_budget[fac_name] - self.faculty_inside_used.get(fac_name, 0.0)
+
+            add_faculty_time_constraints(
+                model,
+                uniq_sess,
+                self,
+                self._plan_assigner,
+                f_obj,
+                room_inside,
+                busy_intervals,
+                minimize=False,
+                out_penalty_terms=soft_terms,
+                out_penalty=5,
+                tag_prefix=f"fp_{fi}",
+            )
+
+    def _record_faculty_occupancy(self, schedule) -> None:
+        if not self.faculty_plan:
+            return
+        eps = 1e-6
+        for e in schedule:
+            fac = e.get("faculty")
+            if not fac or str(fac).strip().upper() == "TBA":
+                fac = self._planned_faculty(e.get("program", ""), e.get("courseCode", ""), e.get("block", ""))
+            if not fac:
+                continue
+            st = e.get("_start_slot")
+            dur = e.get("_duration")
+            if st is None or dur is None:
+                continue
+            self.faculty_occupied[fac].update(range(st, st + dur))
+            slot_key = (fac, st, dur)
+            if slot_key not in self._counted_faculty_slots:
+                self._counted_faculty_slots.add(slot_key)
+                start_hr = self.start_t + (st % self.slots_per_day) * self.inc_hr
+                end_hr = start_hr + dur * self.inc_hr
+                is_outside = (end_hr <= REGULAR_START + eps) or (start_hr >= REGULAR_END - eps)
+                if not is_outside:
+                    self.faculty_inside_used[fac] += float(e.get("units", dur * self.inc_hr) or 0.0)
+
+    # ── Policy helpers ───────────────────────────────────────────────────────
+
+    def classify(self, code: str) -> str:
+        return classify_course_code(code, self.policy)
+
+    def cat_rt(self, code: str) -> dict:
+        key = self.classify(code)
+        if key not in self._cat_rt:          # setup_time_parameters() not run yet
+            self._compile_policy()
+        return self._cat_rt[key]
+
+    def _compile_policy(self):
+        self._cat_rt = {
+            key: compile_category(cat, self.days or [], self.start_t, self.end_t,
+                                  self.inc_hr, label=key)
+            for key, cat in self.policy["categories"].items()
+        }
+        self.max_per_day = int(self.policy.get("maxSessionsPerDay", MAX_PHYSICAL_SESSIONS_PER_DAY))
+        self._weekend_idx = {i for i, d in enumerate(self.days or [])
+                             if d in ("Friday", "Saturday", "Sunday")}
+
+    @staticmethod
+    def _phase_category(phase) -> str:
+        if phase == SchedulingPhase.NSTP: return "NSTP"
+        if phase == SchedulingPhase.GEC_MAT: return "GEC"
+        if phase == SchedulingPhase.PE: return "PE"
+        return "MAJORS"
+
     def _get_next_schedule_id(self):
         id_val = self.schedule_id_counter
         self.schedule_id_counter += 1
         return id_val
 
+    PHASE_LABELS = {
+        "NSTP": "NSTP",
+        "GEC_MAT": "GEC / MAT",
+        "MAJORS_Y4": "Year 4 Majors",
+        "MAJORS_Y3": "Year 3 Majors",
+        "MAJORS_Y2": "Year 2 Majors",
+        "MAJORS_Y1": "Year 1 Majors",
+        "PE": "PE / PATHFIT",
+    }
+
     def update_progress(self, value):
         if self.process_id:
             progress_state[self.process_id] = value
 
-    def update_phase(self, phase_index, total_phases, phase_name):
+    def update_phase(self, phase_index, total_phases, phase_name, detail=None, phase_key=None):
         if self.process_id:
             phase_state[self.process_id] = {
                 "phase": phase_index,
                 "totalPhases": total_phases,
                 "phaseName": phase_name,
+                "phaseKey": phase_key,
+                "detail": detail,
             }
 
     def is_cancelled(self):
         """Checked between phases so a Stop click actually halts the solve
         loop instead of merely hiding it from the frontend poller."""
         return self.process_id is not None and self.process_id in cancel_flags
+
+    def _explain_load_plan_conflict(self, p_courses, friendly_phase, failed_level, next_level):
+        """Build plain-English reasons + impact text when a Load Plan phase needs relaxation."""
+        status_name = solver_status_name(getattr(self, "_last_phase_status", None))
+        reasons = []
+        if status_name == "INFEASIBLE":
+            reasons.append(
+                f"The solver proved {friendly_phase} has no conflict-free placement while keeping "
+                f"{'all planned assignments' if failed_level == 'all' else 'all pinned assignments'} fixed "
+                f"(overlapping faculty schedules, student block conflicts, room limits, or 8–5 unit budgets)."
+            )
+        else:
+            reasons.append(
+                f"The solver could not find a conflict-free placement for {friendly_phase} within the time budget "
+                f"while enforcing {'all planned assignments' if failed_level == 'all' else 'pinned assignments'}."
+            )
+
+        locked_cnt = 0
+        suggested_cnt = 0
+        fac_counts = defaultdict(int)
+        for c in p_courses:
+            prog = str(c.get("program") or "").strip()
+            code = str(c.get("courseCode") or "").strip()
+            try:
+                num_blocks = max(1, int(c.get("blocks", 1) or 1))
+            except (TypeError, ValueError):
+                num_blocks = 1
+            for b in range(num_blocks):
+                sid = f"{prog}|{code}|{chr(ord('A') + b)}"
+                entry = (self.faculty_plan or {}).get(sid)
+                if not entry:
+                    continue
+                fac = (entry.get("faculty") or "").strip()
+                if not fac or fac.upper() == "TBA":
+                    continue
+                mode = (entry.get("mode") or "suggested").lower()
+                if mode == "locked":
+                    locked_cnt += 1
+                else:
+                    suggested_cnt += 1
+                fac_counts[fac] += 1
+
+        if fac_counts:
+            busiest = sorted(
+                fac_counts.items(),
+                key=lambda kv: (-kv[1], -len(self.faculty_occupied.get(kv[0], ())), kv[0]),
+            )[:3]
+            inc_hr = getattr(self, "inc_hr", 0.5) or 0.5
+            fac_bits = []
+            for fname, cnt in busiest:
+                prior_hrs = round(len(self.faculty_occupied.get(fname, ())) * inc_hr, 1)
+                bit = f"{fname} ({cnt} sec in this phase"
+                if prior_hrs > 0:
+                    bit += f", {prior_hrs}h already booked in earlier phases"
+                bit += ")"
+                fac_bits.append(bit)
+            reasons.append("Heaviest planned faculty load in this phase: " + "; ".join(fac_bits) + ".")
+
+        if next_level == "locked":
+            impact = (
+                f"Keep your {locked_cnt} pinned section(s) fixed and release only the {suggested_cnt} auto-suggested "
+                f"section(s) in {friendly_phase} for automatic reassignment in this schedule. "
+                f"Your saved Load Plan will NOT be modified."
+            )
+        else:
+            total_planned = locked_cnt + suggested_cnt
+            impact = (
+                f"Release all {total_planned} planned section(s) in {friendly_phase} so the solver can place them "
+                f"and assign faculty automatically for this schedule. Your saved Load Plan will NOT be modified."
+            )
+        return reasons, impact
+
+    def _request_relaxation_approval(self, kind, phase_name, phase_key, title, summary, reasons, impact):
+        """Pause the solver thread and ask the user whether to allow a relaxation.
+
+        Returns 'allow', 'stop', or 'cancelled'.
+        """
+        if not self.process_id or self._auto_approve_relaxations:
+            return "allow"
+
+        evt = threading.Event()
+        approval_id = str(uuid.uuid4())
+        entry = {
+            "id": approval_id,
+            "kind": kind,
+            "phase": phase_name,
+            "phaseKey": phase_key,
+            "title": title,
+            "summary": summary,
+            "reasons": reasons,
+            "impact": impact,
+            "event": evt,
+            "decision": None,
+        }
+        pending_approvals[self.process_id] = entry
+
+        cur_phase = phase_state.get(self.process_id, {})
+        self.update_phase(
+            cur_phase.get("phase", 0),
+            cur_phase.get("totalPhases", 7),
+            phase_name,
+            detail="Paused — waiting for your approval to relax constraints…",
+            phase_key=phase_key,
+        )
+
+        # Wait in short slices so Stop/Cancel unblocks immediately (15 min safety cap)
+        waited = 0.0
+        try:
+            while not evt.wait(timeout=0.5):
+                waited += 0.5
+                if self.is_cancelled():
+                    return "cancelled"
+                if waited >= 900.0:
+                    logger.warning("Approval request %s timed out after 15m — stopping solve", approval_id)
+                    return "stop"
+            if self.is_cancelled():
+                return "cancelled"
+            decision = entry.get("decision") or "stop"
+            if decision == "allow_all":
+                self._auto_approve_relaxations = True
+                return "allow"
+            return "allow" if decision == "allow" else "stop"
+        finally:
+            if pending_approvals.get(self.process_id) is entry:
+                pending_approvals.pop(self.process_id, None)
 
     def _filter_by_semester(self, courses, semester_filter):
         """Filter `courses` down to `semester_filter`, loudly.
@@ -204,34 +590,40 @@ class HierarchicalScheduler:
         logger.info(f"Filtered to {len(filtered)} courses for semester: {semester_filter}")
         return filtered
 
-    def load_data(self, semester_filter=None):
-        self.update_progress(5)
+    def load_data(self, semester_filter=None, department="CCS"):
+        self.update_progress(2)
+        self.update_phase(0, 7, "Preparing data…", detail="Loading courses and scheduling policy…")
+        self.department = department
         # Ensure caches are fresh
         load_all_caches()
         
-        courses = get_courses()
+        courses = get_courses(department)
+        self.policy = get_policy(refresh=True, department=department)
         
         self.semester_filter = semester_filter
         courses = self._filter_by_semester(courses, semester_filter)
         
         self.all_courses = self.prioritize_and_partition_courses(courses)
         
-        self.update_progress(15)
-        self.rooms = get_rooms()
+        self.update_progress(7)
+        self.update_phase(0, 7, "Preparing data…", detail=f"Loaded {len(self.all_courses)} courses — loading rooms…")
+        self.rooms = get_rooms(department)
         self.normalized_rooms = {}
         for k, v in self.rooms.items():
             self.normalized_rooms[k.lower()] = v
             random.shuffle(self.normalized_rooms[k.lower()])
 
-        self.update_progress(35)
-        self.time_settings = get_time()
+        self.update_progress(11)
+        self.update_phase(0, 7, "Preparing data…", detail="Configuring time slots and teaching days…")
+        self.time_settings = get_time(department)
         
-        self.update_progress(45)
-        self.days = get_days()
+        self.update_progress(13)
+        self.days = get_days(department)
         self.setup_time_parameters()
-        self.update_progress(50)
+        self.update_progress(15)
+        self.update_phase(0, 7, "Starting solver…", detail=f"{len(self.all_courses)} courses ready to schedule")
 
-    def load_data_for_program(self, program, selected_rooms, semester_filter=None):
+    def load_data_for_program(self, program, selected_rooms, semester_filter=None, department="CCS"):
         """Load data scoped to a single program with coordinator-selected rooms.
         
         Parameters
@@ -244,13 +636,15 @@ class HierarchicalScheduler:
             Filter courses by semester name.
         """
         self.update_progress(5)
+        self.department = department
         load_all_caches()
 
-        courses = get_courses()
+        courses = get_courses(department)
+        self.policy = get_policy(refresh=True, department=department)
 
         # Filter to this program only
         courses = [c for c in courses if c.get('program') == program]
-        logger.info(f"Coordinator solve: {len(courses)} courses for program {program}")
+        logger.info(f"Coordinator solve: {len(courses)} courses for program {program} ({department})")
 
         self.semester_filter = semester_filter
         courses = self._filter_by_semester(courses, semester_filter)
@@ -259,17 +653,17 @@ class HierarchicalScheduler:
 
         self.update_progress(15)
         # Use coordinator-selected rooms instead of global rooms
-        self.rooms = selected_rooms if selected_rooms else get_rooms()
+        self.rooms = selected_rooms if selected_rooms else get_rooms(department)
         self.normalized_rooms = {}
         for k, v in self.rooms.items():
             self.normalized_rooms[k.lower()] = v if isinstance(v, list) else []
             random.shuffle(self.normalized_rooms[k.lower()])
 
         self.update_progress(35)
-        self.time_settings = get_time()
+        self.time_settings = get_time(department)
 
         self.update_progress(45)
-        self.days = get_days()
+        self.days = get_days(department)
         self.setup_time_parameters()
         self.update_progress(50)
         
@@ -294,11 +688,12 @@ class HierarchicalScheduler:
             except (ValueError, TypeError):
                 lec, lab = 0, 0
                 
-            if "NSTP" in code:
+            cat_key = self.classify(code)
+            if cat_key == "NSTP":
                 phase = SchedulingPhase.NSTP
-            elif code.startswith("GEC") or code.startswith("MAT"):
+            elif cat_key == "GEC":
                 phase = SchedulingPhase.GEC_MAT
-            elif "PE" in code or "PATHFIT" in code:
+            elif cat_key == "PE":
                 phase = SchedulingPhase.PE
             else:
                 phase = major_phases.get(yr, SchedulingPhase.MAJORS_Y1)
@@ -338,10 +733,12 @@ class HierarchicalScheduler:
         # instead of being baked in as slot numbers that silently assumed a
         # 7am start. At the 7am-9pm default these reproduce today's hardcoded
         # [0,3,6,11,14,17,21,24] / [4,12,16] exactly.
-        self.gec_strict_offsets = self._clock_hours_to_offsets(
-            "GEC", [7.0, 8.5, 10.0, 12.5, 14.0, 15.5, 17.5, 19.0])
-        self.nstp_strict_offsets = self._clock_hours_to_offsets(
-            "NSTP", [9.0, 13.0, 15.0])
+        #
+        # The start times themselves now come from the scheduling policy
+        # (Settings -> Scheduling Policy); defaults are the values above.
+        self._compile_policy()
+        self.gec_strict_offsets = self._cat_rt["GEC"]["start_offsets"] or []
+        self.nstp_strict_offsets = self._cat_rt["NSTP"]["start_offsets"] or []
 
     def _clock_hours_to_offsets(self, label, clock_hours):
         """Convert fixed block-start clock hours into slot offsets for the
@@ -376,9 +773,55 @@ class HierarchicalScheduler:
             offsets.append(off)
         return offsets
 
-    def _analyze_phase_failure(self, phase, courses):
-        """Analyzes why a specific phase failed to generate and returns a diagnostic payload."""
+    def _data_fingerprint(self, extra=None):
+        """Hash of what a placement depends on, so a retry can tell the data changed under it.
+        `extra` is other programs' approved classes (coordinator runs): if one of them was approved
+        or withdrawn since, the earlier attempt may no longer fit."""
+        courses = sorted(json.dumps(c, sort_keys=True, default=str) for _, c in (self.all_courses or []))
+        rooms = {k: sorted(v) for k, v in (self.rooms or {}).items()}
+        booked = sorted("|".join(str(e.get(k)) for k in ("program", "year", "block", "courseCode", "day", "period", "room"))
+                        for e in (extra or []))
+        blob = json.dumps({"c": courses, "r": rooms, "d": list(self.days or []), "x": booked,
+                           "t": [getattr(self, "start_t", None), getattr(self, "end_t", None)]},
+                          sort_keys=True, default=str)
+        return hashlib.md5(blob.encode()).hexdigest()
+
+    def apply_policy_override(self, override):
+        """Use the saved placement rules plus this run's exceptions ({group: {setting: value}}) for this
+        run only. Nothing is saved. Returns None, or a readable message when the exceptions are invalid."""
+        pol, errors = check_policy_override(
+            override, self.days or [], self.start_t, self.end_t,
+            department=getattr(self, "department", "CCS"),
+        )
+        if errors:
+            return " ".join(errors)
+        self.policy = pol
+        self._compile_policy()
+        self._policy_override = copy.deepcopy(override)
+        return None
+
+    @staticmethod
+    def _sections_of(courses):
+        """{(program, year, block letter)} for every section of these courses."""
+        keys = set()
+        for c in courses:
+            try: yr = int(c.get("yearLevel") or 1)
+            except (TypeError, ValueError): yr = 1
+            try: n = max(1, int(c.get("blocks", 1)))
+            except (TypeError, ValueError): n = 1
+            for b in range(n):
+                keys.add((c.get("program") or "", yr, chr(ord("A") + b)))
+        return keys
+
+    def _analyze_phase_failure(self, phase, courses, order=None, placed=None):
+        """Analyzes why a specific phase failed to generate and returns a diagnostic payload.
+
+        `order` is the phase order this run used (list of SchedulingPhase). It
+        lets us offer "run this phase first" with a ready-made order. `placed` is every class
+        placed so far in this run (manual, carried over, and earlier phases); it is stored so a
+        retry can continue from here, and used to find which earlier phase is in the way."""
         phase_name = phase.name
+        phase_label = PHASE_LABELS.get(phase_name, phase_name)
         total_sections = sum(int(c.get('blocks', 1)) for c in courses)
         lec_rooms = len(self.rooms.get('lecture', []))
         lab_rooms = len(self.rooms.get('lab', []))
@@ -401,15 +844,36 @@ class HierarchicalScheduler:
                 "before changing room or time settings."
             )
 
+        from app.core.scheduling_policy import describe_category
+        cat_key = self._phase_category(phase)
+        cat_cfg = self.policy["categories"].get(cat_key, {})
+        policy_txt = describe_category(cat_cfg) if cat_cfg else ""
+
+        strict_on = []
+        if cat_cfg.get("mergeBlocks") and cat_cfg.get("strictMerge"):
+            strict_on.append("\u201cblocks must merge\u201d")
+        if cat_cfg.get("strictLunch"):
+            strict_on.append("\u201cnever overlap lunch\u201d")
+        if cat_key == "PE" and cat_cfg.get("edgeRule") == "only":
+            strict_on.append("\u201cstart or end of the day only\u201d")
+        if strict_on:
+            reasons.append(
+                f"Strict rules are on for this group ({' and '.join(strict_on)}). "
+                f"Strict rules are never relaxed, so they can make a schedule impossible.")
+            reasons.extend(getattr(self, "_strict_notes", [])[:5])
+            suggestions.insert(0, "Try turning the strict rules off in Settings -> Placement rules -> "
+                                  "Merging and lunch, then generate again. You can switch them back on afterwards.")
+
         if phase_name == "GEC_MAT":
-            reasons.append(f"GEC/MAT courses require strict Mon-Thu paired time slots across {total_sections} section block(s).")
+            reasons.append(f"GEC/MAT courses must follow the configured policy ({policy_txt}) across {total_sections} section block(s).")
             if lec_rooms <= 2:
                 suggestions.append(f"You currently have only {lec_rooms} lecture room(s) assigned. Add at least 2-3 more lecture rooms.")
             suggestions.append("Check if GEC/MAT courses have duplicate block entries or tight time settings.")
+            suggestions.append("Loosen the GEC & MAT rule in Settings -> Scheduling Policy (more days / pairs, fewer fixed start times).")
 
         elif phase_name == "NSTP":
-            reasons.append("NSTP courses are restricted strictly to Friday and Saturday time slots.")
-            suggestions.append("Add more lecture rooms or ensure Friday/Saturday hours are not blocked.")
+            reasons.append(f"NSTP courses are restricted by the configured policy ({policy_txt}).")
+            suggestions.append("Add more lecture rooms, or allow more days / start times for NSTP in Settings -> Scheduling Policy.")
 
         elif "MAJORS" in phase_name:
             reasons.append(f"{phase_name} has {total_sections} major section(s) competing for limited specialized rooms.")
@@ -417,22 +881,217 @@ class HierarchicalScheduler:
                 suggestions.append("No lab rooms are selected. Select dedicated lab rooms for major courses.")
             else:
                 suggestions.append("Select additional lecture/lab rooms to resolve section scheduling collisions.")
+            if not cat_cfg.get("allowRelaxation", True):
+                suggestions.append("Turn on 'Allow relaxation' for Major courses in Settings -> Scheduling Policy.")
 
         else:
             reasons.append(f"Could not find valid non-overlapping time slots for {len(courses)} courses in {phase_name}.")
             suggestions.append("Increase operating hours in Settings or add more available rooms.")
 
-        return {
-            "status": "failed",
-            "failed_phase": phase_name,
-            "solver_status": solver_status_name(last_status) if last_status is not None else None,
-            "timed_out": timed_out,
-            "course_count": len(courses),
-            "section_count": total_sections,
-            "reasons": reasons,
-            "suggestions": suggestions,
-            "solve_stats": [s for s in self.solve_stats if s["phase"] == phase_name],
-        }
+        if self._locked_events:
+            suggestions.append(
+                f"{len(self._locked_events)} manually placed session(s) are locked in place and may be "
+                f"blocking the remaining classes - try moving or skipping some manual placements.")
+
+        # ── Structured fixes: what the modal offers as buttons ───────────────
+        cat_label = cat_cfg.get("label") or cat_key
+        fixes = []
+
+        # Strict rules are hard limits that are never relaxed.
+        strict_patch, strict_names = {}, []
+        if cat_cfg.get("mergeBlocks") and cat_cfg.get("strictMerge"):
+            strict_patch["strictMerge"] = False
+            strict_names.append("blocks must merge")
+        if cat_cfg.get("strictLunch"):
+            strict_patch["strictLunch"] = False
+            strict_names.append("never overlap lunch")
+        if cat_key == "PE" and cat_cfg.get("edgeRule") == "only":
+            strict_patch["edgeRule"] = "prefer"
+            strict_names.append("start or end of the day only")
+        strict_fix = None
+        if strict_patch:
+            quoted = " and ".join("\u201c" + n + "\u201d" for n in strict_names)
+            strict_fix = _fix(
+                "relax_strict", "policy_patch",
+                f"Turn off the strict rules for {cat_label}",
+                f"Stops treating {quoted} as hard limits for "
+                f"{cat_label} courses. The solver still tries to follow them where it can. "
+                f"You can switch them back on in Settings afterwards.",
+                risk="setting", category=cat_key, patch=strict_patch)
+
+        # Phase order: each phase only gets the room time earlier phases left.
+        order_fix = None
+        if order:
+            names = [p.name for p in order]
+            if phase_name in names and names.index(phase_name) > 0:
+                pos = names.index(phase_name) + 1
+                order_fix = _fix(
+                    "run_first", "reorder_phase",
+                    f"Run {phase_label} first",
+                    f"Phases are solved one after another, and each one only gets the room time the earlier "
+                    f"ones left over. {phase_label} runs {pos} of {len(names)} right now. Moving it to the "
+                    f"front gives it the whole timetable, but a phase that now runs later may need attention "
+                    f"instead.",
+                    risk="order", phase=phase_name,
+                    order=[phase_name] + [n for n in names if n != phase_name])
+
+        # Template relaxation (only does anything when the group uses templates).
+        relax_fix = None
+        if cat_cfg.get("mode") == "templates" and not cat_cfg.get("allowRelaxation"):
+            relax_fix = _fix(
+                "allow_relaxation", "policy_patch",
+                f"Let {cat_label} fall back to looser day patterns",
+                f"When the mirrored day templates don't fit, the solver may use a looser pattern for "
+                f"{cat_label} instead of failing. Anything it relaxes is listed in the schedule's "
+                f"compliance report.",
+                risk="setting", category=cat_key, patch={"allowRelaxation": True})
+
+        # ── Progress so far: keep it, and find which earlier phase is in the way ──
+        solved_phases = []
+        for e in (placed or []):
+            ph = e.get("_phase")
+            if ph and ph not in [s["phase"] for s in solved_phases]:
+                solved_phases.append({"phase": ph, "label": PHASE_LABELS.get(ph, ph), "events": 0})
+        for e in (placed or []):
+            for s in solved_phases:
+                if s["phase"] == e.get("_phase"):
+                    s["events"] += 1
+        resumable = bool(self.process_id and solved_phases)
+        if self.process_id and placed is not None:
+            _store_partial(self.process_id, {
+                "semester": self.semester_filter,
+                "order": [p.name for p in order] if order else None,
+                "failed_phase": phase_name,
+                "events": copy.deepcopy(placed),
+                "fingerprint": self._fingerprint0,
+                "owner": self._owner,
+                "department": effective_dept(getattr(self, "department", "CCS")),
+            })
+
+        free_fixes = []
+        if resumable:
+            sec = self._sections_of(courses)
+            stats = {}
+            for e in placed:
+                ph = e.get("_phase")
+                if not ph:
+                    continue
+                d = stats.setdefault(ph, {"events": 0, "hit": 0, "secs": set()})
+                d["events"] += 1
+                k = (e.get("program") or "", e.get("year"), e.get("block"))
+                if k in sec:
+                    d["hit"] += 1
+                    d["secs"].add(k)
+            ranked = sorted(stats.items(), key=lambda kv: (len(kv[1]["secs"]), kv[1]["hit"], kv[1]["events"]), reverse=True)
+            overlapping = [kv for kv in ranked if kv[1]["secs"]][:2]
+            for ph, d in (overlapping or ranked[:1]):
+                lab = PHASE_LABELS.get(ph, ph)
+                if d["secs"]:
+                    why = (f"{lab} already holds time for {len(d['secs'])} of the {len(sec)} sections in this phase "
+                           f"({d['hit']} classes).")
+                else:
+                    why = f"{lab} uses the most room time of what's placed so far ({d['events']} classes)."
+                free_fixes.append(_fix(
+                    f"free_{ph}", "free_phases", f"Move {lab} to make room",
+                    f"{why} The solver places {phase_label} first, then fits {lab} back in around it. "
+                    f"Everything else stays where it is. These classes aren't saved yet, so nothing you've "
+                    f"reviewed is lost.",
+                    risk="move", resumable=True, free_phases=[ph], phase=phase_name))
+
+        for f in (strict_fix, relax_fix):
+            if f and resumable:
+                f["params"]["resumable"] = True
+
+        # A timeout points at order/time first; a proof of impossibility at the rules first.
+        # Freeing an earlier phase keeps progress, so it comes before a full reorder.
+        primary = ([order_fix, strict_fix, relax_fix, *free_fixes] if timed_out
+                   else [strict_fix, relax_fix, *free_fixes, order_fix])
+        fixes.extend(f for f in primary if f)
+
+        if self._locked_events:
+            n = len(self._locked_events)
+            fixes.append(_fix(
+                "ignore_locked", "retry_without_locked",
+                f"Try again without the {n} manual placement{'s' if n != 1 else ''}",
+                "Runs the solver once ignoring your manually placed sessions. Your manual plan stays saved, "
+                "so nothing is lost. Useful for checking whether a pinned session is the blocker.",
+                count=n))
+
+        placed_n = sum(s["events"] for s in solved_phases)
+        fixes.append(_fix(
+            "place_by_hand", "open_manual",
+            f"Place {phase_label} by hand",
+            (f"Opens manual placement with the {placed_n} class{'es' if placed_n != 1 else ''} already placed "
+             f"kept in place and hidden from the list. You place only what's left, then the solver fills "
+             f"in the rest.") if resumable else
+            "Open manual placement, pin the sessions the solver can't fit, and let it fill in everything "
+            "around them.",
+            phase=phase_name, resumable=resumable))
+
+        # Coordinator runs: how much of the selected room time other programs' approved schedules already hold.
+        notes, crowded = [], None
+        pb = self._prebooked
+        if pb and pb.get("programs"):
+            top = sorted(pb["programs"].items(), key=lambda kv: -kv[1])
+            names = ", ".join(str(p) for p, _ in top[:4])
+            pct = {rt: round(100 * used / cap) for rt, (used, cap) in pb["share"].items() if cap}
+            if pct:
+                crowded = max(pct.values()) >= 50
+                notes.append({
+                    "tone": "info", "title": "Approved schedules from other programs are in the way",
+                    "text": (f"{names} already have approved schedules. Those classes are fixed and use "
+                             + " and ".join(f"{v}% of the {k} room time you selected" for k, v in pct.items())
+                             + ". Nothing you do here can move them.")})
+
+        if not timed_out:
+            start_t, end_t = getattr(self, "start_t", None), getattr(self, "end_t", None)
+            if lec_rooms <= 2 or (cat_key == "MAJORS" and lab_rooms == 0) or crowded:
+                if cat_key == "MAJORS" and lab_rooms == 0:
+                    kind_word, have = "lab", lab_rooms
+                else:
+                    kind_word, have = "lecture", lec_rooms
+                if crowded and not (cat_key == "MAJORS" and lab_rooms == 0):
+                    fixes.append(_fix(
+                        "add_rooms", "goto", "Select more rooms",
+                        f"Approved schedules already hold most of the rooms you selected. More rooms gives "
+                        f"{phase_label} somewhere to go.",
+                        target="rooms"))
+                else:
+                    fixes.append(_fix(
+                        "add_rooms", "goto", f"Add {kind_word} rooms",
+                        f"{have} {kind_word} room{'s' if have != 1 else ''} configured. "
+                        f"More rooms means fewer clashes between sections.",
+                        target="rooms"))
+            if start_t is not None and end_t is not None and (end_t - start_t) < 14:
+                fixes.append(_fix(
+                    "widen_hours", "goto", "Widen the school day",
+                    f"Classes can only run {_fmt_clock(start_t)} to {_fmt_clock(end_t)}. More hours adds "
+                    f"slots for every phase.",
+                    target="hours"))
+            if policy_txt:
+                fixes.append(_fix(
+                    "loosen_rule", "goto", f"Loosen the {cat_label} placement rule",
+                    f"Right now: {policy_txt.rstrip('. ')}. More allowed days or start times gives the solver more room.",
+                    target="policy"))
+
+        if timed_out:
+            title = f"{phase_label} ran out of solver time"
+        else:
+            title = f"{phase_label} can't be placed with the current rules"
+
+        return _failure_payload(
+            "timeout" if timed_out else "infeasible", title, reasons, suggestions, fixes,
+            failed_phase=phase_name,
+            phase_label=phase_label,
+            solver_status=solver_status_name(last_status) if last_status is not None else None,
+            timed_out=timed_out,
+            course_count=len(courses),
+            section_count=total_sections,
+            locked_count=len(self._locked_events),
+            solve_stats=[s for s in self.solve_stats if s["phase"] == phase_name],
+            partial={"resumable": resumable, "process_id": self.process_id, "solved": solved_phases},
+            notes=notes,
+        )
             
     def solve(self):
         self.update_progress(52)
@@ -441,7 +1100,9 @@ class HierarchicalScheduler:
         for phase, course in self.all_courses:
             phases[phase].append(course)
             
-        combined_schedule = []
+        # Manually placed (locked) sessions are already final; the solver
+        # only fills in around them.
+        combined_schedule = list(self._locked_events) + list(self._resumed_events)
         if self.phase_order:
             try:
                 sorted_phases = validate_phase_order(self.phase_order)
@@ -459,9 +1120,25 @@ class HierarchicalScheduler:
 
             p_courses = phases[phase]
             if not p_courses: continue
+
+            friendly = self.PHASE_LABELS.get(phase.name, phase.name)
+            base_prog = 15 + int(((i - 1) / total_p) * 75)
+            end_prog = 15 + int((i / total_p) * 75)
+
+            if phase.name in self._skip_phases:
+                # Placed in the earlier attempt and kept: its classes are already fixed.
+                logger.info("Phase %s kept from the earlier attempt - skipping", phase.name)
+                self.update_phase(i, total_p, friendly, detail="Kept from previous attempt", phase_key=phase.name)
+                self.update_progress(end_prog)
+                continue
             
             logger.info(f"Starting Phase {phase.name}: {len(p_courses)} courses")
-            self.update_phase(i, total_p, phase.name)
+            self.update_progress(min(end_prog - 1, base_prog + 2))
+            self.update_phase(
+                i, total_p, friendly,
+                detail=f"Solving {len(p_courses)} course{'s' if len(p_courses) != 1 else ''}…",
+                phase_key=phase.name,
+            )
             
             # Dynamic timeouts based on phase complexity.
             # Course count alone under-budgets phases whose courses carry many
@@ -485,19 +1162,126 @@ class HierarchicalScheduler:
             # hit-rate logged after each PE solve. [Plan B]
             if phase == SchedulingPhase.PE: base_timeout += 90
             if phase == SchedulingPhase.MAJORS_Y3: base_timeout += 90
-            if ENABLE_MAJOR_TEMPLATES and phase.name.startswith("MAJORS"):
+            if ENABLE_MAJOR_TEMPLATES and self._cat_rt.get(
+                    self._phase_category(phase), {}).get("mode") == "templates":
                 base_timeout += 60
             logger.info("Phase %s budget: %ss (%d courses, %d requirements)",
                         phase.name, base_timeout, len(p_courses), req_count)
-            
-            p_sched = self.solve_phase_logic(p_courses, phase, base_timeout)
-            
+
+            if self.faculty_plan:
+                levels = self._phase_plan_levels(p_courses, base_timeout)
+                p_sched = None
+                solved_level = None
+                level_labels = {
+                    "all": f"Solving {len(p_courses)} courses using saved Load Plan…",
+                    "locked": f"Retrying {len(p_courses)} courses — keeping pinned assignments only…",
+                    "none": f"Retrying {len(p_courses)} courses — releasing Load Plan locks for this phase…",
+                }
+                for lvl_idx, (level, lvl_timeout) in enumerate(levels):
+                    if lvl_idx > 0:
+                        prev_level = levels[lvl_idx - 1][0]
+                        reasons, impact = self._explain_load_plan_conflict(p_courses, friendly, prev_level, level)
+                        decision = self._request_relaxation_approval(
+                            kind="load_plan",
+                            phase_name=friendly,
+                            phase_key=phase.name,
+                            title=f"Load Plan relaxation needed in {friendly}",
+                            summary=f"{friendly} couldn't fit with all planned assignments intact.",
+                            reasons=reasons,
+                            impact=impact,
+                        )
+                        if decision == "cancelled":
+                            return "cancelled"
+                        if decision != "allow":
+                            self._declined_relaxation = {
+                                "phase": friendly,
+                                "title": f"Stopped at {friendly} — Load Plan relaxation declined",
+                                "reasons": reasons,
+                            }
+                            break
+                    self._plan_level = level
+                    if lvl_idx == 0 and level == "none":
+                        detail_text = f"Solving {len(p_courses)} course{'s' if len(p_courses) != 1 else ''}…"
+                    else:
+                        detail_text = level_labels.get(level, f"Solving {len(p_courses)} courses…")
+                    self.update_phase(
+                        i, total_p, friendly,
+                        detail=detail_text,
+                        phase_key=phase.name,
+                    )
+                    if lvl_idx > 0:
+                        self.update_progress(min(end_prog - 1, base_prog + 2 + lvl_idx * 2))
+                    p_sched = self.solve_phase_logic(p_courses, phase, lvl_timeout)
+                    if p_sched == "cancelled":
+                        return "cancelled"
+                    if p_sched is not None:
+                        solved_level = level
+                        break
+                    if self._declined_relaxation:
+                        break
+                    logger.warning(
+                        "Phase %s could not solve at plan level '%s'; falling back",
+                        phase.name, level,
+                    )
+                self._plan_level = "all"
+                if solved_level is not None:
+                    self.phase_plan_levels[phase.name] = solved_level
+                    if solved_level != levels[0][0]:
+                        self._record_phase_releases(p_courses, solved_level)
+            else:
+                p_sched = self.solve_phase_logic(p_courses, phase, base_timeout)
+                if p_sched == "cancelled":
+                    return "cancelled"
+
             if p_sched is None:
                 logger.error(f"Failed Phase {phase.name}")
-                return self._analyze_phase_failure(phase, p_courses)
-                
+                if self._declined_relaxation:
+                    decl = self._declined_relaxation
+                    return _failure_payload(
+                        phase.name,
+                        decl["title"],
+                        decl["reasons"],
+                        [
+                            "Open Load Plan to adjust the conflicting faculty assignments, or run again and allow relaxation for this phase.",
+                        ],
+                        fixes=[
+                            _fix(
+                                "retry",
+                                "retry",
+                                "Try again",
+                                "Re-run generation after adjusting your Load Plan or settings.",
+                                recommended=True,
+                            )
+                        ],
+                    )
+                if self.faculty_plan and self.strict_load_plan:
+                    return _failure_payload(
+                        phase.name,
+                        f"Strict Load Plan stopped at {friendly}",
+                        [
+                            f"Could not place all {len(p_courses)} course(s) in {friendly} while strictly honoring every planned faculty assignment.",
+                            "No planned assignments were overridden and your saved Load Plan was not modified.",
+                        ],
+                        [
+                            "Open Load Plan and redistribute sections from heavily loaded or overlapping faculty in this phase.",
+                            "Or turn off Strict mode to allow the solver to automatically reassign only the conflicting sections.",
+                        ],
+                        fixes=[
+                            _fix(
+                                "retry",
+                                "retry",
+                                "Adjust Load Plan or disable Strict mode",
+                                "Rebalance the conflicting sections in Open Load Plan, or uncheck Strict mode and regenerate.",
+                                recommended=True,
+                            )
+                        ],
+                    )
+                return self._analyze_phase_failure(phase, p_courses, sorted_phases, combined_schedule)
+
+            for _e in p_sched:
+                _e["_phase"] = phase.name      # lets a retry keep or re-solve this phase; stripped at the end
             combined_schedule.extend(p_sched)
-            self.update_progress(50 + int((i / total_p) * 45))
+            self.update_progress(end_prog)
             
         # NOTE: Internal tracking keys (_start_slot, _duration, _room_type,
         # _room_idx) are intentionally kept here so that FacultyAssigner can
@@ -513,22 +1297,41 @@ class HierarchicalScheduler:
         (UNKNOWN) jumps straight to the legacy formulation, which is known to
         be solvable. Anything relaxed is logged, never silently swapped.
         """
-        is_major = phase.name.startswith("MAJORS")
-        max_tier = (MAJOR_TEMPLATE_TIERS - 1) if (is_major and ENABLE_MAJOR_TEMPLATES) else 0
+        cat = self._cat_rt.get(self._phase_category(phase), {})
+        uses_templates = (ENABLE_MAJOR_TEMPLATES and cat.get("mode") == "templates"
+                          and bool(cat.get("templates")))
+        max_tier = (MAJOR_TEMPLATE_TIERS - 1) if (uses_templates and cat.get("relax")) else 0
 
         tier = 0
+        friendly = self.PHASE_LABELS.get(phase.name, phase.name)
         while tier <= max_tier:
             snapshot = (self.practicum_load_early_week, self.practicum_load_late_week)
             self._relax_tier = tier
+            if tier > 0 and self.process_id:
+                cur_phase = phase_state.get(self.process_id, {})
+                tier_msg = (
+                    "Relaxing to Tier 1 (allowing full-day single-block placement)…"
+                    if tier == 1
+                    else "Relaxing to Tier 2 (dropping strict mirrored-day templates)…"
+                )
+                self.update_phase(
+                    cur_phase.get("phase", 0),
+                    cur_phase.get("totalPhases", 7),
+                    friendly,
+                    detail=tier_msg,
+                    phase_key=phase.name,
+                )
 
             sched, status = self._build_and_solve(phase_courses, phase, timeout, tier)
             if sched is not None:
                 if tier > 0:
-                    logger.warning(
-                        "Phase %s solved at RELAXED tier %d — %s",
-                        phase.name, tier,
-                        "full-day placement allowed on any day" if tier == 1
-                        else "mirrored-day pattern dropped, legacy placement used")
+                    reason_msg = (
+                        "Allowed full-day single-block placement on any active day (Tier 1 relaxation)"
+                        if tier == 1
+                        else "Dropped strict mirrored-day templates and used flexible placement (Tier 2 relaxation)"
+                    )
+                    logger.warning("Phase %s solved at RELAXED tier %d — %s", phase.name, tier, reason_msg)
+                    self.relaxed_phases.append({"phase": phase.name, "tier": tier, "reason": reason_msg})
                 self._relax_tier = 0
                 return sched
 
@@ -537,6 +1340,37 @@ class HierarchicalScheduler:
 
             if tier == max_tier:
                 break
+            next_tier = 2 if (status == cp_model.UNKNOWN and max_tier >= 2) else (tier + 1)
+            if self.faculty_plan:
+                why_text = (
+                    f"{friendly} hit the {timeout}s time budget under strict mirrored-day templates (Tier {tier})."
+                    if status == cp_model.UNKNOWN
+                    else f"{friendly} is infeasible under strict mirrored-day templates (Tier {tier}) with the current rooms and planned loads."
+                )
+                impact_text = (
+                    f"Tier 1 allows full-day single-block placement on any active day in {friendly} while keeping your Load Plan intact."
+                    if next_tier == 1
+                    else f"Tier 2 drops strict mirrored-day templates in {friendly} and uses flexible placement while keeping your Load Plan intact."
+                )
+                decision = self._request_relaxation_approval(
+                    kind="template_tier",
+                    phase_name=friendly,
+                    phase_key=phase.name,
+                    title=f"Template relaxation needed in {friendly}",
+                    summary=f"{friendly} needs flexible day templates (Tier {next_tier}) to fit your Load Plan.",
+                    reasons=[why_text],
+                    impact=impact_text,
+                )
+                if decision == "cancelled":
+                    self._relax_tier = 0
+                    return "cancelled"
+                if decision != "allow":
+                    self._declined_relaxation = {
+                        "phase": friendly,
+                        "title": f"Stopped at {friendly} — Template relaxation declined",
+                        "reasons": [why_text],
+                    }
+                    break
             if status == cp_model.UNKNOWN and max_tier >= 2:
                 logger.warning(
                     "Phase %s hit the %ss budget at tier %d — falling back to legacy placement",
@@ -565,6 +1399,9 @@ class HierarchicalScheduler:
         # only consulted (below) when phase == PE. [Plan B]
         self._pe_objective_terms = []
         self._pe_objective_expr_terms = []
+        self._soft_terms = []
+        self._soft_stats = []
+        self._strict_notes = []
         
         self._add_room_blockages(model, room_intervals)
 
@@ -579,6 +1416,7 @@ class HierarchicalScheduler:
         # Apply Global Non-Overlap Constraints
         for ints in section_intervals.values(): model.AddNoOverlap(ints)
         for ints in room_intervals.values(): model.AddNoOverlap(ints)
+        self._add_faculty_constraints(model, phase_sessions, soft_terms=self._soft_terms)
         
         self.add_room_consistency(model, phase_sessions)
         self._add_block_symmetry_breaking(model, phase_sessions)
@@ -586,8 +1424,21 @@ class HierarchicalScheduler:
         # PE is the one phase with an objective instead of pure feasibility —
         # steer toward weekend / day-edge / NSTP-adjacent placements without
         # making any of them a hard requirement. [Plan B]
-        if phase == SchedulingPhase.PE and self._pe_objective_expr_terms:
-            model.Maximize(sum(self._pe_objective_expr_terms))
+        # Policy-driven soft preferences (spread across days). Time-of-day
+        # terms were already added per requirement while the sessions were built.
+        self._add_spread_terms(model, phase_sessions, self._phase_category(phase))
+
+        objective_terms = []
+        if phase == SchedulingPhase.PE:
+            objective_terms.extend(self._pe_objective_expr_terms)
+        objective_terms.extend(self._soft_terms)
+        # PE already solves with an objective in one stage. Other phases only get
+        # their soft terms AFTER a valid schedule exists (see below).
+        two_stage = bool(self._soft_terms) and phase != SchedulingPhase.PE
+        if objective_terms and not two_stage:
+            model.Maximize(sum(objective_terms))
+        if self._soft_terms and not two_stage:
+            solver.parameters.relative_gap_limit = SOFT_GAP_LIMIT
         
         solver.parameters.max_time_in_seconds = float(timeout)
         
@@ -598,7 +1449,20 @@ class HierarchicalScheduler:
         solver.parameters.num_search_workers = min(available_cores, 4)
         
         status = solver.Solve(model)
+        if two_stage and status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            solver, status = self._improve_with_soft_objective(
+                model, solver, status, objective_terms, timeout, solver.parameters.num_search_workers)
         self._log_solve_stats(phase, tier, model, solver, status)
+
+        if self._soft_stats and status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            tod = [lit for kind, lit in self._soft_stats if kind == "time"]
+            if tod:
+                logger.info("Phase %s time-of-day preference: %d/%d placed in the preferred window",
+                            phase.name, sum(1 for lit in tod if solver.Value(lit)), len(tod))
+            for kind, var in self._soft_stats:
+                if kind == "spread":
+                    logger.info("Phase %s busiest day carries %d slots (spread across days)",
+                                phase.name, solver.Value(var))
 
         if (phase == SchedulingPhase.PE and self._pe_objective_terms
                 and status in (cp_model.OPTIMAL, cp_model.FEASIBLE)):
@@ -687,6 +1551,7 @@ class HierarchicalScheduler:
             model.AddNoOverlap(ints)
         for ints in room_intervals.values():
             model.AddNoOverlap(ints)
+        self._add_faculty_constraints(model, sessions)
         self.add_room_consistency(model, sessions)
         if hook is not None:
             hook(model, sessions)
@@ -705,29 +1570,41 @@ class HierarchicalScheduler:
         
         yr = int(course.get('yearLevel', 1))
         is_y3_lab = (yr == 3 and sess_type == 'lab')
+        code = course.get("courseCode", "")
+        if not is_practicum:
+            rt = (self.cat_rt(code) if (sess_type == "lecture" or is_gec or is_nstp or is_pe)
+                  else self._cat_rt.get("MAJORS", self.cat_rt(code)))
+        else:
+            rt = {}
+
+        allowed_days = rt.get("allowed_days")
+        fixed_offsets = rt.get("start_offsets")
 
         for day_idx in range(len(self.days)):
             base = day_idx * self.slots_per_day
             
-            if is_nstp and day_idx not in [4, 5]: continue 
-            if is_gec and day_idx not in [0, 1, 2, 3]: continue 
-            
-            if is_practicum and practicum_window is not None:
-                if practicum_window == 0 and day_idx > 2: continue
-                if practicum_window == 1 and day_idx < 3: continue
-
-            if is_gec:
-                allowed_offsets = self.gec_strict_offsets
-            elif is_nstp:
-                allowed_offsets = self.nstp_strict_offsets
+            if is_practicum:
+                if practicum_window is not None:
+                    if practicum_window == 0 and day_idx > 2: continue
+                    if practicum_window == 1 and day_idx < 3: continue
             else:
-                # PE now shares this same open domain with majors -- any
-                # offset that fits the day and doesn't collide with existing
-                # occupancy. Which of those candidates are actually GOOD for
-                # PE (a weekend day, the edge of the section's day, next to
-                # an NSTP slot) is scored as a soft preference in the PE
-                # phase's objective instead of filtered here. [Plan B]
+                if allowed_days is not None and day_idx not in allowed_days:
+                    continue
+
+            if not is_practicum and fixed_offsets is not None:
+                allowed_offsets = fixed_offsets
+            else:
+                # Open domain -- any offset that fits the day and doesn't
+                # collide with existing occupancy. For PE, weekend / day-edge /
+                # NSTP-adjacent preferences are scored softly in the PE phase
+                # objective rather than hard-filtered here. [Plan B]
                 allowed_offsets = range(0, self.slots_per_day - duration_slots + 1)
+
+            # "Only mornings / only afternoons" (Settings -> time of day, set
+            # to Only): a hard filter on when a class may START.
+            if not is_practicum and rt.get("time_strict") and rt.get("time_window"):
+                tw_lo, tw_hi = rt["time_window"]
+                allowed_offsets = [o for o in allowed_offsets if tw_lo <= o < tw_hi]
 
 
             for offset in allowed_offsets:
@@ -744,6 +1621,11 @@ class HierarchicalScheduler:
                         has_lunch_conflict = True
                         break
                 
+                # Strict lunch (Settings -> Placement rules): a class may never touch the
+                # 11:30-12:30 break. Left off, lunch is only a preference.
+                if has_lunch_conflict and rt.get("strict_lunch"):
+                    continue
+
                 is_preferred_day = True
                 if is_y3_lab and day_idx > 3: 
                     is_preferred_day = False
@@ -755,8 +1637,140 @@ class HierarchicalScheduler:
         
         return primary_domain + secondary_domain
 
+    # ── Soft preferences from the placement policy ──────────────────────────
+
+    def _note_strict_merge(self, code, blk, blk_next):
+        """A group set to 'blocks must merge' could not put two blocks in one shared
+        time and room. Normally we would quietly schedule them separately; strict
+        mode refuses, and says why."""
+        msg = f"{code}: blocks {blk} and {blk_next} could not share one time and room"
+        logger.warning("Strict merge: %s", msg)
+        if msg not in self._strict_notes:
+            self._strict_notes.append(msg)
+
+    def _improve_with_soft_objective(self, model, first_solver, first_status,
+                                     objective_terms, timeout, workers):
+        """Stage 2: starting from the valid schedule `first_solver` found, try to
+        raise the soft score (preferred time of day, evenly spread days) within a
+        short budget. Returns the (solver, status) to extract from: the improved
+        one, or the original if stage 2 finds nothing usable."""
+        try:
+            for i in range(len(model.Proto().variables)):
+                v = model.GetIntVarFromProtoIndex(i)
+                model.AddHint(v, first_solver.Value(v))
+            model.Maximize(sum(objective_terms))
+            s2 = cp_model.CpSolver()
+            s2.parameters.max_time_in_seconds = float(min(SOFT_IMPROVE_SECONDS, timeout))
+            s2.parameters.num_search_workers = workers
+            s2.parameters.relative_gap_limit = SOFT_GAP_LIMIT
+            st2 = s2.Solve(model)
+            if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                return s2, st2
+            logger.info("Soft-preference pass found nothing better; keeping the first valid schedule")
+        except Exception as e:  # noqa: BLE001 - preferences must never break a solve
+            logger.warning("Soft-preference pass skipped (%s); keeping the first valid schedule", e)
+        return first_solver, first_status
+
+    def _add_time_pref_lit(self, model, off_var, tag, rt):
+        """Reward `off_var` (a class's intra-day START offset) landing inside the
+        category's preferred time-of-day window. No-op unless the category has a
+        *soft* window (strict windows are hard filters in the domains)."""
+        tw = rt.get("time_window") if rt else None
+        if not tw or rt.get("time_strict"):
+            return
+        lo, hi = tw
+        if hi <= lo:
+            return
+        lit = model.NewBoolVar(f"tod_{tag}")
+        # Built explicitly (not via Domain.complement()) so it works across
+        # OR-Tools versions, which spell that method differently.
+        spd = self.slots_per_day
+        inside = cp_model.Domain.FromIntervals([[lo, hi - 1]])
+        outside_iv = [[a, b] for a, b in ((0, lo - 1), (hi, spd - 1)) if a <= b]
+        model.AddLinearExpressionInDomain(off_var, inside).OnlyEnforceIf(lit)
+        if outside_iv:
+            model.AddLinearExpressionInDomain(
+                off_var, cp_model.Domain.FromIntervals(outside_iv)).OnlyEnforceIf(lit.Not())
+        else:
+            model.Add(lit == 1)
+        self._soft_terms.append(W_TIME_PREF * lit)
+        self._soft_stats.append(("time", lit))
+
+    def _add_time_pref_term(self, model, s_var, d_var, sid, rt):
+        """Flexible-mode sessions have a global start `s` and a day `d`; derive the
+        intra-day offset and reward it landing in the preferred window."""
+        tw = rt.get("time_window") if rt else None
+        if not tw or rt.get("time_strict") or tw[1] <= tw[0]:
+            return
+        off = model.NewIntVar(0, self.slots_per_day - 1, f"toff_{sid}")
+        model.Add(off == s_var - d_var * self.slots_per_day)
+        self._add_time_pref_lit(model, off, f"s{sid}", rt)
+
+    def _add_spread_terms(self, model, sessions, cat_key):
+        """Balance a category's classes across its days.
+
+        Without this the phase has no objective, so CP-SAT is free to stack every
+        section on the first days of the week (Mon/Tue). Here we minimise the load
+        of the busiest day: for each day, the total slots of sessions placed on it.
+        """
+        rt = self._cat_rt.get(cat_key) or {}
+        if not rt.get("spread") or len(self.days) < 2:
+            return
+        if rt.get("mode") == "templates" and rt.get("templates"):
+            day_set = {d for days, _m in rt["templates"].values() for d in days}
+        else:
+            day_set = set(rt.get("allowed_days") or range(len(self.days)))
+        day_set = sorted(d for d in day_set if d < len(self.days))
+        if len(day_set) < 2:
+            return
+
+        seen = set()
+        loads = {d: [] for d in day_set}
+        total = 0
+        for sess in sessions:
+            dv = sess.get("day")
+            if dv is None or id(dv) in seen:      # merged A+B sessions share one day var
+                continue
+            seen.add(id(dv))
+            dur = int(sess.get("duration") or 0)
+            total += dur
+            for dd in day_set:
+                b = model.NewBoolVar(f"sp_{len(seen)}_{dd}")
+                model.Add(dv == dd).OnlyEnforceIf(b)
+                model.Add(dv != dd).OnlyEnforceIf(b.Not())
+                loads[dd].append(dur * b)
+        if total == 0:
+            return
+        peak = model.NewIntVar(0, total, f"spread_peak_{cat_key}")
+        for dd, terms in loads.items():
+            if terms:
+                model.Add(peak >= sum(terms))
+        self._soft_terms.append(-W_SPREAD * peak)
+        self._soft_stats.append(("spread", peak))
+
+    def _pe_edge_domain(self, domain, occupied_slots, duration_slots):
+        """Keep only the starts at the edge of this section's day: right before its first class,
+        right after its last, or the first slot of a day with nothing booked. This is the same
+        test _add_pe_preference_terms scores; PE's "start or end of the day only" rule uses it
+        as a hard filter."""
+        spd = self.slots_per_day
+        by_day = defaultdict(list)
+        for g in sorted(occupied_slots):
+            by_day[g // spd].append(g % spd)
+        keep = []
+        for v in domain:
+            d, off = divmod(v, spd)
+            occ = by_day.get(d)
+            if not occ:
+                ok = off == 0
+            else:
+                ok = off == occ[0] - duration_slots or off == occ[-1] + 1
+            if ok:
+                keep.append(v)
+        return keep
+
     def _add_pe_preference_terms(self, model, s_var, sid, duration_slots,
-                                  final_domain, occupied_slots, nstp_slots):
+                                  final_domain, occupied_slots, nstp_slots, edge_rule="prefer"):
         """Build 3 reified booleans for one PE session's start var — is it a
         weekend day, is it at the edge of the section's day, is it adjacent
         to this section's NSTP slot — and register their weighted sum for
@@ -776,7 +1790,7 @@ class HierarchicalScheduler:
         for day_idx, day_candidates in by_day.items():
             base = day_idx * spd
 
-            if day_idx in (4, 5):  # Fri, Sat
+            if day_idx in self._weekend_idx:  # Fri, Sat (or configured weekend days)
                 weekend_vals.extend(day_candidates)
 
             day_occ_local = sorted(s - base for s in occupied_slots if base <= s < base + spd)
@@ -823,7 +1837,7 @@ class HierarchicalScheduler:
         })
         self._pe_objective_expr_terms.append(
             PE_WEIGHT_WEEKEND * lit_weekend
-            + PE_WEIGHT_EDGE * lit_edge
+            + (0 if edge_rule == "any" else PE_WEIGHT_EDGE) * lit_edge
             + PE_WEIGHT_NSTP_ADJACENT * lit_nstp
         )
 
@@ -869,17 +1883,13 @@ class HierarchicalScheduler:
 
     def create_course_sessions(self, model, course, section_intervals, room_intervals):
         code = course["courseCode"]
-        title = course['title'].upper()
-        
-        is_practicum = "PRACTICUM" in title or "422" in code or "131" in code
-        if is_practicum:
+        lec_h, lab_h, total_h, is_multi_day = course_contact_hours(course, self.policy)
+        is_online = course_is_online(course)
+        if is_multi_day:
             return self.create_practicum_sessions(model, course, section_intervals, room_intervals)
 
-        try:
-            lec_u = float(course.get("unitsLecture", 0))
-            lab_u = float(course.get("unitsLab", 0))
-        except (ValueError, TypeError): 
-            lec_u, lab_u = 0, 0
+        lec_slots_total = int(round(lec_h / self.inc_hr)) if lec_h > 0 else 0
+        lab_slots_total = int(round(lab_h / self.inc_hr)) if lab_h > 0 else 0
         
         num_blocks = int(course.get("blocks", 1))
         block_letters = [chr(ord('A') + b) for b in range(num_blocks)]
@@ -889,52 +1899,101 @@ class HierarchicalScheduler:
             num_blocks = len(block_letters)
         all_sess = []
         
-        is_nstp = "NSTP" in code
-        is_gec = code.startswith("GEC") or code.startswith("MAT")
-        is_pe = "PE" in code or "PATHFIT" in code
+        cat_key = self.classify(code)
+        rt = self.cat_rt(code)
+        is_nstp = (cat_key == "NSTP")
+        is_gec = (cat_key == "GEC")
+        is_pe = (cat_key == "PE")
         yr = int(course.get('yearLevel', 1))
 
-        # Practicum already returned above, so anything left that is not
-        # NSTP/GEC/PE is a MAJORS_Y1..Y4 course.
         tier = getattr(self, '_relax_tier', 0)
         use_templates = (
             ENABLE_MAJOR_TEMPLATES
             and tier < 2
-            and not (is_nstp or is_gec or is_pe)
+            and rt.get("mode") == "templates"
+            and bool(rt.get("templates"))
         )
+        should_merge = bool(rt.get("merge"))
+        strict_merge = should_merge and bool(rt.get("strict_merge"))
 
         if use_templates:
-            for blk in block_letters:
-                if lec_u > 0:
+            # Lectures in template mode (supports optional block merging)
+            if lec_slots_total > 0:
+                lec_slots = lec_slots_total
+                processed_indices = set()
+                for i in range(num_blocks):
+                    if i in processed_indices:
+                        continue
+                    blk = block_letters[i]
+                    if (code, blk, 'lecture') in self._locked_reqs:
+                        processed_indices.add(i)
+                        continue
+                    if should_merge and (i + 1) < num_blocks:
+                        blk_next = block_letters[i + 1]
+                        if (code, blk_next, 'lecture') not in self._locked_reqs:
+                            p1 = self._planned_faculty(course["program"], code, blk)
+                            p2 = self._planned_faculty(course["program"], code, blk_next)
+                            if p1 and p2 and p1 != p2:
+                                if strict_merge:
+                                    logger.warning(
+                                        "Strict merge skipped for %s %s/%s: planned faculty differ (%s vs %s)",
+                                        code, blk, blk_next, p1, p2,
+                                    )
+                                    self.plan_releases.append({
+                                        "section": f"{course['program']}|{code}|{blk}+{blk_next}",
+                                        "faculty": f"{p1} / {p2}",
+                                        "mode": "merge",
+                                        "reason": f"Kept {code} blocks {blk} and {blk_next} separate to honor planned faculty",
+                                    })
+                            else:
+                                merged_s = self.create_template_sessions(
+                                    model, course, blk, 'lecture', lec_slots,
+                                    section_intervals, room_intervals, tier=tier, blk2=blk_next)
+                                if merged_s:
+                                    all_sess.extend(merged_s)
+                                    processed_indices.add(i)
+                                    processed_indices.add(i + 1)
+                                    continue
+                                if strict_merge:
+                                    self._note_strict_merge(code, blk, blk_next)
+                                    return None
                     s = self.create_template_sessions(
-                        model, course, blk, 'lecture', int(lec_u * 2),
+                        model, course, blk, 'lecture', lec_slots,
                         section_intervals, room_intervals, tier=tier)
-                    if s is None: return None
+                    if s is None:
+                        return None
                     all_sess.extend(s)
-                if lab_u > 0:
-                    lab_slots = 6 if lab_u == 1 else int(lab_u * 6)
+                    processed_indices.add(i)
+
+            # Labs in template mode (always per-block)
+            if lab_slots_total > 0:
+                lab_slots = lab_slots_total
+                for blk in block_letters:
+                    if (code, blk, 'lab') in self._locked_reqs:
+                        continue
                     s = self.create_template_sessions(
                         model, course, blk, 'lab', lab_slots,
                         section_intervals, room_intervals, tier=tier)
-                    if s is None: return None
+                    if s is None:
+                        return None
                     all_sess.extend(s)
 
             for blk in block_letters:
                 blk_sess = [x for x in all_sess if x['blk'] == blk]
-                if blk_sess: self.add_template_daily_limits(model, blk_sess)
+                if blk_sess:
+                    self.add_template_daily_limits(model, blk_sess)
             return all_sess
 
-        # Handle Lecture Sessions
-        if lec_u > 0:
-            should_merge = is_nstp or is_gec or is_pe
+        # Handle Lecture Sessions (flexible mode)
+        if lec_slots_total > 0:
             processed_indices = set()
-            total_slots = int(lec_u * 2)
+            total_slots = lec_slots_total
             
             if is_pe:
                 count = 1; dur = total_slots
-                if dur > 8: count, dur = 2, total_slots // 2
+                if dur > 8 and total_slots % 2 == 0: count, dur = 2, total_slots // 2
             else:
-                if total_slots > 3 and not is_nstp: 
+                if total_slots > 3 and total_slots % 2 == 0 and not is_nstp: 
                     count, dur = 2, total_slots // 2
                 else: 
                     count, dur = 1, total_slots
@@ -943,42 +2002,64 @@ class HierarchicalScheduler:
             for i in range(num_blocks):
                 if i in processed_indices: continue
                 blk = block_letters[i]
+                if (code, blk, 'lecture') in self._locked_reqs:
+                    processed_indices.add(i)
+                    continue
                 
                 if should_merge and (i + 1) < num_blocks:
                     blk_next = block_letters[i+1]
-                    merged_sess = self.create_shared_session(
-                        model, course, blk, blk_next, 'lecture', count, dur,
-                        section_intervals, room_intervals, is_gec, is_nstp,
-                        is_pe=is_pe
-                    )
-                    if merged_sess:
-                        all_sess.extend(merged_sess)
-                        processed_indices.add(i); processed_indices.add(i+1)
-                        continue
+                    if (code, blk_next, 'lecture') not in self._locked_reqs:
+                        p1 = self._planned_faculty(course["program"], code, blk)
+                        p2 = self._planned_faculty(course["program"], code, blk_next)
+                        if p1 and p2 and p1 != p2:
+                            if strict_merge:
+                                logger.warning(
+                                    "Strict merge skipped for %s %s/%s: planned faculty differ (%s vs %s)",
+                                    code, blk, blk_next, p1, p2,
+                                )
+                                self.plan_releases.append({
+                                    "section": f"{course['program']}|{code}|{blk}+{blk_next}",
+                                    "faculty": f"{p1} / {p2}",
+                                    "mode": "merge",
+                                    "reason": f"Kept {code} blocks {blk} and {blk_next} separate to honor planned faculty",
+                                })
+                        else:
+                            merged_sess = self.create_shared_session(
+                                model, course, blk, blk_next, 'lecture', count, dur,
+                                section_intervals, room_intervals, is_gec, is_nstp,
+                                is_pe=is_pe
+                            )
+                            if merged_sess:
+                                all_sess.extend(merged_sess)
+                                processed_indices.add(i); processed_indices.add(i+1)
+                                continue
+                            if strict_merge:
+                                self._note_strict_merge(code, blk, blk_next)
+                                return None
                 
                 s = self.create_constrained_session(
                     model, course, blk, 'lecture', count, dur,
                     section_intervals, room_intervals, 
-                    is_gec, is_nstp, is_pe, force_online=False
+                    is_gec, is_nstp, is_pe, force_online=is_online
                 )
                 if s is None: return None
                 all_sess.extend(s)
                 processed_indices.add(i)
 
-        # Handle Lab Sessions
-        if lab_u > 0:
-            if lab_u == 1: 
-                count, dur = 2, 3 
-            else: 
-                total = int(lab_u * 6)
-                count = 2; dur = total // 2
-            if count > 2: count, dur = 2, total // 2
+        # Handle Lab Sessions (flexible mode)
+        if lab_slots_total > 0:
+            if lab_slots_total > 3 and lab_slots_total % 2 == 0:
+                count, dur = 2, lab_slots_total // 2
+            else:
+                count, dur = 1, lab_slots_total
             
             for blk in block_letters:
+                if (code, blk, 'lab') in self._locked_reqs:
+                    continue
                 s = self.create_constrained_session(
                     model, course, blk, 'lab', count, dur,
                     section_intervals, room_intervals,
-                    False, False, False, force_online=False
+                    False, False, False, force_online=is_online
                 ) 
                 if s is None: return None
                 all_sess.extend(s)
@@ -994,13 +2075,9 @@ class HierarchicalScheduler:
         num_blocks = int(course.get("blocks", 1))
         block_letters = [chr(ord('A') + b) for b in range(num_blocks)]
         
-        try:
-            l_u = float(course.get("unitsLecture", 0))
-            lb_u = float(course.get("unitsLab", 0))
-            total_hours = (lb_u * 3) + l_u
-            if total_hours == 0: total_hours = 6
-        except (ValueError, TypeError):
-            total_hours = 6
+        _, _, total_hours, _ = course_contact_hours(course, self.policy)
+        if total_hours <= 0:
+            total_hours = 6.0
             
         num_days = 3 if total_hours > 18 else 2
         hours_per_day = total_hours / num_days
@@ -1008,6 +2085,8 @@ class HierarchicalScheduler:
         all_practicum_sess = []
         
         for blk in block_letters:
+            if (code, blk, 'practicum') in self._locked_reqs:
+                continue
             sk = (course["program"], course['yearLevel'], blk)
             occupied = self.section_occupied.get(sk, set())
             
@@ -1095,6 +2174,13 @@ class HierarchicalScheduler:
         
         valid_domain = self.get_valid_domain(course, sess_type, duration_slots, combined_occ, is_gec, is_nstp, is_pe, False)
         if not valid_domain: return None
+        rt_soft = self.cat_rt(code)
+        pe_edge_rule = rt_soft.get("edge_rule", "prefer") if is_pe else None
+        if pe_edge_rule == "only":
+            valid_domain = self._pe_edge_domain(valid_domain, combined_occ, duration_slots)
+            if not valid_domain:
+                logger.error(f"No start-or-end-of-day slot for {code} {blk1}+{blk2} ({sess_type})")
+                return None
         
         created = []; day_vars = []
         rooms_avail = self.normalized_rooms.get(sess_type.lower(), [])
@@ -1102,7 +2188,7 @@ class HierarchicalScheduler:
         
         for i in range(num_sessions):
             sid = self._get_next_schedule_id()
-            is_phys = (i < PHYSICAL_SESSION_LIMIT)
+            is_phys = (i < PHYSICAL_SESSION_LIMIT) and not course_is_online(course)
             s = model.NewIntVarFromDomain(cp_model.Domain.FromValues(valid_domain), f"s_sh_{sid}")
             e = model.NewIntVar(duration_slots, self.total_inc, f"e_sh_{sid}")
             d = model.NewIntVar(0, len(self.days)-1, f"d_sh_{sid}")
@@ -1114,6 +2200,7 @@ class HierarchicalScheduler:
             iv1 = model.NewIntervalVar(s, duration_slots, e, f"iv_sh1_{sid}")
             iv2 = model.NewIntervalVar(s, duration_slots, e, f"iv_sh2_{sid}")
             section_intervals[sk1].append(iv1); section_intervals[sk2].append(iv2)
+            self._add_time_pref_term(model, s, d, f"sh{sid}", rt_soft)
 
             if is_pe:
                 # A merged pair serves BOTH blocks at once, so it needs to be
@@ -1122,7 +2209,8 @@ class HierarchicalScheduler:
                 nstp_occ = (self.nstp_section_slots.get(sk1, set())
                             | self.nstp_section_slots.get(sk2, set()))
                 self._add_pe_preference_terms(
-                    model, s, sid, duration_slots, valid_domain, combined_occ, nstp_occ)
+                    model, s, sid, duration_slots, valid_domain, combined_occ, nstp_occ,
+                    edge_rule=pe_edge_rule)
             
             rv = None
             if is_phys and rooms_avail:
@@ -1148,10 +2236,16 @@ class HierarchicalScheduler:
 
         if len(day_vars) > 1: model.AddAllDifferent(day_vars)
 
-        if is_gec and len(day_vars) == 2:
-            model.AddAllowedAssignments([day_vars[0], day_vars[1]], [(0, 1), (1, 0), (2, 3), (3, 2)])
-            m1 = model.NewIntVar(0, self.slots_per_day, f"m1_sh_{code}")
-            m2 = model.NewIntVar(0, self.slots_per_day, f"m2_sh_{code}")
+        rt = self.cat_rt(code)
+        pairs = rt.get("pairs") or []
+        if pairs and len(day_vars) == 2:
+            pair_tuples = []
+            for a, b in pairs:
+                pair_tuples.append((a, b))
+                pair_tuples.append((b, a))
+            model.AddAllowedAssignments([day_vars[0], day_vars[1]], pair_tuples)
+            m1 = model.NewIntVar(0, self.slots_per_day, f"m1_sh_{code}_{blk1}")
+            m2 = model.NewIntVar(0, self.slots_per_day, f"m2_sh_{code}_{blk1}")
             model.AddModuloEquality(m1, created[0]['start'], self.slots_per_day)
             model.AddModuloEquality(m2, created[2]['start'], self.slots_per_day) # created[2] because created[1] is blk2 session 1
             model.Add(m1 == m2)
@@ -1172,6 +2266,14 @@ class HierarchicalScheduler:
         if not final_domain:
             logger.error(f"No valid slots for {code} {blk} ({sess_type})")
             return None
+        rt_soft = (self.cat_rt(code) if (sess_type == "lecture" or is_gec or is_nstp or is_pe)
+                   else self._cat_rt.get("MAJORS", {}))
+        pe_edge_rule = rt_soft.get("edge_rule", "prefer") if is_pe else None
+        if pe_edge_rule == "only":
+            final_domain = self._pe_edge_domain(final_domain, occupied, duration_slots)
+            if not final_domain:
+                logger.error(f"No start-or-end-of-day slot for {code} {blk} ({sess_type})")
+                return None
         
         created = []; day_vars = []
         rooms_avail = self.normalized_rooms.get(sess_type.lower(), [])
@@ -1179,7 +2281,7 @@ class HierarchicalScheduler:
         
         for i in range(num_sessions):
             sid = self._get_next_schedule_id()
-            is_phys = (i < PHYSICAL_SESSION_LIMIT) and not force_online
+            is_phys = (i < PHYSICAL_SESSION_LIMIT) and not course_is_online(course) and not force_online
             s = model.NewIntVarFromDomain(cp_model.Domain.FromValues(final_domain), f"s_{sid}")
             e = model.NewIntVar(duration_slots, self.total_inc, f"e_{sid}")
             d = model.NewIntVar(0, len(self.days)-1, f"d_{sid}")
@@ -1190,11 +2292,13 @@ class HierarchicalScheduler:
             
             iv = model.NewIntervalVar(s, duration_slots, e, f"iv_{sid}")
             section_intervals[sk].append(iv)
+            self._add_time_pref_term(model, s, d, sid, rt_soft)
 
             if is_pe:
                 nstp_occ = self.nstp_section_slots.get(sk, set())
                 self._add_pe_preference_terms(
-                    model, s, sid, duration_slots, final_domain, occupied, nstp_occ)
+                    model, s, sid, duration_slots, final_domain, occupied, nstp_occ,
+                    edge_rule=pe_edge_rule)
             
             rv = None
             if is_phys and rooms_avail:
@@ -1218,8 +2322,14 @@ class HierarchicalScheduler:
 
         if len(day_vars) > 1: model.AddAllDifferent(day_vars)
         
-        if is_gec and len(day_vars) == 2:
-            model.AddAllowedAssignments([day_vars[0], day_vars[1]], [(0, 1), (1, 0), (2, 3), (3, 2)])
+        rt = self.cat_rt(code) if sess_type == "lecture" else (self.cat_rt(code) if (is_gec or is_nstp or is_pe) else self._cat_rt.get("MAJORS", {}))
+        pairs = rt.get("pairs") or []
+        if pairs and len(day_vars) == 2:
+            pair_tuples = []
+            for a, b in pairs:
+                pair_tuples.append((a, b))
+                pair_tuples.append((b, a))
+            model.AddAllowedAssignments([day_vars[0], day_vars[1]], pair_tuples)
             m1 = model.NewIntVar(0, self.slots_per_day, f"m1_{code}_{blk}")
             m2 = model.NewIntVar(0, self.slots_per_day, f"m2_{code}_{blk}")
             model.AddModuloEquality(m1, created[0]['start'], self.slots_per_day)
@@ -1250,15 +2360,18 @@ class HierarchicalScheduler:
             out.append(off)
         return out
 
-    def _template_candidates(self, tier):
-        """Template set available at a given relaxation tier."""
-        cand = dict(MAJOR_TEMPLATES)
+    def _template_candidates(self, tier, cat_key="MAJORS"):
+        """Template set available at a given relaxation tier for `cat_key`."""
+        rt = self._cat_rt.get(cat_key) or {}
+        base_tpls = rt.get("templates")
+        cand = dict(base_tpls) if base_tpls else dict(MAJOR_TEMPLATES)
         if tier >= 1:
-            # Tier 1: keep the mirrored pairs, but allow a full-day placement
-            # on any other active day rather than only Wed/Sat.
-            next_id = 10
+            # Tier 1: keep the configured templates, plus allow a full-day
+            # placement on any other active day not already covered by a full template.
+            existing_contig = {days[0] for days, mode in cand.values() if mode == "contig" and len(days) == 1}
+            next_id = max(cand.keys(), default=0) + 10
             for d in range(len(self.days)):
-                if d in (2, 5):
+                if d in existing_contig:
                     continue
                 cand[next_id] = ((d,), "contig")
                 next_id += 1
@@ -1266,7 +2379,7 @@ class HierarchicalScheduler:
 
     def create_template_sessions(self, model, course, blk, sess_type,
                                  total_slots, section_intervals, room_intervals,
-                                 tier=0):
+                                 tier=0, blk2=None):
         """Build ONE major-course requirement under the 4-template design.
 
         A splittable requirement is materialised as TWO fixed-size half parts.
@@ -1284,17 +2397,26 @@ class HierarchicalScheduler:
         prog = course["program"]
         spd  = self.slots_per_day
         sk   = (prog, yr, blk)
-        occupied = self.section_occupied.get(sk, set())
+        sk2  = (prog, yr, blk2) if blk2 else None
+        occupied = set(self.section_occupied.get(sk, set()))
+        if sk2 is not None:
+            occupied |= self.section_occupied.get(sk2, set())
 
         if total_slots <= 0:
             return []
+
+        cat_key = self.classify(code)
+        rt = self.cat_rt(code)
+        fixed_start_offs = set(rt["start_offsets"]) if rt.get("start_offsets") else None
+        tw_strict = rt.get("time_window") if rt.get("time_strict") else None   # "Only mornings/afternoons"
+        strict_lunch = bool(rt.get("strict_lunch"))
 
         half = total_slots // 2
         splittable = (total_slots % 2 == 0) and (half >= MIN_SPLIT_SLOTS)
         part_dur, n_parts = (half, 2) if splittable else (total_slots, 1)
 
         # 1. feasible templates -> allowed shared offsets
-        cand = self._template_candidates(tier)
+        cand = self._template_candidates(tier, cat_key=cat_key)
         allowed = {}
         for tid, (days, mode) in cand.items():
             if max(days) >= len(self.days):
@@ -1314,6 +2436,14 @@ class HierarchicalScheduler:
                 offs = free if offs is None else (offs & free)
             if mode == "contig":
                 offs = {o for o in offs if o + n_parts * part_dur <= spd}
+            if fixed_start_offs is not None and offs:
+                offs = offs & fixed_start_offs
+            if tw_strict is not None and offs:
+                offs = {o for o in offs if tw_strict[0] <= o < tw_strict[1]}
+            if strict_lunch and offs:
+                # same-time pairs: each part sits alone; one long block: the whole span must clear lunch
+                span = part_dur if mode == "same" else n_parts * part_dur
+                offs = {o for o in offs if not any((o + k) in self.lunch_slots for k in range(span))}
             if offs:
                 allowed[tid] = sorted(offs)
 
@@ -1322,7 +2452,7 @@ class HierarchicalScheduler:
                 f"No template fits {code} {blk} ({sess_type}, {total_slots} slots) at tier {tier}")
             return None
 
-        tag = f"{code}_{blk}_{sess_type}"
+        tag = f"{code}_{blk}{('_' + blk2) if blk2 else ''}_{sess_type}"
 
         # 2. decision layer: one literal per template + one shared offset
         tpl_lits = {tid: model.NewBoolVar(f"tpl{tid}_{tag}") for tid in allowed}
@@ -1331,6 +2461,7 @@ class HierarchicalScheduler:
         off_values = sorted({o for offs in allowed.values() for o in offs})
         off = model.NewIntVarFromDomain(
             cp_model.Domain.FromValues(off_values), f"off_{tag}")
+        self._add_time_pref_lit(model, off, tag, rt)     # soft "prefer mornings/afternoons"
 
         # 3. explicit start/day domains — the pruning that keeps this fast
         start_values = [set() for _ in range(n_parts)]
@@ -1355,6 +2486,9 @@ class HierarchicalScheduler:
             model.Add(e == s + part_dur)
             section_intervals[sk].append(
                 model.NewIntervalVar(s, part_dur, e, f"iv_{tag}_{k}"))
+            if sk2 is not None:
+                section_intervals[sk2].append(
+                    model.NewIntervalVar(s, part_dur, e, f"iv2_{tag}_{k}"))
             parts.append((sid, s, e, d))
 
         # 4. channel template -> (day, start) for every part
@@ -1374,7 +2508,7 @@ class HierarchicalScheduler:
         #    room literals is half what the legacy path creates.
         rv = None
         rooms_avail = self.normalized_rooms.get(sess_type.lower(), [])
-        if rooms_avail:
+        if rooms_avail and not course_is_online(course):
             pref_indices = self._resolve_preferred_room_indices(course, sess_type)
             r_indices = (pref_indices if pref_indices is not None
                          else list(range(len(rooms_avail))))
@@ -1397,14 +2531,34 @@ class HierarchicalScheduler:
 
         created = []
         for k, (sid, s, e, d) in enumerate(parts):
-            created.append({
-                'id': sid, 'code': code, 'title': course['title'], 'prog': prog,
-                'yr': yr, 'blk': blk, 'type': sess_type,
-                'start': s, 'end': e, 'day': d, 'room': rv,
-                'duration': part_dur,
-                'req': tag, 'part': k,
-                '_tpl': tpl_payload if k == 0 else None,
-            })
+            if blk2 is None:
+                created.append({
+                    'id': sid, 'code': code, 'title': course['title'], 'prog': prog,
+                    'yr': yr, 'blk': blk, 'type': sess_type,
+                    'start': s, 'end': e, 'day': d, 'room': rv,
+                    'duration': part_dur,
+                    'req': f"{code}_{blk}_{sess_type}", 'part': k,
+                    '_tpl': tpl_payload if k == 0 else None,
+                })
+            else:
+                created.append({
+                    'id': f"{sid}-A", 'code': code, 'title': course['title'], 'prog': prog,
+                    'yr': yr, 'blk': blk, 'type': sess_type,
+                    'start': s, 'end': e, 'day': d, 'room': rv,
+                    'duration': part_dur,
+                    'req': f"{code}_{blk}_{sess_type}", 'part': k,
+                    '_tpl': tpl_payload if k == 0 else None,
+                    '_merged': True,
+                })
+                created.append({
+                    'id': f"{sid}-B", 'code': code, 'title': course['title'], 'prog': prog,
+                    'yr': yr, 'blk': blk2, 'type': sess_type,
+                    'start': s, 'end': e, 'day': d, 'room': rv,
+                    'duration': part_dur,
+                    'req': f"{code}_{blk2}_{sess_type}", 'part': k,
+                    '_tpl': tpl_payload if k == 0 else None,
+                    '_merged': True,
+                })
         return created
 
     def add_template_daily_limits(self, model, sessions):
@@ -1432,8 +2586,8 @@ class HierarchicalScheduler:
                 legacy.append(s)
 
         for d, lits in by_day.items():
-            if len(lits) > MAX_PHYSICAL_SESSIONS_PER_DAY:
-                model.Add(sum(lits) <= MAX_PHYSICAL_SESSIONS_PER_DAY)
+            if len(lits) > self.max_per_day:
+                model.Add(sum(lits) <= self.max_per_day)
 
         if legacy:
             self.add_daily_limits(model, legacy)
@@ -1445,6 +2599,8 @@ class HierarchicalScheduler:
         spd = self.slots_per_day
         by_course = defaultdict(list)
         for s in sessions:
+            if s.get('_merged'):
+                continue
             tpl = s.get('_tpl')
             if tpl is not None:
                 by_course[(s['code'], s['type'])].append(
@@ -1519,7 +2675,7 @@ class HierarchicalScheduler:
                 model.Add(s['day'] == d).OnlyEnforceIf(b)
                 model.Add(s['day'] != d).OnlyEnforceIf(b.Not())
                 if s['room'] is not None: p_on_d.append(b)
-            if p_on_d: model.Add(sum(p_on_d) <= MAX_PHYSICAL_SESSIONS_PER_DAY)
+            if p_on_d: model.Add(sum(p_on_d) <= self.max_per_day)
 
     def add_room_consistency(self, model, sessions):
         by_c = defaultdict(list)
@@ -1575,8 +2731,188 @@ class HierarchicalScheduler:
             # Checked on the course code itself rather than gated by "which
             # phase are we in" -- correct regardless of a custom phase_order
             # that might not run NSTP before PE. [Plan B]
-            if "NSTP" in e.get('courseCode', ''):
+            if self.classify(e.get('courseCode', '')) == "NSTP":
                 self.nstp_section_slots[sk].update(slots)
+        self._record_faculty_occupancy(schedule)
+
+    def inject_locked_events(self, locked_events: Optional[list], resumed: bool = False):
+        """Register manually placed (locked) sessions before solve().
+
+        Each locked event has at minimum:
+            courseCode, title, program, year, block, session ('Lecture'|'Laboratory'|'Practicum'),
+            day, period ('7:00 AM - 8:30 AM'), room, units
+        and optionally:
+            schedule_id (keeps '-A'/'-B' suffix for merged blocks),
+            reqType ('lecture'|'lab'|'practicum')
+        """
+        if not locked_events:
+            return
+        day_indices = {d: i for i, d in enumerate(self.days)}
+        added = []
+
+        for ev in locked_events:
+            day_name = ev.get("day", "")
+            period = ev.get("period", "")
+            if not day_name or not period or day_name not in day_indices:
+                continue
+            parts = period.split(" - ")
+            if len(parts) != 2:
+                continue
+            sh = _parse_time_str(parts[0])
+            eh = _parse_time_str(parts[1])
+            slot_start = int(round((sh - self.start_t) / self.inc_hr))
+            slot_end = int(round((eh - self.start_t) / self.inc_hr))
+            dur = slot_end - slot_start
+            if slot_start < 0 or dur <= 0:
+                continue
+            d_idx = day_indices[day_name]
+            global_start = d_idx * self.slots_per_day + slot_start
+
+            sess_label = (ev.get("session") or "Lecture").strip()
+            req_type = (ev.get("reqType") or (
+                "lab" if sess_label.lower().startswith("lab")
+                else "practicum" if sess_label.lower().startswith("prac")
+                else "lecture"
+            )).lower()
+
+            room_name = (ev.get("room") or "online").strip()
+            r_type = None
+            r_idx = -1
+            if room_name and room_name.lower() not in ("online", "tba"):
+                pool_key = "lecture" if req_type == "lecture" else "lab"
+                for k in (pool_key, "lecture", "lab", "laboratory"):
+                    lst = self.normalized_rooms.get(k, [])
+                    if room_name in lst:
+                        r_type = k
+                        r_idx = lst.index(room_name)
+                        break
+                if r_idx == -1:
+                    self.normalized_rooms.setdefault(pool_key, []).append(room_name)
+                    r_type = pool_key
+                    r_idx = len(self.normalized_rooms[pool_key]) - 1
+
+            code = ev.get("courseCode") or ev.get("baseCourseCode") or ""
+            blk = str(ev.get("block") or "A")
+            yr = int(ev.get("year") or ev.get("yearLevel") or 1)
+            prog = ev.get("program") or ""
+            sid = ev.get("schedule_id") or self._get_next_schedule_id()
+
+            norm_ev = {
+                "schedule_id": sid,
+                "courseCode": code,
+                "baseCourseCode": ev.get("baseCourseCode") or code,
+                "title": ev.get("title") or code,
+                "program": prog,
+                "year": yr,
+                "session": "Lecture" if req_type == "lecture" else ("Practicum" if req_type == "practicum" else "Laboratory"),
+                "block": blk,
+                "day": day_name,
+                "period": period,
+                "room": room_name,
+                "units": float(ev.get("units") or (dur * self.inc_hr)),
+                "_start_slot": global_start,
+                "_duration": dur,
+                "_room_type": r_type if r_idx != -1 else None,
+                "_room_idx": r_idx,
+                "_locked": True,
+                "manualLocked": True,
+            }
+            if ev.get("faculty"):
+                norm_ev["faculty"] = ev["faculty"]
+
+            if resumed:
+                # Not a manual placement: no manualLocked/_locked, so the audit and the final
+                # merge treat it like native solver output. _phase/_resumed are stripped at the end.
+                norm_ev.pop("_locked", None)
+                norm_ev.pop("manualLocked", None)
+                norm_ev["_resumed"] = True
+                if ev.get("_phase"):
+                    norm_ev["_phase"] = ev["_phase"]
+                self._resumed_events.append(norm_ev)
+            else:
+                self._locked_events.append(norm_ev)
+            added.append(norm_ev)
+            self._locked_reqs.add((code, blk, req_type))
+
+        # New schedule ids must continue after the ones we were handed, or two classes share an id.
+        for e in added:
+            m = re.match(r"\d+", str(e["schedule_id"]))
+            if m:
+                self.schedule_id_counter = max(self.schedule_id_counter, int(m.group()) + 1)
+
+        if added:
+            self.update_occupancy_from_schedule(added)
+            logger.info(
+                "Injected %d %s session event(s); %d requirement(s) are now fixed",
+                len(added), "carried-over" if resumed else "locked manual", len(self._locked_reqs),
+            )
+
+    @staticmethod
+    def _first_overlap(a_events, b_events):
+        """First pair (a, b, 'section'|'room') that overlap in time and share a section or a room."""
+        for a in a_events:
+            a0, a1 = a["_start_slot"], a["_start_slot"] + a["_duration"]
+            for b in b_events:
+                b0, b1 = b["_start_slot"], b["_start_slot"] + b["_duration"]
+                if a0 >= b1 or b0 >= a1:
+                    continue
+                if (a["program"], a["year"], a["block"]) == (b["program"], b["year"], b["block"]):
+                    return a, b, "section"
+                if a["_room_idx"] != -1 and (a["_room_type"], a["_room_idx"]) == (b["_room_type"], b["_room_idx"]):
+                    return a, b, "room"
+        return None
+
+    def apply_resume(self, events, free_phases=(), fingerprint=None, manual_events=None):
+        """Continue an earlier failed attempt instead of starting over.
+
+        Its placed classes become fixed (their requirements leave the CP-SAT model and their
+        slots are pre-occupied), except the phases in `free_phases`, which are solved again.
+        Manual placements stay manual. `manual_events`, when given, replaces the attempt's own
+        manual placements (the page sends the full current set, which includes the attempt's, plus
+        anything pinned by hand since). Returns None, or a message when the attempt can't be
+        continued (courses, rooms or hours changed since it ran)."""
+        if fingerprint and self._fingerprint0 and fingerprint != self._fingerprint0:
+            return ("Courses, rooms or hours changed since that attempt, so the classes it placed "
+                    "may no longer fit.")
+        free = set(free_phases or ())
+        keep = [copy.deepcopy(e) for e in (events or []) if e.get("_phase") not in free]
+        manual = [e for e in keep if e.get("manualLocked")]
+        solved = [e for e in keep if not e.get("manualLocked")]
+        if manual_events is not None:
+            manual = [copy.deepcopy(e) for e in manual_events]
+
+        # A class pinned by hand that the attempt also placed would end up in the schedule twice.
+        def _req_key(e):
+            sess = (e.get("session") or "Lecture").strip().lower()
+            kind = (e.get("reqType") or ("lab" if sess.startswith("lab")
+                                         else "practicum" if sess.startswith("prac") else "lecture")).lower()
+            return (e.get("courseCode") or e.get("baseCourseCode"), str(e.get("block") or "A"), kind)
+        clash = {_req_key(e) for e in manual} & {_req_key(e) for e in solved}
+        if clash:
+            sample = sorted(str(k[0]) for k in clash)[:3]
+            return (f"{len(clash)} class{'es' if len(clash) != 1 else ''} pinned by hand "
+                    f"({', '.join(sample)}) {'are' if len(clash) != 1 else 'is'} also placed by the earlier "
+                    f"attempt. Free that phase or start over.")
+
+        # Carried-over classes first: they bring their own schedule ids, and a pin that arrives
+        # without one must be numbered after all of them or two classes would share an id.
+        self.inject_locked_events(solved, resumed=True)
+        self.inject_locked_events(manual)
+        # inject_locked_events skips anything it can't read. For a carried-over class or a pinned
+        # one that would mean losing it without a word, so refuse instead.
+        if len(self._locked_events) != len(manual) or len(self._resumed_events) != len(solved):
+            return ("Some of the classes from that attempt couldn't be restored, so continuing "
+                    "would leave gaps in the schedule.")
+        # The manual modal already refuses a conflicting pin, but nothing on the server checked, and two
+        # fixed classes overlapping would never be noticed by the solver.
+        hit = self._first_overlap(self._locked_events, self._resumed_events)
+        if hit:
+            a, b, kind = hit
+            return (f"{a['courseCode']} (pinned by hand) overlaps {b['courseCode']} from the earlier attempt "
+                    f"on {a['day']} {a['period']} in the same {kind}. Move the pin or start over.")
+        self._skip_phases = {e["_phase"] for e in solved if e.get("_phase")} - free
+        return None
+
 
 # Section repair: after faculty assignment, try to re-place sections that stayed TBA
 # (or went past the inside allowance) at times a qualified faculty can actually take.
@@ -1597,9 +2933,20 @@ def _run_section_repair(s, assigner, res):
     return res
 
 
-def generate_schedule(process_id=None, semester=None, phase_order=None):
+def generate_schedule(
+    process_id=None,
+    semester=None,
+    phase_order=None,
+    locked_events=None,
+    resume=None,
+    department="CCS",
+    assignment_strategy="time_first",
+    strict_load_plan=False,
+):
+    dept = effective_dept(department)
     if process_id:
         running_processes.add(process_id)
+        process_departments[process_id] = dept
     try:
         s = HierarchicalScheduler(process_id, phase_order=phase_order)
 
@@ -1607,7 +2954,55 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
             if process_id: progress_state[process_id] = -2
             return "cancelled"
 
-        s.load_data(semester_filter=semester)
+        s.load_data(semester_filter=semester, department=dept)
+        s._fingerprint0 = s._data_fingerprint()
+        if resume:
+            problem = s.apply_resume(resume.get("events"), resume.get("free_phases"),
+                                     resume.get("fingerprint"), resume.get("manual_events"))
+            if problem:
+                if process_id:
+                    failure_details[process_id] = _failure_payload(
+                        "stale_progress", "The earlier attempt can't be continued", [problem],
+                        fixes=[_fix("restart", "retry", "Start over",
+                                    "Runs everything again with the current courses, rooms and hours.",
+                                    recommended=True)])
+                    progress_state[process_id] = -1
+                return "impossible"
+        elif locked_events:
+            s.inject_locked_events(locked_events)
+
+        plan_assigner = None
+        plan_entries = {}
+        fallback_to_time_first = False
+        plan_note = None
+        if assignment_strategy == "load_first":
+            from app.core.load_planner import get_plan, normalize_plan_entries
+
+            plan_doc = get_plan(dept, semester)
+            plan_entries = normalize_plan_entries((plan_doc or {}).get("entries"))
+            if not plan_entries:
+                if strict_load_plan:
+                    if process_id:
+                        failure_details[process_id] = _failure_payload(
+                            "load_plan",
+                            "Strict Load Plan requires a saved plan",
+                            [f"No saved Load Plan was found for {semester or 'this semester'}."],
+                            ["Open Load Plan, assign sections, and click Save Plan before generating in Strict mode."],
+                            fixes=[_fix("retry", "retry", "Open Load Plan", "Save a Load Plan first or disable Strict mode.", recommended=True)],
+                        )
+                        progress_state[process_id] = -1
+                    return "impossible"
+                fallback_to_time_first = True
+                plan_note = "No saved load plan for this semester; used Schedule first."
+                logger.info("Load-first requested for %s (%s), but no saved plan — falling back to time_first", dept, semester)
+            else:
+                plan_assigner = FacultyAssigner(department=department)
+                plan_assigner.load_faculty()
+                plan_assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
+                s.set_faculty_plan(plan_entries, plan_assigner, strict=strict_load_plan)
+                mode_label = "strictly enforcing" if strict_load_plan else "loaded"
+                s.update_phase(0, 7, "Applying Load Plan…", detail=f"{mode_label.capitalize()} {len(plan_entries)} planned section assignments")
+                logger.info("Load-first active for %s (%s): %d planned section(s) (strict=%s)", dept, semester, len(plan_entries), strict_load_plan)
         
         # Add diagnostic logging — explicit about which semester was actually
         # requested, since that's the thing that's supposed to have been
@@ -1629,37 +3024,46 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
                 semester,
             )
             if process_id:
-                failure_details[process_id] = {
-                    "status": "failed",
-                    "failed_phase": None,
-                    "solver_status": None,
-                    "timed_out": False,
-                    "course_count": 0,
-                    "section_count": 0,
-                    "reasons": [
-                        f"No courses matched semester '{semester}'." if semester
-                        else "No courses were loaded."
-                    ],
-                    "suggestions": [
-                        "Check the 'semester' field on your courses — it must match "
-                        f"'{semester}' exactly." if semester else
-                        "Check that the courses collection has data.",
-                        "GET /schedule/diagnostic?semester=... reports how many "
-                        "courses have no 'semester' field set at all.",
-                    ],
-                }
+                failure_details[process_id] = _failure_payload(
+                    "no_courses",
+                    f"No courses found for {semester}" if semester else "No courses were loaded",
+                    [f"No courses matched semester '{semester}'." if semester
+                     else "No courses were loaded."],
+                    ["Check the 'semester' field on your courses — it must match "
+                     f"'{semester}' exactly." if semester else
+                     "Check that the courses collection has data.",
+                     "GET /schedule/diagnostic?semester=... reports how many "
+                     "courses have no 'semester' field set at all."],
+                    [_fix("open_courses", "goto", "Check the semester on your courses",
+                          "Courses with no Semester set are treated as 1st Semester, so they never "
+                          "match 2nd Semester or Midyear.", target="courses", recommended=True)],
+                )
                 progress_state[process_id] = -1
             return "impossible"
             
         if not s.rooms:
             logger.error("No rooms configured - check room settings")
-            if process_id: progress_state[process_id] = -1
+            if process_id:
+                failure_details[process_id] = _failure_payload(
+                    "no_rooms", "No rooms are set up",
+                    ["No room categories are configured, so there is nowhere to place a class."],
+                    fixes=[_fix("add_rooms", "goto", "Add rooms in Settings",
+                                "Add at least one lecture room and one lab room, then generate again.",
+                                target="rooms", recommended=True)])
+                progress_state[process_id] = -1
             return "impossible"
             
         total_room_count = sum(len(rooms) for rooms in s.rooms.values())
         if total_room_count == 0:
             logger.error("No actual rooms available in any category")
-            if process_id: progress_state[process_id] = -1
+            if process_id:
+                failure_details[process_id] = _failure_payload(
+                    "no_rooms", "No rooms are set up",
+                    ["Room categories exist but none of them lists a room."],
+                    fixes=[_fix("add_rooms", "goto", "Add rooms in Settings",
+                                "Add at least one lecture room and one lab room, then generate again.",
+                                target="rooms", recommended=True)])
+                progress_state[process_id] = -1
             return "impossible"
             
         logger.info(f"Starting solver with {total_room_count} total rooms available")
@@ -1681,18 +3085,49 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
             
         if res == "impossible": 
             logger.error("Schedule generation failed: Impossible Constraints - try reducing course load or adding more rooms/time slots")
-            if process_id: progress_state[process_id] = -1
+            if process_id:
+                failure_details[process_id] = _failure_payload(
+                    "unknown", "The solver stopped without a result",
+                    ["The solver reported impossible constraints but did not say which phase failed."],
+                    fixes=[_fix("retry", "retry", "Try again",
+                                "Runs the same settings once more. Nothing is changed.")])
+                progress_state[process_id] = -1
             return "impossible"
 
         # --- Faculty Assignment ---
         # Run BEFORE stripping internal tracking keys; the assigner needs
         # _start_slot and _duration for double-booking detection.
-        s.update_progress(97)
-        assigner = FacultyAssigner()
-        assigner.load_faculty()
-        assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
+        s.update_progress(92)
+        s.update_phase(7, 7, "Assigning Faculty", detail="Matching instructors to scheduled sections (CP-SAT)…", phase_key="FACULTY")
+        kept_fixed = 0
+        if plan_assigner is not None:
+            assigner = plan_assigner
+            released_sids = {r.get("section") for r in s.plan_releases if r.get("mode") != "merge"}
+            assigner.fixed_assignments = {
+                sid: e["faculty"] for sid, e in plan_entries.items() if sid not in released_sids
+            }
+            kept_fixed = len(assigner.fixed_assignments)
+        else:
+            assigner = FacultyAssigner(department=department)
+            assigner.load_faculty()
+            assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
         res = assigner.assign(res)
+        s.update_progress(96)
+        s.update_phase(7, 7, "Repairing & Merging", detail="Merging back-to-back sessions & balancing loads…", phase_key="REPAIR")
         res = _run_section_repair(s, assigner, res)
+        res = merge_contiguous_events(res)   # back-to-back halves -> one block
+
+        if process_id and assignment_strategy == "load_first":
+            plan_reports[process_id] = {
+                "strategy": "load_first",
+                "planned": len(plan_entries),
+                "kept": kept_fixed,
+                "released": [r for r in s.plan_releases if r.get("mode") != "merge"],
+                "merge_notes": [r for r in s.plan_releases if r.get("mode") == "merge"],
+                "fallback_to_time_first": fallback_to_time_first,
+                "note": plan_note,
+                "phase_levels": dict(s.phase_plan_levels),
+            }
 
         # Log a quick load summary at DEBUG level
         for row in assigner.load_summary():
@@ -1706,13 +3141,22 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
 
         # --- Strip internal tracking keys now that assignment is done ---
         for event in res:
-            for k in ('_start_slot', '_duration', '_room_type', '_room_idx'):
+            for k in ('_start_slot', '_duration', '_room_type', '_room_idx', '_locked', '_phase', '_resumed'):
                 event.pop(k, None)
 
-        # Ensure schedule_dict is cleared and updated properly
-        schedule_dict.clear()
-        # This part requires schedule_dict to be a DICTIONARY in globals.py
-        schedule_dict.update({str(e['schedule_id']): e for e in res}) 
+        try:
+            comp = audit_schedule_compliance(
+                res,
+                policy=s.policy,
+                courses=[c for _, c in s.all_courses],
+                relaxed_phases=s.relaxed_phases,
+                department=dept,
+            )
+            set_compliance_report(dept, comp, process_id)
+        except Exception:
+            logger.exception("Compliance audit failed")
+
+        set_schedule_dict(dept, res)
         
         if process_id: 
             progress_state[process_id] = 100
@@ -1720,191 +3164,60 @@ def generate_schedule(process_id=None, semester=None, phase_order=None):
     except Exception as e:
         logger.exception(e)
         if process_id: 
+            failure_details[process_id] = _failure_payload(
+                "internal_error", "The solver hit an unexpected error",
+                [f"{type(e).__name__}: {e}"],
+                ["If this keeps happening, send this message to whoever maintains ASSIGNA."],
+                [_fix("retry", "retry", "Try again",
+                      "Runs the same settings once more. Nothing is changed.", recommended=True)])
             progress_state[process_id] = -1
         return "impossible"
     finally:
         if process_id:
             running_processes.discard(process_id)
             cancel_flags.discard(process_id)
+            pending_approvals.pop(process_id, None)
 
 
 # ── Coordinator-scoped generation ──────────────────────────────────────────────
 
-def _parse_time_str(time_str):
-    """Parse a time string like '7:00 AM' or '12:30 PM' to float hours.
-    Returns float, e.g. 7.0, 12.5, 13.0."""
-    time_str = time_str.strip()
-    parts = time_str.split()
-    if len(parts) != 2:
-        return 0.0
-    time_part, ampm = parts
-    h, m = time_part.split(':')
-    h, m = int(h), int(m)
-    if ampm.upper() == 'PM' and h != 12:
-        h += 12
-    if ampm.upper() == 'AM' and h == 12:
-        h = 0
-    return h + m / 60.0
-
-
-def events_to_pre_bookings(events, rooms_config, days, time_settings):
-    """Convert persisted schedule events into occupied_slots, section_occupied,
-    and faculty_bookings for injection into HierarchicalScheduler.
-
-    Parameters
-    ----------
-    events : list[dict]
-        Saved event objects with 'day', 'period', 'room', 'program', 'year',
-        'block', 'assigned_faculty' fields.
-    rooms_config : dict
-        Global rooms dict, e.g. {"lecture": ["CL1","CL2"], "lab": ["Lab1"]}.
-    days : list[str]
-        Active days list, e.g. ["Monday", "Tuesday", ...].
-    time_settings : dict
-        {"start_time": 7, "end_time": 21}.
-
-    Returns
-    -------
-    tuple of (occupied_slots, section_occupied, nstp_section_slots, faculty_bookings)
-        occupied_slots: defaultdict(set) — (room_type, room_idx) → set of slot indices
-        section_occupied: defaultdict(set) — (program, year, block) → set of slot indices
-        nstp_section_slots: defaultdict(set) — (program, year, block) → set of slot indices
-            occupied specifically by an NSTP course, for PE's NSTP-adjacency preference
-        faculty_bookings: defaultdict(list) — faculty_name → list of (start, end) tuples
-    """
-    occupied_slots = defaultdict(set)
-    section_occupied = defaultdict(set)
-    nstp_section_slots = defaultdict(set)
-    faculty_bookings = defaultdict(list)
-
-    # Build room → (type, index) lookup from global rooms config
-    room_lookup = {}
-    for rtype, room_list in rooms_config.items():
-        for idx, name in enumerate(room_list):
-            room_lookup[name] = (rtype.lower(), idx)
-
-    # Build day → day_index lookup
-    day_indices = {d: i for i, d in enumerate(days)}
-
-    start_t = float(time_settings.get("start_time", 7))
-    inc_hr = 0.5
-    slots_per_day = int((float(time_settings.get("end_time", 21)) - start_t) / inc_hr)
-
-    for ev in events:
-        day_name = ev.get('day', '')
-        period = ev.get('period', '')
-        room_name = ev.get('room', '')
-
-        if not day_name or not period or day_name not in day_indices:
+def _filter_assigner_pool(
+    assigner: FacultyAssigner,
+    selected_faculty: list[str] | None,
+    *,
+    allow_minors_dept_wide: bool = True,
+    department: str = "CCS",
+) -> None:
+    """Restrict assigner.faculty_list to the coordinator's selected pool when non-empty.
+    When allow_minors_dept_wide is True, department instructors who specialize in minor
+    courses (GEC/PE/NSTP) remain available so minor classes are not left TBA."""
+    if not selected_faculty:
+        return
+    allowed = {str(n).strip() for n in selected_faculty if str(n).strip()}
+    if not allowed:
+        return
+    from app.core.departments import is_minor_course
+    filtered = []
+    for f in assigner.faculty_list:
+        if f.get("name") in allowed:
+            filtered.append(f)
             continue
-
-        # Parse period "7:00 AM - 8:30 AM" → start_hour, end_hour
-        period_parts = period.split(' - ')
-        if len(period_parts) != 2:
-            continue
-
-        start_hour = _parse_time_str(period_parts[0])
-        end_hour = _parse_time_str(period_parts[1])
-
-        day_idx = day_indices[day_name]
-
-        # Convert to slot indices (same formula as HierarchicalScheduler)
-        time_slot_start = int((start_hour - start_t) / inc_hr)
-        time_slot_end = int((end_hour - start_t) / inc_hr)
-        duration = time_slot_end - time_slot_start
-
-        if time_slot_start < 0 or duration <= 0:
-            continue
-
-        global_start = day_idx * slots_per_day + time_slot_start
-
-        # Room booking
-        room_key = room_lookup.get(room_name)
-        if room_key:
-            for s in range(global_start, global_start + duration):
-                occupied_slots[room_key].add(s)
-
-        # Section booking
-        sk = (ev.get('program', ''), ev.get('year', ''), ev.get('block', ''))
-        for s in range(global_start, global_start + duration):
-            section_occupied[sk].add(s)
-        # NSTP slots specifically, same detection PE's soft preference in
-        # HierarchicalScheduler.update_occupancy_from_schedule uses -- an
-        # approved schedule from another program can carry NSTP sessions
-        # that this program's later PE phase should still treat as
-        # NSTP-adjacent. [Plan B]
-        if "NSTP" in (ev.get('courseCode') or ev.get('baseCourseCode') or ''):
-            for s in range(global_start, global_start + duration):
-                nstp_section_slots[sk].add(s)
-
-        # Faculty booking (don't skip GEC, a person can't be in two rooms at once)
-        faculty = ev.get('faculty') or ev.get('assigned_faculty')
-        if faculty and faculty != 'TBA':
-            faculty_bookings[faculty].append((global_start, global_start + duration))
-
-    logger.info(
-        "Pre-bookings extracted: %d room keys, %d section keys, %d NSTP section keys, %d faculty",
-        len(occupied_slots), len(section_occupied), len(nstp_section_slots), len(faculty_bookings)
-    )
-    return occupied_slots, section_occupied, nstp_section_slots, faculty_bookings
-
-
-def events_to_pre_booked_load(events):
-    """Per faculty LOAD already carried by approved schedules.
-
-    events_to_pre_bookings() only returns time intervals, so a faculty member's
-    units were invisible to the next program's assigner run and part-timers
-    stacked far past their strict cap (23/15, 28/15). This returns what the
-    assigner needs to keep caps correct across programs:
-        {faculty: {"units", "inside", "outside", "preps": set[str]}}
-    Merged classes (same faculty, day, room, period, code) count once.
-    """
-    from app.core.unit_balancing import (
-        prep_key, build_title_map, REGULAR_START, REGULAR_END,
-    )
-    title_map = build_title_map()
-    out = {}
-    seen = set()
-    eps = 1e-6
-
-    for ev in events or []:
-        name = ev.get('faculty') or ev.get('assigned_faculty')
-        if not name or name == 'TBA':
-            continue
-        code = (ev.get('courseCode') or ev.get('baseCourseCode') or '').strip()
-        entry = out.setdefault(name, {"units": 0.0, "inside": 0.0, "outside": 0.0, "preps": set()})
-        if code:
-            entry["preps"].add(prep_key(code, title_map))
-
-        room   = (ev.get('room') or '').strip()
-        day    = ev.get('day', '')
-        period = ev.get('period', '') or ev.get('timeSlot', '') or ev.get('time', '')
-        if room and room.upper() != 'TBA':
-            key = (name, day, room, period, code)
-            if key in seen:
-                continue
-            seen.add(key)
-
-        try:
-            units = float(ev.get('units', 0) or 0)
-        except (TypeError, ValueError):
-            units = 0.0
-
-        inside = True
-        parts = str(period).split(' - ')
-        if len(parts) == 2:
-            start_h, end_h = _parse_time_str(parts[0]), _parse_time_str(parts[1])
-            if end_h <= REGULAR_START + eps or start_h >= REGULAR_END - eps:
-                inside = False
-
-        entry["units"] += units
-        entry["inside" if inside else "outside"] += units
-
-    return out
+        if allow_minors_dept_wide:
+            specs = f.get("specializations") or []
+            if any(
+                isinstance(sp, dict) and is_minor_course(str(sp.get("courseCode") or ""), department=department)
+                for sp in specs
+            ):
+                filtered.append(f)
+    if filtered:
+        assigner.faculty_list = filtered
 
 
 def generate_coordinator_schedule(
-    process_id, program, semester, selected_rooms, pre_booked_events, phase_order=None
+    process_id, program, semester, selected_rooms, pre_booked_events, phase_order=None, locked_events=None,
+    resume=None, policy_override=None, department="CCS",
+    selected_faculty=None, allow_minors_dept_wide=True,
+    assignment_strategy="time_first", strict_load_plan=False,
 ):
     """Generate a schedule scoped to one program, respecting previously
     approved schedules as pre-booked constraints.
@@ -1921,9 +3234,15 @@ def generate_coordinator_schedule(
         Coordinator-selected rooms {"lecture": [...], "lab": [...]}.
     pre_booked_events : list[dict]
         Events from all previously approved coordinator schedules.
+    resume : dict or None
+        Continue a failed attempt of this program (see prepare_resume).
+    policy_override : dict or None
+        {group: {setting: value}} placement-rule exceptions for THIS run only. Never saved.
     """
+    dept = effective_dept(department)
     if process_id:
         running_processes.add(process_id)
+        process_departments[process_id] = dept
     try:
         s = HierarchicalScheduler(process_id, phase_order=phase_order)
 
@@ -1931,7 +3250,20 @@ def generate_coordinator_schedule(
             if process_id: progress_state[process_id] = -2
             return "cancelled"
 
-        s.load_data_for_program(program, selected_rooms, semester_filter=semester)
+        s.load_data_for_program(program, selected_rooms, semester_filter=semester, department=dept)
+        s._owner = program
+        s._fingerprint0 = s._data_fingerprint(extra=pre_booked_events)
+
+        if policy_override:
+            problem = s.apply_policy_override(policy_override)
+            if problem:
+                if process_id:
+                    failure_details[process_id] = _failure_payload(
+                        "bad_rules", "These rule changes can't be used", [problem],
+                        fixes=[_fix("restart", "retry", "Try again without the rule changes",
+                                    "Runs with the standard placement rules.", recommended=True)])
+                    progress_state[process_id] = -1
+                return "impossible"
 
         logger.info(
             "Coordinator solve — program=%r semester requested=%r -> "
@@ -1946,14 +3278,10 @@ def generate_coordinator_schedule(
                 program, semester,
             )
             if process_id:
-                failure_details[process_id] = {
-                    "status": "failed",
-                    "failed_phase": None,
-                    "reasons": [f"No courses matched program '{program}' and semester '{semester}'."],
-                    "suggestions": [
-                        "Check the 'semester' field on this program's courses.",
-                    ],
-                }
+                failure_details[process_id] = _failure_payload(
+                    "no_courses", f"No courses found for {program}",
+                    [f"No courses matched program '{program}' and semester '{semester}'."],
+                    ["Check the 'semester' field on this program's courses."])
                 progress_state[process_id] = -1
             return "impossible"
 
@@ -1964,8 +3292,8 @@ def generate_coordinator_schedule(
             # pre-booked blocks land on the wrong indices and the solver books
             # right over them, causing room conflicts across programs.
             rooms_config = s.normalized_rooms
-            days = get_days()
-            time_cfg = get_time()
+            days = get_days(department)
+            time_cfg = get_time(department)
 
             occ_slots, sec_occ, nstp_occ, fac_bookings = events_to_pre_bookings(
                 pre_booked_events, rooms_config, days, time_cfg
@@ -1983,6 +3311,70 @@ def generate_coordinator_schedule(
                 "Injected %d pre-booked room keys and %d section keys",
                 len(occ_slots), len(sec_occ)
             )
+
+            # Remember how much of the selected rooms the approved schedules hold, so a failure can say so.
+            programs = {}
+            for e in pre_booked_events:
+                key = e.get("program") or "?"
+                programs[key] = programs.get(key, 0) + 1
+            share = {}
+            for rtype, room_list in (rooms_config or {}).items():
+                rt = str(rtype).lower()
+                used = sum(len(sl) for (t, _i), sl in s.occupied_slots.items() if t == rt)
+                share[rt] = (used, len(room_list) * len(days) * s.slots_per_day)
+            s._prebooked = {"programs": programs, "share": share}
+
+        # --- Optional Program Load Plan (load_first) ---
+        if assignment_strategy == "load_first":
+            from app.core.load_planner import get_plan, normalize_plan_entries
+            plan_doc = get_plan(dept, semester, program=program)
+            plan_entries = normalize_plan_entries((plan_doc or {}).get("entries"))
+            if not plan_entries:
+                if strict_load_plan:
+                    if process_id:
+                        failure_details[process_id] = _failure_payload(
+                            "load_plan",
+                            "Strict Load Plan requires a saved plan",
+                            [f"No saved Load Plan was found for {program} ({semester or 'this semester'})."],
+                            ["Open Load Plan, assign sections, and click Save Plan before generating in Strict mode."],
+                            fixes=[_fix("retry", "retry", "Open Load Plan", "Save a Load Plan first or disable Strict mode.", recommended=True)],
+                        )
+                        progress_state[process_id] = -1
+                    return "impossible"
+            else:
+                plan_assigner = FacultyAssigner(department=dept)
+                plan_assigner.load_faculty()
+                _filter_assigner_pool(
+                    plan_assigner, selected_faculty,
+                    allow_minors_dept_wide=allow_minors_dept_wide, department=dept,
+                )
+                plan_assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
+                if pre_booked_events and 'fac_bookings' in locals():
+                    plan_assigner.inject_pre_booked_faculty(fac_bookings)
+                    plan_assigner.inject_pre_booked_load(events_to_pre_booked_load(pre_booked_events, department=dept))
+                s.set_faculty_plan(plan_entries, plan_assigner, strict=strict_load_plan)
+                if pre_booked_events and 'fac_bookings' in locals():
+                    for fac_name, intervals in fac_bookings.items():
+                        for g_start, g_end in intervals:
+                            for slot in range(g_start, g_end):
+                                s.faculty_occupied[fac_name].add(slot)
+                mode_label = "strictly enforcing" if strict_load_plan else "loaded"
+                s.update_phase(0, 7, "Applying Load Plan…", detail=f"{mode_label.capitalize()} {len(plan_entries)} planned {program} section assignments")
+
+        if resume:
+            problem = s.apply_resume(resume.get("events"), resume.get("free_phases"),
+                                     resume.get("fingerprint"), resume.get("manual_events"))
+            if problem:
+                if process_id:
+                    failure_details[process_id] = _failure_payload(
+                        "stale_progress", "The earlier attempt can't be continued", [problem],
+                        fixes=[_fix("restart", "retry", "Start over",
+                                    "Runs everything again with the current courses, rooms and approved schedules.",
+                                    recommended=True)])
+                    progress_state[process_id] = -1
+                return "impossible"
+        elif locked_events:
+            s.inject_locked_events(locked_events)
 
         res = s.solve()
         if res == "cancelled":
@@ -2002,13 +3394,22 @@ def generate_coordinator_schedule(
         if res == "impossible":
             logger.error("Coordinator schedule generation failed: Impossible Constraints")
             if process_id:
+                failure_details[process_id] = _failure_payload(
+                    "unknown", "The solver stopped without a result",
+                    ["The solver reported impossible constraints but did not say which phase failed."],
+                    fixes=[_fix("retry", "retry", "Try again", "Runs the same settings once more. Nothing is changed.")])
                 progress_state[process_id] = -1
             return "impossible"
 
         # --- Faculty Assignment ---
         s.update_progress(97)
-        assigner = FacultyAssigner()
+        s.update_phase(7, 7, "Assigning Faculty (CP-SAT)...")
+        assigner = FacultyAssigner(department=dept)
         assigner.load_faculty()
+        _filter_assigner_pool(
+            assigner, selected_faculty,
+            allow_minors_dept_wide=allow_minors_dept_wide, department=dept,
+        )
         assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
 
         # Pre-populate faculty slots from approved schedules to prevent
@@ -2016,10 +3417,13 @@ def generate_coordinator_schedule(
         if pre_booked_events and 'fac_bookings' in locals():
             assigner.inject_pre_booked_faculty(fac_bookings)
             # ...and the LOAD they carry, so caps hold across programs
-            assigner.inject_pre_booked_load(events_to_pre_booked_load(pre_booked_events))
+            assigner.inject_pre_booked_load(events_to_pre_booked_load(pre_booked_events, department=dept))
 
         res = assigner.assign(res)
+        s.update_progress(98)
+        s.update_phase(7, 7, "Repairing sections...")
         res = _run_section_repair(s, assigner, res)
+        res = merge_contiguous_events(res)   # back-to-back halves -> one block
 
         # Log summary
         for row in assigner.load_summary():
@@ -2033,11 +3437,28 @@ def generate_coordinator_schedule(
 
         # Strip internal tracking keys
         for event in res:
-            for k in ('_start_slot', '_duration', '_room_type', '_room_idx'):
+            for k in ('_start_slot', '_duration', '_room_type', '_room_idx', '_locked', '_phase', '_resumed'):
                 event.pop(k, None)
 
-        schedule_dict.clear()
-        schedule_dict.update({str(e['schedule_id']): e for e in res})
+        try:
+            comp = audit_schedule_compliance(
+                res,
+                # With exceptions, check against the standing rules so any deviation shows up for the dean.
+                policy=get_policy(department=dept) if s._policy_override else s.policy,
+                courses=[c for _, c in s.all_courses],
+                relaxed_phases=s.relaxed_phases,
+                department=dept,
+            )
+            if s._policy_override:
+                comp["policyOverrides"] = copy.deepcopy(s._policy_override)
+            set_compliance_report(dept, comp, process_id)
+        except Exception:
+            logger.exception("Coordinator compliance audit failed")
+
+        set_schedule_dict(dept, res)
+        last_policy_override[dept] = {
+            "program": program, "override": copy.deepcopy(s._policy_override) if s._policy_override else None,
+        }
 
         if process_id:
             progress_state[process_id] = 100
@@ -2045,9 +3466,16 @@ def generate_coordinator_schedule(
     except Exception as e:
         logger.exception(e)
         if process_id:
+            failure_details[process_id] = _failure_payload(
+                "internal_error", "The solver hit an unexpected error",
+                [f"{type(e).__name__}: {e}"],
+                ["If this keeps happening, tell your admin and include this message."],
+                [_fix("retry", "retry", "Try again", "Runs the same settings once more. Nothing is changed.",
+                      recommended=True)])
             progress_state[process_id] = -1
         return "impossible"
     finally:
         if process_id:
             running_processes.discard(process_id)
             cancel_flags.discard(process_id)
+            pending_approvals.pop(process_id, None)

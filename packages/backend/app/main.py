@@ -3,11 +3,14 @@ load_dotenv()
 
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from google.api_core.exceptions import GoogleAPICallError, RetryError
 
 from app.core import firebase          # initialises Firebase on import
 from app.core.firebase import load_all_caches, get_cache_status
+from app.core.security import SecurityAndRateLimitMiddleware
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -25,22 +28,52 @@ from app.routers import (
     queue,
     approval,
     tours,
+    manual_plans,
+    departments,
+    super_admin,
+    load_plan,
+    activity,
 )
 
 app = FastAPI(title="ASSIGNA API", version="1.0.0")
 
+ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:4173",
+    "https://gcassigna.web.app",
+    "https://assigna.up.railway.app",
+]
+
+app.add_middleware(SecurityAndRateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:4173",
-        "https://gcassigna.web.app",        
-        "https://assigna.up.railway.app",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Return structured JSON (and CORS headers for allowed origins) on unexpected errors."""
+    if isinstance(exc, (GoogleAPICallError, RetryError)):
+        status_code = 503
+        detail = "Database temporarily unavailable or quota exceeded. Please try again in a moment."
+        logger.warning(f"Firestore error on {request.method} {request.url.path}: {exc}")
+    else:
+        status_code = 500
+        detail = "Internal server error."
+        logger.exception(f"Unhandled error on {request.method} {request.url.path}: {exc}")
+
+    headers = {}
+    origin = request.headers.get("origin")
+    if origin in ALLOWED_ORIGINS:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
+
+    return JSONResponse(status_code=status_code, content={"detail": detail}, headers=headers)
 
 @app.on_event("startup")
 def on_startup():
@@ -76,3 +109,8 @@ app.include_router(coordinator.router,       prefix="/coordinator",   tags=["Coo
 app.include_router(queue.router,             prefix="/queue",         tags=["Queue"])
 app.include_router(approval.router,          prefix="/approval",      tags=["Approval"])
 app.include_router(tours.router,             prefix="/tours",         tags=["Tours"])
+app.include_router(manual_plans.router,      prefix="/manual-plans",  tags=["Manual Plans"])
+app.include_router(departments.router,       prefix="/departments",   tags=["Departments"])
+app.include_router(super_admin.router,       prefix="/super-admin",   tags=["Super Admin"])
+app.include_router(load_plan.router,         prefix="/load-plan",     tags=["Load Plan"])
+app.include_router(activity.router,          prefix="/activity",      tags=["Activity"])

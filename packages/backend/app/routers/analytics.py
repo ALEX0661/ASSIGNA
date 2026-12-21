@@ -1,631 +1,48 @@
 from fastapi import APIRouter, Depends
 from app.core.auth import admin_only
-from app.core.globals import schedule_dict
+from app.core.departments import get_minor_prefixes, user_dept
+from app.core.globals import get_schedule_dict
 from app.core.firebase import get_faculty, get_courses, get_rooms, get_days, get_time
 from app.core.unit_balancing import evaluate_workload
+from app.core.scheduling_policy import (
+    ALL_DAYS, LUNCH_START, LUNCH_END, get_policy, classify_course_code, describe_category,
+    time_window_hours, _fmt_hour,
+)
+from app.routers.analytics_helpers import (
+    _extract_course_titles,
+    _extract_course_codes,
+    _get_active_faculty,
+    _is_other_dept,
+    _compute_specialization_coverage,
+    _parse_time,
+    _parse_slot,
+    _slots_overlap,
+    _are_merge_partners,
+    _count_conflicts,
+    _SAT_W_SPEC,
+    _SAT_W_DAY,
+    _SAT_W_TIME,
+    _norm_title,
+    _spec_rating_for,
+    _event_minutes,
+    _pref_window,
+    _is_part_time_fac,
+    _sat_band,
+    _satisfaction_analysis,
+    _NO_ROOM,
+    _pref_rooms,
+    _room_type_map,
+    _empty_room_compliance,
+    _room_compliance_analysis,
+    _build_load_reason,
+    _build_faculty_course_list,
+    _empty_distribution,
+    _build_suggestions,
+    _policy_pool,
+    _build_diagnostic_recommendations,
+)
 
 router = APIRouter()
-
-
-# ── Shared helpers ────────────────────────────────────────────────────────────
-
-def _extract_course_titles(specializations) -> set[str]:
-    """
-    Extract the set of normalised courseTitle strings from a faculty member's
-    specializations.  courseTitle is the stable match key — it survives course
-    code reassignments.
-
-    Falls back to courseCode for legacy entries that predate the title-based
-    system (i.e. entries with no courseTitle field).
-    """
-    titles: set[str] = set()
-    if isinstance(specializations, str):
-        # Very old format: comma-separated code string — treat codes as titles
-        for s in specializations.split(","):
-            t = s.strip()
-            if t:
-                titles.add(t.lower())
-    elif isinstance(specializations, list):
-        for item in specializations:
-            if isinstance(item, dict):
-                ct = (item.get("courseTitle") or "").strip()
-                if ct:
-                    titles.add(ct.lower())
-                else:
-                    # Legacy fallback
-                    cc = (item.get("courseCode") or "").strip()
-                    if cc:
-                        titles.add(cc.lower())
-            elif isinstance(item, str) and item.strip():
-                titles.add(item.strip().lower())
-    return titles
-
-
-def _extract_course_codes(specializations) -> set[str]:
-    """
-    Legacy helper — extracts raw courseCode strings.
-    Retained for backward-compatible callers; new code should use
-    _extract_course_titles() instead.
-    """
-    codes: set[str] = set()
-    if isinstance(specializations, str):
-        codes = {s.strip() for s in specializations.split(",") if s.strip()}
-    elif isinstance(specializations, list):
-        for item in specializations:
-            if isinstance(item, dict):
-                code = item.get("courseCode", "")
-                if code:
-                    codes.add(str(code).strip())
-            elif isinstance(item, str) and item.strip():
-                codes.add(item.strip())
-    return codes
-
-
-def _get_active_faculty() -> list:
-    """Return only non-archived faculty members."""
-    return [f for f in get_faculty() if not f.get("archived", False)]
-
-
-_OTHER_DEPT_PREFIXES = ("GEC", "MAT", "MATH", "NSTP", "PATHFIT", "PE")
-
-def _is_other_dept(course_code: str) -> bool:
-    upper = (course_code or "").strip().upper()
-    return any(upper.startswith(p) for p in _OTHER_DEPT_PREFIXES)
-
-
-def _compute_specialization_coverage(courses: list, active_faculty: list) -> list[dict]:
-    """
-    For every major course (GEC/MAT/MATH/NSTP/PATHFIT/PE excluded — those
-    aren't gated on specialization the same way, see faculty_assigner._is_eligible),
-    count how many active faculty list it as a specialization.
-
-    Matched by courseTitle (stable key) with courseCode fallback for legacy
-    faculty specialization entries that predate the title-based system.
-
-    Returns one row per course (courseCode kept distinct even when titles
-    collide, e.g. lecture/lab split records), sorted worst-coverage first
-    so zero-match courses surface at the top.
-    """
-    from collections import defaultdict as _dd
-    title_index: dict[str, int] = _dd(int)
-    for f in active_faculty:
-        for s in (f.get("specializations", []) or []):
-            ct = (s.get("courseTitle") or "").strip().lower() if isinstance(s, dict) else ""
-            cc = (s.get("courseCode",  "") if isinstance(s, dict) else str(s)).strip().lower()
-            key = ct if ct else cc
-            if key:
-                title_index[key] += 1
-
-    rows = []
-    seen_codes: set[str] = set()
-    for c in courses:
-        code = (c.get("courseCode") or "").strip()
-        if not code or code in seen_codes:
-            continue
-        if _is_other_dept(code):
-            continue
-        seen_codes.add(code)
-        title = (c.get("title") or "").strip()
-        ct, cc = title.lower(), code.lower()
-        count = title_index.get(ct) or title_index.get(cc) or 0
-        rows.append({
-            "courseCode":   code,
-            "title":        title or code,
-            "facultyCount": count,
-        })
-
-    rows.sort(key=lambda r: (r["facultyCount"], r["title"]))
-    return rows
-
-
-def _parse_time(raw: str):
-
-    import re
-    if not raw:
-        return None
-    raw = raw.strip()
-    m = re.match(r'^(\d{1,2}):(\d{2})\s*(AM|PM)?$', raw, re.IGNORECASE)
-    if not m:
-        return None
-    h, mn, meridiem = int(m.group(1)), int(m.group(2)), (m.group(3) or "").upper()
-    if meridiem == "PM" and h != 12:
-        h += 12
-    elif meridiem == "AM" and h == 12:
-        h = 0
-    return h * 60 + mn
-
-
-def _parse_slot(slot: str):
-    import re
-    if not slot:
-        return None
-    parts = re.split(r'(?<=[\dMmPpAa])\s*[-–]\s*(?=\d)', slot.strip(), maxsplit=1)
-    if len(parts) != 2:
-        return None
-    start = _parse_time(parts[0])
-    end   = _parse_time(parts[1])
-    if start is None or end is None:
-        return None
-    if end <= start:
-        end += 24 * 60
-    return (start, end)
-
-
-def _slots_overlap(a, b) -> bool:
-    if a is None or b is None:
-        return False
-    return a[0] < b[1] and b[0] < a[1]
-
-
-def _are_merge_partners(ea: dict, eb: dict) -> bool:
-    if not ea or not eb:
-        return False
-    if (ea.get("courseCode") and ea.get("courseCode") == eb.get("courseCode") and
-            ea.get("program") and ea.get("program") == eb.get("program") and
-            str(ea.get("year", "")) == str(eb.get("year", "")) and
-            ea.get("block") != eb.get("block") and
-            ea.get("room") and ea.get("room") != "TBA" and ea.get("room") == eb.get("room") and
-            ea.get("day") and ea.get("day") == eb.get("day") and
-            ea.get("period") and ea.get("period") == eb.get("period")):
-        return True
-    import re as _re
-    def _base(s): return _re.sub(r'-[A-Z]$', '', str(s or ''))
-    def _has(s):  return bool(_re.search(r'-[A-Z]$', str(s or '')))
-    sa, sb = str(ea.get("schedule_id") or ""), str(eb.get("schedule_id") or "")
-    if _has(sa) and _has(sb) and _base(sa) == _base(sb):
-        return True
-    return False
-
-
-def _count_conflicts(events: list) -> int:
-    from collections import defaultdict
-    room_sessions:    dict = defaultdict(list)
-    faculty_sessions: dict = defaultdict(list)
-    section_sessions: dict = defaultdict(list)
-    conflict_ids:     set  = set()
-
-    for e in events:
-        eid = str(
-            e.get("schedule_id") or e.get("id") or
-            f"{e.get('courseCode','')}-{e.get('block','')}-{e.get('session','')}-{e.get('day','')}"
-        ).strip("-")
-        if not eid:
-            continue
-        day  = (e.get("day",    "") or "").strip()
-        slot = (e.get("period", "") or e.get("timeSlot", "") or e.get("time", "") or "").strip()
-        room = (e.get("room",   "") or "").strip()
-        fac  = (e.get("faculty","") or "").strip()
-        prog = e.get("program", "")
-        year = str(e.get("year", ""))
-        block = e.get("block", "")
-        parsed = _parse_slot(slot)
-        
-        # Room conflicts (skip online/virtual rooms)
-        if room and room.upper() not in ("TBA", "ONLINE", "VIRTUAL", "ONLINE/VIRTUAL"):
-            room_sessions[(day, room)].append((parsed, slot, eid, e))
-        
-        # Faculty conflicts    
-        if fac and fac.upper() != "TBA":
-            faculty_sessions[(day, fac)].append((parsed, slot, eid, e))
-        
-        # Section conflicts (same program + year + block)
-        if prog and year and block:
-            section_sessions[(day, prog, year, block)].append((parsed, slot, eid, e))
-
-    def _mark_conflicts(sessions_map: dict) -> None:
-        for sessions in sessions_map.values():
-            n = len(sessions)
-            for i in range(n):
-                parsed_i, slot_i, eid_i, ev_i = sessions[i]
-                for j in range(i + 1, n):
-                    parsed_j, slot_j, eid_j, ev_j = sessions[j]
-                    if eid_i == eid_j:
-                        continue
-                    if _are_merge_partners(ev_i, ev_j):
-                        continue
-                    if parsed_i is not None and parsed_j is not None:
-                        if _slots_overlap(parsed_i, parsed_j):
-                            conflict_ids.add(eid_i)
-                            conflict_ids.add(eid_j)
-                    else:
-                        if slot_i and slot_i == slot_j:
-                            conflict_ids.add(eid_i)
-                            conflict_ids.add(eid_j)
-
-    _mark_conflicts(room_sessions)
-    _mark_conflicts(faculty_sessions)
-    _mark_conflicts(section_sessions)
-    return len(conflict_ids)
-
-
-# ── Satisfaction analysis ─────────────────────────────────────────────────────
-# NOTE: `assignmentScore` written by FacultyAssigner is a raw weighted score
-# (hundreds to thousands, negative when a cap/specialization rule is broken),
-# NOT a 0-1 value. Comparing it to 0.6 / 0.7 (as this file used to) made
-# "preferred days" and "in window" read ~100% for almost any schedule. The
-# helpers below measure satisfaction directly from the faculty's saved
-# preferences instead.
-
-_SAT_W_SPEC = 0.50
-_SAT_W_DAY  = 0.25
-_SAT_W_TIME = 0.25
-
-
-def _norm_title(t) -> str:
-    return " ".join(str(t or "").lower().split())
-
-
-def _spec_rating_for(fac: dict, code: str, title_norm: str) -> int:
-    """Specialization rating (1-5) this faculty holds for a course, 0 if none."""
-    code_u = (code or "").upper().strip()
-    for s in (fac.get("specializations") or []):
-        if not isinstance(s, dict):
-            continue
-        sc = (s.get("courseCode") or "").upper().strip()
-        if sc and sc == code_u:
-            return int(s.get("rating", 1) or 1)
-        if s.get("isUnmatched"):
-            continue
-        st = _norm_title(s.get("courseTitle"))
-        if st and title_norm and st == title_norm:
-            return int(s.get("rating", 1) or 1)
-    return 0
-
-
-def _event_minutes(e: dict):
-    slot = (e.get("period") or e.get("timeSlot") or e.get("time") or "")
-    slot = str(slot).strip()
-    return _parse_slot(slot) if slot else None
-
-
-def _pref_window(fac: dict):
-    """Preferred teaching window in minutes, or None if unset / full day."""
-    a, b = fac.get("preferredTimeStart"), fac.get("preferredTimeEnd")
-    if a is None and b is None:
-        return None
-    try:
-        a = float(a if a is not None else 7.0)
-        b = float(b if b is not None else 21.0)
-    except (TypeError, ValueError):
-        return None
-    if a <= 7.0 and b >= 21.0:
-        return None
-    return (a * 60, b * 60)
-
-
-def _is_part_time_fac(fac: dict) -> bool:
-    """True for part-time faculty ('part-time', 'Part-Time', 'part_time', ...)."""
-    status = str(fac.get("status") or "full-time").lower()
-    return "".join(ch for ch in status if ch.isalpha()) == "parttime"
-
-
-def _sat_band(score: float) -> str:
-    if score >= 80: return "great"
-    if score >= 60: return "good"
-    if score >= 40: return "fair"
-    return "poor"
-
-
-def _satisfaction_analysis(events: list, faculty_list: list, courses: list) -> dict:
-    """
-    Per-faculty and overall satisfaction, measured against saved preferences.
-
-    Components (0-100 each):
-      spec : how well the courses taught match the faculty's specialization
-             ratings (rating / 5, 0 when the course is not a specialization)
-      day  : share of sessions on preferredDays        (part-time only, if days are set)
-      time : share of sessions inside the preferred window (part-time only, if set)
-
-    Day/time preferences are only considered for PART-TIME faculty. Full-time
-    faculty are scored on specialization alone, even if they saved preferences.
-
-    Composite = weighted mean of the components that apply
-    (spec 50 %, day 25 %, time 25 %, re-normalised when day/time do not apply).
-    """
-    fac_by_name = {f.get("name"): f for f in faculty_list if f.get("name")}
-    title_by_code = {
-        (c.get("courseCode") or "").strip().upper(): _norm_title(c.get("title"))
-        for c in courses
-    }
-
-    stats: dict[str, dict] = {}
-    seen: set = set()
-    for e in events:
-        name = (e.get("faculty") or "TBA")
-        fac = fac_by_name.get(name)
-        if name == "TBA" or not fac:
-            continue
-        code = (e.get("courseCode") or "").strip()
-        day = (e.get("day") or "").strip()
-        rng = _event_minutes(e)
-        # merged sections appear as several events for one physical class
-        key = (name, code, day, e.get("period") or e.get("timeSlot") or e.get("time"))
-        if key in seen:
-            continue
-        seen.add(key)
-
-        s = stats.setdefault(name, {
-            "sessions": 0, "rating_sum": 0, "spec_hits": 0,
-            "day_evals": 0, "day_hits": 0, "time_evals": 0, "time_hits": 0,
-            "courses": set(), "days": set(),
-        })
-        title = title_by_code.get(code.upper()) or _norm_title(e.get("courseTitle") or e.get("title"))
-        rating = _spec_rating_for(fac, code, title)
-        s["sessions"] += 1
-        s["rating_sum"] += min(rating, 5)
-        if rating > 0:
-            s["spec_hits"] += 1
-        if code:
-            s["courses"].add(code)
-        if day:
-            s["days"].add(day)
-
-        # Preferences count for part-time faculty only; full-time are ignored.
-        if _is_part_time_fac(fac):
-            pref_days = fac.get("preferredDays") or []
-            if pref_days and day:
-                s["day_evals"] += 1
-                if day in pref_days:
-                    s["day_hits"] += 1
-
-            window = _pref_window(fac)
-            if window and rng:
-                s["time_evals"] += 1
-                if rng[0] >= window[0] and rng[1] <= window[1]:
-                    s["time_hits"] += 1
-
-    rows = []
-    for name, s in stats.items():
-        fac = fac_by_name[name]
-        n = s["sessions"] or 1
-        spec_score = s["rating_sum"] / (n * 5) * 100
-        day_score  = (s["day_hits"]  / s["day_evals"]  * 100) if s["day_evals"]  else None
-        time_score = (s["time_hits"] / s["time_evals"] * 100) if s["time_evals"] else None
-
-        parts = [(spec_score, _SAT_W_SPEC)]
-        if day_score  is not None: parts.append((day_score,  _SAT_W_DAY))
-        if time_score is not None: parts.append((time_score, _SAT_W_TIME))
-        composite = sum(v * w for v, w in parts) / sum(w for _, w in parts)
-
-        rows.append({
-            "name":           name,
-            "status":         fac.get("status", "full-time"),
-            "sessions":       s["sessions"],
-            "courses":        len(s["courses"]),
-            "teachingDays":   len(s["days"]),
-            "satisfaction":   round(composite, 1),
-            "band":           _sat_band(composite),
-            "specScore":      round(spec_score, 1),
-            "specMatchPct":   round(s["spec_hits"] / n * 100, 1),
-            "dayScore":       round(day_score, 1)  if day_score  is not None else None,
-            "timeScore":      round(time_score, 1) if time_score is not None else None,
-            "noSpecSessions": s["sessions"] - s["spec_hits"],
-            "offDaySessions": s["day_evals"] - s["day_hits"],
-            "offTimeSessions": s["time_evals"] - s["time_hits"],
-        })
-    rows.sort(key=lambda r: (r["satisfaction"], r["name"]))
-
-    def _avg(vals):
-        vals = [v for v in vals if v is not None]
-        return round(sum(vals) / len(vals), 1) if vals else None
-
-    tot_sessions = sum(s["sessions"] for s in stats.values())
-    tot_spec  = sum(s["spec_hits"] for s in stats.values())
-    tot_dev   = sum(s["day_evals"] for s in stats.values())
-    tot_dhit  = sum(s["day_hits"] for s in stats.values())
-    tot_tev   = sum(s["time_evals"] for s in stats.values())
-    tot_thit  = sum(s["time_hits"] for s in stats.values())
-
-    bands = {"great": 0, "good": 0, "fair": 0, "poor": 0}
-    for r in rows:
-        bands[r["band"]] += 1
-
-    return {
-        "rows": rows,
-        "summary": {
-            "totalFaculty":      len(rows),
-            "partTimeFaculty":   sum(1 for r in rows if _is_part_time_fac(fac_by_name[r["name"]])),
-            "avgSatisfaction":   _avg([r["satisfaction"] for r in rows]),
-            "avgSpec":           _avg([r["specScore"] for r in rows]),
-            "avgDay":            _avg([r["dayScore"] for r in rows]),
-            "avgTime":           _avg([r["timeScore"] for r in rows]),
-            "dayPrefFaculty":    sum(1 for r in rows if r["dayScore"]  is not None),
-            "timePrefFaculty":   sum(1 for r in rows if r["timeScore"] is not None),
-            "bands":             bands,
-            "specMatchPct":      round(tot_spec / tot_sessions * 100, 1) if tot_sessions else None,
-            "pctOnPreferredDays": round(tot_dhit / tot_dev * 100, 1) if tot_dev else None,
-            "pctInWindow":       round(tot_thit / tot_tev * 100, 1) if tot_tev else None,
-        },
-    }
-
-
-# ── Room compliance ───────────────────────────────────────────────────────────
-# Courses can carry preferredRoomLec / preferredRoomLab / preferredRoom
-# (comma-separated room names). The solver limits those sessions to the listed
-# rooms, so a session outside them usually means a manual edit or a special
-# placement path. This measures how often the schedule honours them.
-
-_NO_ROOM = {"", "tba", "online", "virtual", "online/virtual"}
-
-
-def _pref_rooms(course: dict, session: str) -> list:
-    s = (session or "").lower()
-    if "lab" in s:
-        raw = course.get("preferredRoomLab") or course.get("preferredRoom") or ""
-    elif "lec" in s:
-        raw = course.get("preferredRoomLec") or course.get("preferredRoom") or ""
-    else:
-        return []
-    if isinstance(raw, list):
-        raw = ",".join(str(x) for x in raw)
-    return [p.strip() for p in str(raw).split(",") if p.strip()]
-
-
-def _room_type_map(rooms) -> dict:
-    out: dict = {}
-    if isinstance(rooms, dict):
-        for k, v in rooms.items():
-            kind = "lab" if "lab" in str(k).lower() else "lecture"
-            for r in (v if isinstance(v, list) else []):
-                name = r if isinstance(r, str) else (r.get("name") if isinstance(r, dict) else None)
-                if name:
-                    out[str(name).strip().lower()] = kind
-    return out
-
-
-def _empty_room_compliance() -> dict:
-    return {
-        "rows": [], "violations": [], "typeMismatchRows": [], "byRoom": [],
-        "summary": {
-            "scheduledCourses": 0, "coursesWithPref": 0, "fullyRespected": 0,
-            "partial": 0, "broken": 0, "sessionsWithPref": 0,
-            "respectedSessions": 0, "violatedSessions": 0, "respectPct": None,
-            "causes": {"preferred_busy": 0, "preferred_free": 0, "unplaced": 0, "unknown": 0},
-            "typeMismatch": 0,
-        },
-    }
-
-
-def _room_compliance_analysis(events: list, courses: list, rooms) -> dict:
-    from collections import defaultdict
-
-    course_idx: dict = {}
-    for c in courses:
-        code = (c.get("courseCode") or "").strip().upper()
-        course_idx[(code, c.get("program"))] = c
-        course_idx.setdefault((code, None), c)
-    type_map = _room_type_map(rooms)
-
-    # occupancy per (room, day) so a miss can be explained
-    occ: dict = defaultdict(list)
-    for e in events:
-        rl = (e.get("room") or "").strip().lower()
-        day = (e.get("day") or "").strip()
-        rng = _event_minutes(e)
-        if rl not in _NO_ROOM and day and rng:
-            occ[(rl, day)].append(rng)
-
-    seen: set = set()
-    scheduled: set = set()
-    per_course: dict = {}
-    violations: list = []
-    mismatches: list = []
-    causes = {"preferred_busy": 0, "preferred_free": 0, "unplaced": 0, "unknown": 0}
-    by_room: dict = {}
-
-    for e in events:
-        code = (e.get("courseCode") or "").strip()
-        code_u = code.upper()
-        prog = e.get("program")
-        sess = e.get("session") or ""
-        room_raw = (e.get("room") or "").strip()
-        room_l = room_raw.lower()
-        day = (e.get("day") or "").strip()
-        period = e.get("period") or e.get("timeSlot") or e.get("time") or ""
-
-        key = (code_u, prog, str(e.get("year", "")), day, period, room_l, sess)
-        if key in seen:                 # merged sections = one physical class
-            continue
-        seen.add(key)
-
-        scheduled.add((code_u, prog))
-        course = course_idx.get((code_u, prog)) or course_idx.get((code_u, None))
-        if not course:
-            continue
-
-        prefs = _pref_rooms(course, sess)
-        placed = room_l not in _NO_ROOM
-        pl = [p.lower() for p in prefs]
-        ok = bool(prefs) and placed and room_l in pl
-
-        # room-type mismatch (ignore rooms the course explicitly asked for)
-        if placed and not ok and "practicum" not in sess.lower():
-            rtype = type_map.get(room_l)
-            want = "lab" if "lab" in sess.lower() else "lecture"
-            if rtype and rtype != want:
-                mismatches.append({
-                    "courseCode": code, "program": prog, "session": sess,
-                    "day": day, "period": period, "room": room_raw, "roomType": rtype,
-                })
-
-        if not prefs:
-            continue
-
-        pc = per_course.setdefault((code_u, prog), {
-            "courseCode": code, "title": course.get("title") or e.get("title") or "",
-            "program": prog,
-            "preferredLec": course.get("preferredRoomLec") or course.get("preferredRoom") or "",
-            "preferredLab": course.get("preferredRoomLab") or course.get("preferredRoom") or "",
-            "sessions": 0, "respected": 0, "violated": 0, "rooms": set(),
-        })
-        pc["sessions"] += 1
-        if placed:
-            pc["rooms"].add(room_raw)
-
-        for p in prefs:
-            br = by_room.setdefault(p, {"room": p, "courses": set(), "wanted": 0, "got": 0})
-            br["courses"].add(code_u)
-            br["wanted"] += 1
-            if room_l == p.lower():
-                br["got"] += 1
-
-        if ok:
-            pc["respected"] += 1
-            continue
-
-        pc["violated"] += 1
-        if not placed:
-            cause = "unplaced"
-        else:
-            rng = _event_minutes(e)
-            if not rng or not day:
-                cause = "unknown"
-            else:
-                busy = [p for p in pl if any(_slots_overlap(rng, r2) for r2 in occ.get((p, day), []))]
-                cause = "preferred_busy" if len(busy) == len(pl) else "preferred_free"
-        causes[cause] += 1
-        violations.append({
-            "courseCode": code, "title": course.get("title") or e.get("title") or "",
-            "program": prog, "block": e.get("block"), "session": sess,
-            "day": day, "period": period, "preferred": prefs,
-            "actual": room_raw or "TBA", "cause": cause,
-        })
-
-    rows = []
-    for pc in per_course.values():
-        status = ("respected" if pc["violated"] == 0
-                  else "broken" if pc["respected"] == 0 else "partial")
-        rows.append({**pc, "rooms": sorted(pc["rooms"]), "status": status})
-    order = {"broken": 0, "partial": 1, "respected": 2}
-    rows.sort(key=lambda r: (order[r["status"]], -r["violated"], r["courseCode"]))
-
-    sessions = sum(r["sessions"] for r in rows)
-    respected = sum(r["respected"] for r in rows)
-    by_room_rows = sorted(
-        [{"room": b["room"], "courses": len(b["courses"]), "wanted": b["wanted"], "got": b["got"]}
-         for b in by_room.values()],
-        key=lambda r: (-r["wanted"], r["room"]),
-    )[:8]
-
-    return {
-        "rows": rows,
-        "violations": violations[:80],
-        "typeMismatchRows": mismatches[:20],
-        "byRoom": by_room_rows,
-        "summary": {
-            "scheduledCourses":  len(scheduled),
-            "coursesWithPref":   len(rows),
-            "fullyRespected":    sum(1 for r in rows if r["status"] == "respected"),
-            "partial":           sum(1 for r in rows if r["status"] == "partial"),
-            "broken":            sum(1 for r in rows if r["status"] == "broken"),
-            "sessionsWithPref":  sessions,
-            "respectedSessions": respected,
-            "violatedSessions":  sessions - respected,
-            "respectPct":        round(respected / sessions * 100, 1) if sessions else None,
-            "causes":            causes,
-            "typeMismatch":      len(mismatches),
-        },
-    }
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -633,7 +50,9 @@ def _room_compliance_analysis(events: list, courses: list, rooms) -> dict:
 @router.get("/assignment-quality")
 def assignment_quality(user=Depends(admin_only)):
     """Post-solve analytics: auto-assign rate, avg score, preference compliance."""
-    if not schedule_dict:
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    if not sched:
         return {
             "totalSessions":      0,
             "autoAssigned":       0,
@@ -647,14 +66,14 @@ def assignment_quality(user=Depends(admin_only)):
             "perFaculty":         [],
         }
 
-    all_events = list(schedule_dict.values())
+    all_events = list(sched.values())
     total    = len(all_events)
-    events   = [e for e in all_events if not _is_other_dept(e.get("courseCode", ""))]
+    events   = [e for e in all_events if not _is_other_dept(e.get("courseCode", ""), dept)]
     auto     = [e for e in events if e.get("facultyAutoAssigned")]
     tba      = [e for e in events if e.get("faculty") == "TBA"]
     # Preference metrics are measured from the faculty's saved preferences.
     # (assignmentScore is a raw weighted score, not a 0-1 value.)
-    sat = _satisfaction_analysis(all_events, _get_active_faculty(), get_courses())
+    sat = _satisfaction_analysis(all_events, _get_active_faculty(dept), get_courses(dept))
     sat_sum = sat["summary"]
 
     fac_map: dict[str, dict] = {}
@@ -698,9 +117,9 @@ def assignment_quality(user=Depends(admin_only)):
 @router.get("/faculty-preview")
 def faculty_preview(user=Depends(admin_only)):
     """Pre-solve check: eligible faculty count per course, matched by courseTitle."""
-    from app.core.firebase import get_courses
-    courses = get_courses()
-    faculty = _get_active_faculty()
+    dept = user_dept(user)
+    courses = get_courses(dept)
+    faculty = _get_active_faculty(dept)
 
     # Build title → faculty pool map (title is the stable match key)
     title_pool: dict[str, list[str]] = {}
@@ -737,8 +156,10 @@ def workload(user=Depends(admin_only)):
       - load_pct     : assigned / effective_max as a 0-100 percentage
       - courses_detail: list of distinct course codes being taught (for tooltip)
     """
-    faculty_list = _get_active_faculty()
-    rows = evaluate_workload(faculty_list, schedule_dict)
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    faculty_list = _get_active_faculty(dept)
+    rows = evaluate_workload(faculty_list, sched)
 
     # Augment each row with extra interpretation fields
     for row in rows:
@@ -762,7 +183,7 @@ def workload(user=Depends(admin_only)):
         )
 
     # Also attach the list of distinct course codes per faculty from schedule_dict
-    faculty_courses = _build_faculty_course_list()
+    faculty_courses = _build_faculty_course_list(sched)
     for row in rows:
         row["course_list"] = sorted(faculty_courses.get(row["name"], []))
 
@@ -772,109 +193,26 @@ def workload(user=Depends(admin_only)):
 @router.get("/room-compliance")
 def room_compliance(user=Depends(admin_only)):
     """How often sessions land in the room their course was assigned."""
-    if not schedule_dict:
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    if not sched:
         return _empty_room_compliance()
-    return _room_compliance_analysis(list(schedule_dict.values()), get_courses(), get_rooms())
+    return _room_compliance_analysis(list(sched.values()), get_courses(dept), get_rooms(dept))
 
 
 @router.get("/faculty-satisfaction")
 def faculty_satisfaction(user=Depends(admin_only)):
     """How well the live schedule respects each faculty member's preferences."""
-    if not schedule_dict:
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    if not sched:
         return {"rows": [], "summary": {
             "totalFaculty": 0, "avgSatisfaction": None, "avgSpec": None,
             "avgDay": None, "avgTime": None, "dayPrefFaculty": 0,
             "timePrefFaculty": 0, "bands": {"great": 0, "good": 0, "fair": 0, "poor": 0},
             "specMatchPct": None, "pctOnPreferredDays": None, "pctInWindow": None,
         }}
-    return _satisfaction_analysis(list(schedule_dict.values()), _get_active_faculty(), get_courses())
-
-
-def _build_load_reason(
-    name: str,
-    assigned: float,
-    effective_max: float,
-    status: str,
-    courses: int,
-    overloaded: bool,
-) -> str:
-    """
-    Generate a short, human-readable explanation of a faculty member's load.
-
-    Examples:
-      "Teaching 5 distinct courses — tiered cap reduced to 18 units (was 24)."
-      "Part-time instructor. Cap is fixed at 15 units."
-      "Well within capacity at 14 / 24 units (58%)."
-      "OVERLOADED: 26 / 24 units. Likely teaching merged sections or extra blocks."
-    """
-    pct = round(assigned / effective_max * 100) if effective_max else 0
-
-    if overloaded:
-        excess = round(assigned - effective_max, 1)
-        base = f"OVERLOADED by {excess} units ({pct}% of cap). "
-        if courses >= 5:
-            base += (
-                f"Teaching {courses} distinct courses — cap is already at its lowest tier "
-                f"(18 units) but assignments still exceed it. Check for extra blocks or merged sections."
-            )
-        else:
-            base += (
-                f"Teaching {courses} course(s). "
-                "Possible cause: merged sections that were each counted separately, "
-                "or late manual assignments bypassing the unit cap."
-            )
-        return base
-
-    if status.lower() == "part-time":
-        if pct >= 90:
-            return (
-                f"Part-time instructor at {pct}% of the 15-unit cap ({assigned} / 15 units). "
-                "Near maximum — avoid adding more sessions."
-            )
-        return (
-            f"Part-time instructor. Assigned {assigned} of 15 allowed units ({pct}%). "
-            "Cap is fixed regardless of course count."
-        )
-
-    if courses >= 5:
-        return (
-            f"Teaching {courses} distinct courses — tiered cap is 18 units. "
-            f"Currently at {assigned} / 18 units ({pct}%). "
-            "High course variety is the primary driver of the reduced cap."
-        )
-    if courses >= 3:
-        return (
-            f"Teaching {courses} distinct courses — tiered cap is 21 units. "
-            f"Currently at {assigned} / 21 units ({pct}%). "
-            "Moderate course spread keeps the cap in the middle tier."
-        )
-    if pct >= 85:
-        return (
-            f"Approaching capacity: {assigned} / {effective_max} units ({pct}%). "
-            f"Teaching {courses} course(s). Consider this before adding more sessions."
-        )
-    if pct <= 30:
-        return (
-            f"Light load: {assigned} / {effective_max} units ({pct}%). "
-            f"Teaching {courses} course(s). Has significant headroom available."
-        )
-
-    return (
-        f"Normal load: {assigned} / {effective_max} units ({pct}%). "
-        f"Teaching {courses} distinct course(s)."
-    )
-
-
-def _build_faculty_course_list() -> dict[str, list[str]]:
-    """Return {faculty_name: [courseCode, ...]} from the live schedule."""
-    from collections import defaultdict
-    result: dict[str, set[str]] = defaultdict(set)
-    for ev in schedule_dict.values():
-        name = ev.get("faculty", "TBA")
-        code = ev.get("courseCode", "")
-        if name != "TBA" and code:
-            result[name].add(code)
-    return {k: sorted(v) for k, v in result.items()}
+    return _satisfaction_analysis(list(sched.values()), _get_active_faculty(dept), get_courses(dept))
 
 
 # ── NEW: Schedule distribution endpoint ───────────────────────────────────────
@@ -894,10 +232,12 @@ def schedule_distribution(user=Depends(admin_only)):
       peakDay        : str
       peakProgram    : str
     """
-    if not schedule_dict:
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    if not sched:
         return _empty_distribution()
 
-    all_events = list(schedule_dict.values())
+    all_events = list(sched.values())
 
     # ── By program ────────────────────────────────────────────────────────────
     from collections import defaultdict
@@ -975,7 +315,7 @@ def schedule_distribution(user=Depends(admin_only)):
 
     # ── Faculty coverage summary ──────────────────────────────────────────────
     # Exclude other-dept sessions from coverage stats (they're intentionally TBA)
-    major_events = [e for e in all_events if not _is_other_dept(e.get("courseCode", ""))]
+    major_events = [e for e in all_events if not _is_other_dept(e.get("courseCode", ""), dept)]
     covered = sum(1 for e in major_events if (e.get("faculty", "TBA") or "TBA") != "TBA")
     tba_cnt = len(major_events) - covered
     total_m = len(major_events)
@@ -1042,22 +382,6 @@ def schedule_distribution(user=Depends(admin_only)):
     }
 
 
-def _empty_distribution() -> dict:
-    return {
-        "byProgram":       [],
-        "byDay":           [],
-        "byType":          [],
-        "byYearLevel":     [],
-        "roomUtilisation": [],
-        "facultyCoverage": {"covered": 0, "tba": 0, "total": 0, "pct": 0},
-        "heatmap":         [],
-        "tbaCourses":      [],
-        "peakDay":         "N/A",
-        "peakProgram":     "N/A",
-        "totalSessions":   0,
-    }
-
-
 # ── NEW: Aggregated dashboard stats endpoint ──────────────────────────────────
 
 @router.get("/dashboard-stats")
@@ -1074,9 +398,10 @@ def dashboard_stats(user=Depends(admin_only)):
     """
     from collections import defaultdict
 
-    courses  = get_courses()
-    faculty  = get_faculty()
-    rooms    = get_rooms()
+    dept     = user_dept(user)
+    courses  = get_courses(dept)
+    faculty  = get_faculty(dept)
+    rooms    = get_rooms(dept)
 
     # ── Faculty ───────────────────────────────────────────────────────────────
     active_faculty = [f for f in faculty if not f.get("archived", False)]
@@ -1152,22 +477,21 @@ def dashboard_stats(user=Depends(admin_only)):
     }
 
     # ── Schedule state ────────────────────────────────────────────────────────
-    # We don't import the saved-schedule list here (requires a Firestore call),
-    # but we can report whether an in-memory schedule is currently loaded.
-    has_live_schedule = bool(schedule_dict)
-    total_sessions    = len(schedule_dict)
+    sched = get_schedule_dict(dept)
+    has_live_schedule = bool(sched)
+    total_sessions    = len(sched)
 
     schedule_health = {
         "hasLiveSchedule": has_live_schedule,
         "totalSessions":   total_sessions,
-        "conflictCount":   _count_conflicts(list(schedule_dict.values())) if has_live_schedule else 0,
+        "conflictCount":   _count_conflicts(list(sched.values())) if has_live_schedule else 0,
     }
 
     if has_live_schedule:
         # Faculty coverage for the live schedule
         major_events = [
-            e for e in schedule_dict.values()
-            if not _is_other_dept(e.get("courseCode", ""))
+            e for e in sched.values()
+            if not _is_other_dept(e.get("courseCode", ""), dept)
         ]
         covered   = sum(1 for e in major_events if (e.get("faculty", "TBA") or "TBA") != "TBA")
         total_maj = len(major_events)
@@ -1175,7 +499,7 @@ def dashboard_stats(user=Depends(admin_only)):
         schedule_health["tbaSessions"] = total_maj - covered
 
         # Workload health
-        workload_rows = evaluate_workload(active_faculty, schedule_dict)
+        workload_rows = evaluate_workload(active_faculty, sched)
         overloaded    = [r for r in workload_rows if r.get("overloaded")]
         near_cap      = [r for r in workload_rows if not r.get("overloaded") and r.get("load_pct", 0) >= 85]
         schedule_health["overloadedCount"] = len(overloaded)
@@ -1196,11 +520,10 @@ def dashboard_stats(user=Depends(admin_only)):
         schedule_health = schedule_health,
         active_faculty  = active_faculty,
         courses         = courses,
+        department      = dept,
     )
 
-    # Full per-course specialization coverage, worst-covered first — powers
-    # the "Course Specialization Coverage" chart on the dashboard.
-    specialization_coverage = _compute_specialization_coverage(courses, active_faculty)
+    specialization_coverage = _compute_specialization_coverage(courses, active_faculty, department=dept)
 
     return {
         "faculty":                 faculty_stats,
@@ -1212,212 +535,6 @@ def dashboard_stats(user=Depends(admin_only)):
     }
 
 
-def _build_suggestions(
-    faculty_stats:   dict,
-    course_stats:    dict,
-    room_stats:      dict,
-    schedule_health: dict,
-    active_faculty:  list,
-    courses:         list,
-) -> list[dict]:
-    """
-    Produce a prioritised list of actionable suggestions for the admin.
-
-    Each suggestion has:
-      id        : unique slug for React key
-      type      : "error" | "warning" | "info" | "success"
-      category  : "faculty" | "courses" | "rooms" | "schedule" | "system"
-      title     : short headline
-      body      : one-sentence explanation
-      action    : optional { label, href } CTA
-      priority  : int (lower = shown first)
-    """
-    tips: list[dict] = []
-
-    # ── System readiness ──────────────────────────────────────────────────────
-    if faculty_stats["total"] == 0:
-        tips.append({
-            "id": "no-faculty", "type": "error", "category": "system", "priority": 1,
-            "title": "No faculty loaded",
-            "body":  "Upload the faculty specialization matrix before running the scheduler.",
-            "action": {"label": "Go to Faculty", "href": "/dashboard/faculty"},
-        })
-
-    if course_stats["total"] == 0:
-        tips.append({
-            "id": "no-courses", "type": "error", "category": "system", "priority": 2,
-            "title": "No courses loaded",
-            "body":  "Upload the course list so the scheduler can generate a timetable.",
-            "action": {"label": "Go to Courses", "href": "/dashboard/courses"},
-        })
-
-    if room_stats["total"] == 0:
-        tips.append({
-            "id": "no-rooms", "type": "error", "category": "system", "priority": 3,
-            "title": "No rooms configured",
-            "body":  "Add lecture and lab rooms in Settings before running the scheduler.",
-            "action": {"label": "Go to Settings", "href": "/dashboard/settings"},
-        })
-
-    # ── Faculty gaps ──────────────────────────────────────────────────────────
-    if faculty_stats["withoutSpecializations"] > 0 and faculty_stats["total"] > 0:
-        n = faculty_stats["withoutSpecializations"]
-        tips.append({
-            "id": "no-specs", "type": "warning", "category": "faculty", "priority": 10,
-            "title": f"{n} faculty member{'s' if n > 1 else ''} without specializations",
-            "body":  "Faculty without specializations cannot be auto-assigned. Add their course preferences.",
-            "action": {"label": "Manage Faculty", "href": "/dashboard/faculty"},
-        })
-
-    if faculty_stats["partTime"] == 0 and faculty_stats["fullTime"] > 0 and course_stats["total"] > 0:
-        tips.append({
-            "id": "all-fulltime", "type": "info", "category": "faculty", "priority": 30,
-            "title": "All faculty are full-time",
-            "body":  "Consider adding part-time instructors to handle overflow or specialized courses.",
-            "action": {"label": "Add Faculty", "href": "/dashboard/faculty"},
-        })
-
-    # ── Room balance ──────────────────────────────────────────────────────────
-    if room_stats["lab"] == 0 and course_stats["coursesWithLab"] > 0:
-        tips.append({
-            "id": "no-lab-rooms", "type": "error", "category": "rooms", "priority": 4,
-            "title": "No lab rooms — but lab courses exist",
-            "body":  f"{course_stats['coursesWithLab']} courses require a lab room. Add lab rooms in Settings.",
-            "action": {"label": "Go to Settings", "href": "/dashboard/settings"},
-        })
-    elif room_stats["lab"] > 0 and course_stats["coursesWithLab"] > 0:
-        # Rough capacity check: each lab room handles ~26 slots/day (13 hours) / 6 slots per lab = ~4.3 sessions per day
-        from app.core.firebase import get_days, get_time
-        settings_time = get_time()
-        settings_days = get_days()
-        n_days = len(settings_days) or 6
-        start_t = int(settings_time.get("start_time", 7))
-        end_t = int(settings_time.get("end_time", 21))
-        slots_per_day = max(1, (end_t - start_t) * 2 - 2) # minus 2 for lunch
-        sessions_per_room_day = slots_per_day / 6 # 6 slots = 3 hours per lab session
-        
-        approx_lab_cap = room_stats["lab"] * (sessions_per_room_day * n_days)
-        approx_lab_demand = course_stats["coursesWithLab"] * 2  # ~2 sessions per lab course
-        if approx_lab_demand > approx_lab_cap:
-            tips.append({
-                "id": "lab-capacity", "type": "warning", "category": "rooms", "priority": 15,
-                "title": "Lab rooms may be undersupplied",
-                "body":  f"{course_stats['coursesWithLab']} lab courses vs {room_stats['lab']} lab rooms. Consider adding more labs.",
-                "action": {"label": "Go to Settings", "href": "/dashboard/settings"},
-            })
-
-    # ── Course distribution ───────────────────────────────────────────────────
-    # Only flag as imbalanced if 1st Sem vs 2nd Sem are very uneven — Midyear
-    # is intentionally small so it's excluded from this check entirely.
-    sem = course_stats.get("bySemester", {})
-    sem1 = sem.get("1st Semester", 0)
-    sem2 = sem.get("2nd Semester", 0)
-    if sem1 > 0 and sem2 > 0:
-        major_sem_max = max(sem1, sem2)
-        major_sem_min = min(sem1, sem2)
-        if major_sem_min / major_sem_max < 0.5:
-            low_sem = "1st Semester" if sem1 < sem2 else "2nd Semester"
-            tips.append({
-                "id": "sem-imbalance", "type": "info", "category": "courses", "priority": 25,
-                "title": f"Uneven course count between semesters",
-                "body":  f"'{low_sem}' has significantly fewer courses than the other. Review if this is intentional.",
-                "action": {"label": "View Courses", "href": "/dashboard/courses"},
-            })
-
-    # ── Schedule health ───────────────────────────────────────────────────────
-    if schedule_health["hasLiveSchedule"]:
-        if schedule_health["conflictCount"] > 0:
-            n = schedule_health["conflictCount"]
-            tips.append({
-                "id": "conflicts", "type": "error", "category": "schedule", "priority": 5,
-                "title": f"{n} scheduling conflict{'s' if n > 1 else ''} detected",
-                "body":  "Room or faculty double-bookings exist in the loaded schedule. Review and resolve.",
-                "action": {"label": "View Schedule", "href": "/dashboard/schedule"},
-            })
-
-        if schedule_health["tbaSessions"] > 0:
-            n = schedule_health["tbaSessions"]
-            tips.append({
-                "id": "tba-sessions", "type": "warning", "category": "schedule", "priority": 8,
-                "title": f"{n} unassigned session{'s' if n > 1 else ''} (TBA)",
-                "body":  "Some courses have no faculty assigned yet. Manually assign or re-run the scheduler.",
-                "action": {"label": "View Schedule", "href": "/dashboard/schedule"},
-            })
-
-        if schedule_health["overloadedCount"] > 0:
-            n    = schedule_health["overloadedCount"]
-            names = ", ".join(schedule_health.get("overloadedNames", [])[:3])
-            suffix = "…" if n > 3 else ""
-            tips.append({
-                "id": "overloaded", "type": "error", "category": "faculty", "priority": 6,
-                "title": f"{n} faculty member{'s' if n > 1 else ''} over unit cap",
-                "body":  f"{names}{suffix} exceed their maximum teaching load. Reassign sessions.",
-                "action": {"label": "Check Workload", "href": "/dashboard/analytics"},
-            })
-
-        if schedule_health["nearCapCount"] > 0 and schedule_health["overloadedCount"] == 0:
-            n = schedule_health["nearCapCount"]
-            tips.append({
-                "id": "near-cap", "type": "warning", "category": "faculty", "priority": 20,
-                "title": f"{n} faculty member{'s' if n > 1 else ''} approaching unit cap",
-                "body":  "These instructors are at ≥85% capacity. Avoid adding more sessions to them.",
-                "action": {"label": "Check Workload", "href": "/dashboard/analytics"},
-            })
-
-        cov = schedule_health["coveragePct"]
-        if cov == 100:
-            tips.append({
-                "id": "full-coverage", "type": "success", "category": "schedule", "priority": 40,
-                "title": "All sessions assigned",
-                "body":  "Every course has a faculty member assigned. The schedule is ready.",
-                "action": {"label": "View Schedule", "href": "/dashboard/schedule"},
-            })
-        elif cov >= 90:
-            tips.append({
-                "id": "high-coverage", "type": "info", "category": "schedule", "priority": 35,
-                "title": f"{cov}% of sessions assigned",
-                "body":  "Almost there — a few sessions remain unassigned. Check the TBA list.",
-                "action": {"label": "View Schedule", "href": "/dashboard/schedule"},
-            })
-    else:
-        # No schedule loaded
-        if faculty_stats["total"] > 0 and course_stats["total"] > 0 and room_stats["total"] > 0:
-            tips.append({
-                "id": "ready-to-run", "type": "success", "category": "system", "priority": 11,
-                "title": "System is ready to schedule",
-                "body":  "Faculty, courses, and rooms are all configured. Run the scheduler to generate a timetable.",
-                "action": {"label": "Run Scheduler", "href": "/dashboard/scheduler"},
-            })
-
-    # ── Specialization coverage check ─────────────────────────────────────────
-    coverage_rows  = _compute_specialization_coverage(courses[:200], active_faculty)
-    orphan_courses = [r for r in coverage_rows if r["facultyCount"] == 0]
-    if orphan_courses:
-        n = len(orphan_courses)
-        sample = ", ".join(c["title"] for c in orphan_courses[:3])
-        suffix = "…" if n > 3 else ""
-        course_list = [{"courseCode": c["courseCode"], "title": c["title"]} for c in orphan_courses]
-        tips.append({
-            "id": "orphan-courses", "type": "warning", "category": "faculty", "priority": 12,
-            "title": f"{n} course{'s' if n > 1 else ''} have no faculty with matching specializations",
-            # NOTE: these are all "major" courses by construction (_is_other_dept
-            # already filters out GEC/MAT/MATH/NSTP/PATHFIT/PE). The assigner's
-            # specialization gate (_is_eligible in faculty_assigner.py) is only
-            # a hard block for that minor-course set — for majors, a faculty
-            # member with no matching specialization is still eligible, just
-            # heavily penalized in scoring. So these will NOT reliably end up
-            # TBA; they'll likely be auto-assigned to a mismatched instructor
-            # instead. Do not claim guaranteed TBA here.
-            "body":  f"{sample}{suffix} — auto-assignment will likely still fill these with the least-loaded available faculty member even without a matching specialization, since the specialization requirement is only a hard rule for GEC/MAT/PE/NSTP courses. Add specializations so the right instructors get matched instead of a fallback pick.",
-            "action": {"label": "Update Specializations", "href": "/dashboard/faculty"},
-            "courses": course_list,
-        })
-
-    # Sort by priority (ascending) and cap at 6 visible suggestions
-    tips.sort(key=lambda t: t["priority"])
-    return tips[:8]
-
-
 # ── NEW: Pre-diagnostic feasibility check ─────────────────────────────────────
 
 @router.get("/pre-diagnostic")
@@ -1427,17 +544,18 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
 
     Runs purely on in-memory caches — no Firestore calls, no CP-SAT.
     Returns a structured verdict with per-check details and recommendations.
-
-    Accuracy note: catches definite failures (resource shortfalls, impossible
-    slot pools) with high confidence. Gray-zone interactions between multiple
-    constraints can only be detected by the actual solver.
     """
     from collections import defaultdict
     import math
 
-    courses_all = get_courses()
-    faculty_all = get_faculty()
-    rooms       = get_rooms()
+    dept        = user_dept(user)
+    pol         = get_policy(department=dept)
+    cats        = pol["categories"]
+    max_per_day = int(pol.get("maxSessionsPerDay", 2) or 2)
+
+    courses_all = get_courses(dept)
+    faculty_all = get_faculty(dept)
+    rooms       = get_rooms(dept)
 
     # Filter by semester if requested
     if semester:
@@ -1450,106 +568,90 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
     lab_rooms = rooms.get("lab",     []) if isinstance(rooms, dict) else []
 
     # ── Time grid ─────────────────────────────────────────────────────────────
-    settings_time   = get_time()
-    settings_days   = get_days()
+    settings_time   = get_time(dept)
+    settings_days   = list(get_days(dept) or [])
     n_days          = len(settings_days) or 6
+    active_days     = settings_days or list(ALL_DAYS[:6])
     start_t         = int(settings_time.get("start_time", 7))
     end_t           = int(settings_time.get("end_time", 21))
     slots_per_day   = (end_t - start_t) * 2  # e.g. (21 - 7) * 2 = 28
-    lunch_slots     = 2          # 11:30–12:30 blocked
-    usable_per_day  = max(1, slots_per_day - lunch_slots)
-    total_lec_slots = usable_per_day * n_days * max(len(lec_rooms), 1)
-    total_lab_slots = usable_per_day * n_days * max(len(lab_rooms), 1)
 
-    # ── Compute total slot-hours demanded ─────────────────────────────────────
-    # Lecture session: lec_u hours → lec_u * 2 slots (30-min granularity)
-    # Lab session: lab_u * 6 slots (lab unit = 3 hrs = 6 × 30-min slots) — but scheduler
-    #   uses lab_u * 3 hrs / 0.5 = lab_u * 6 slots when lab_u=1 gives count=2,dur=3
-    # Blocks are multiplied per-course
-
-    OTHER_PREFIXES = ("GEC", "MAT", "MATH", "NSTP", "PATHFIT", "PE")
-
+    # ── Compute total slot-hours demanded, grouped by the Scheduling Policy ───
     total_lec_demand = 0     # in 30-min slot-units
     total_lab_demand = 0
-    nstp_sessions    = []    # (blocks, slots_needed_per_session)
-    gec_sessions     = []
-    pe_sessions      = []
+    demand_by_cat    = defaultdict(int)      # lecture slot-units per category
+    cat_needed       = defaultdict(int)      # merged slots needed per category
+    cat_blocks       = defaultdict(int)      # raw block count per category
+    cat_durs         = defaultdict(list)     # typical session length (slots)
+    cat_max_total    = defaultdict(int)      # longest single lecture (slots)
+    cat_pairs        = defaultdict(int)      # block pairs that must share a slot
+    cat_unpaired     = defaultdict(int)      # odd leftover blocks (cannot pair)
     major_sessions: dict[str, list] = defaultdict(list)   # section_key → sessions
-    courses_no_lab_room  = []
-    courses_no_lec_room  = []
-    per_section_load: dict[str, int] = defaultdict(int)  # (prog, yr, blk) → total slots
+    per_section_load: dict[str, int] = defaultdict(int)   # (prog, yr, blk) → total slots
+
+    from app.core.scheduling_policy import course_contact_hours, course_is_online
 
     for c in courses:
         code = (c.get("courseCode") or "").upper()
-        try:
-            lec_u = float(c.get("unitsLecture", 0) or 0)
-            lab_u = float(c.get("unitsLab",     0) or 0)
-        except (ValueError, TypeError):
-            lec_u, lab_u = 0.0, 0.0
+        lec_h, lab_h, _, _ = course_contact_hours(c, pol)
+        is_online = course_is_online(c)
 
         blocks    = int(c.get("blocks", 1) or 1)
         yr        = int(c.get("yearLevel", 1) or 1)
         prog      = c.get("program", "Unknown")
-        is_nstp   = "NSTP" in code
-        is_gec    = code.startswith("GEC") or code.startswith("MAT")
-        is_pe     = "PE" in code or "PATHFIT" in code
+        cat_key   = classify_course_code(code, pol)
+        cat_cfg   = cats.get(cat_key, cats["MAJORS"])
+        merges    = bool(cat_cfg.get("mergeBlocks"))
+        is_nstp   = cat_key == "NSTP"
 
-        # Lecture slot demand
-        if lec_u > 0:
-            total_lec_slots_course = int(lec_u * 2)  # one session worth
-            # Scheduler splits > 3 slots into 2 sessions
-            n_lec_sessions = 2 if total_lec_slots_course > 3 and not is_nstp else 1
+        cat_blocks[cat_key] += blocks
+        cat_needed[cat_key] += math.ceil(blocks / 2) if merges else blocks
+        if merges and lec_h > 0:
+            cat_pairs[cat_key]    += blocks // 2
+            cat_unpaired[cat_key] += blocks % 2
+
+        # Lecture slot demand (skip physical room demand for onlineOnly courses)
+        if lec_h > 0:
+            total_lec_slots_course = int(round(lec_h * 2))
+            n_lec_sessions = 2 if total_lec_slots_course > 3 and total_lec_slots_course % 2 == 0 and not is_nstp else 1
             dur = total_lec_slots_course // n_lec_sessions if n_lec_sessions > 1 else total_lec_slots_course
             demand_per_block = dur * n_lec_sessions
 
-            # GEC and NSTP blocks are merged in pairs by the scheduler — two blocks
-            # share a single room slot, so actual room demand is halved.
-            # PE and majors are placed independently per block (no merging).
-            if is_gec or is_nstp:
-                # ceil so an odd block count still gets one unmerged slot
-                effective_blocks = math.ceil(blocks / 2)
-            else:
-                effective_blocks = blocks
+            if not is_online:
+                effective_blocks = math.ceil(blocks / 2) if merges else blocks
+                total_lec_demand += demand_per_block * effective_blocks
+                demand_by_cat[cat_key] += demand_per_block * effective_blocks
+                cat_durs[cat_key].append(dur)
+                cat_max_total[cat_key] = max(cat_max_total[cat_key], total_lec_slots_course)
 
-            total_lec_demand += demand_per_block * effective_blocks
-
-            if lab_u == 0 and not len(lec_rooms):
-                courses_no_lec_room.append(code)
-
-            for b in range(blocks):
-                blk = chr(ord('A') + b)
-                sk = f"{prog}_{yr}_{blk}"
-                if is_nstp:
-                    nstp_sessions.append({"blocks": 1, "dur": dur, "n": n_lec_sessions, "code": code})
-                elif is_gec:
-                    gec_sessions.append({"blocks": 1, "dur": dur, "n": n_lec_sessions, "code": code})
-                elif is_pe:
-                    # PE is placed at day edges after all other courses — its placement
-                    # depends on schedule density at solve time, not a fixed slot pool.
-                    # Don't add to per_section_load (wrong constraint model for PE).
-                    pe_sessions.append({"blocks": 1, "dur": dur, "n": n_lec_sessions, "code": code})
-                else:
+            if cat_key == "MAJORS":
+                for b in range(blocks):
+                    blk = chr(ord('A') + b)
+                    sk = f"{prog}_{yr}_{blk}"
                     per_section_load[sk] += demand_per_block
                     major_sessions[sk].append({"dur": dur, "n": n_lec_sessions, "type": "lec"})
 
-        # Lab slot demand
-        if lab_u > 0:
-            if lab_u == 1:
-                n_lab_sessions, lab_dur = 2, 3
-            else:
-                total_lab = int(lab_u * 6)
+        # Lab slot demand (skip physical room demand for onlineOnly courses)
+        if lab_h > 0:
+            total_lab = int(round(lab_h * 2))
+            if total_lab > 3 and total_lab % 2 == 0:
                 n_lab_sessions, lab_dur = 2, total_lab // 2
+            else:
+                n_lab_sessions, lab_dur = 1, total_lab
             demand_per_block = lab_dur * n_lab_sessions
-            total_lab_demand += demand_per_block * blocks
-
-            if not len(lab_rooms):
-                courses_no_lab_room.append(code)
+            if not is_online:
+                total_lab_demand += demand_per_block * blocks
 
             for b in range(blocks):
                 blk = chr(ord('A') + b)
                 sk = f"{prog}_{yr}_{blk}"
                 per_section_load[sk] += demand_per_block
                 major_sessions[sk].append({"dur": lab_dur, "n": n_lab_sessions, "type": "lab"})
+
+    lec_total        = sum(demand_by_cat.values())
+    strict_lec_share = (sum(v for k, v in demand_by_cat.items() if cats.get(k, {}).get("strictLunch")) / lec_total) if lec_total else 0
+    usable_lec       = max(1, slots_per_day - 2 * strict_lec_share)
+    usable_lab       = max(1, slots_per_day - (2 if cats["MAJORS"].get("strictLunch") else 0))
 
     # ── Build checks ──────────────────────────────────────────────────────────
     checks = []
@@ -1591,25 +693,28 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         })
 
     # 2. Lecture room capacity
-    actual_lec_slots = usable_per_day * n_days * len(lec_rooms)
+    actual_lec_slots = usable_lec * n_days * len(lec_rooms)
     lec_util = round(total_lec_demand / actual_lec_slots * 100, 1) if actual_lec_slots > 0 else 999
+    lunch_note = (f" Lunch (11:30 AM – 12:30 PM) is blocked for the categories with “never overlap lunch” on."
+                  if strict_lec_share > 0 else "")
     checks.append({
         "id":     "lecture_capacity",
         "label":  "Lecture room capacity",
         "status": "fail" if lec_util > 95 else "warn" if lec_util > 80 else "pass",
         "detail": (
             f"{total_lec_demand} lecture slot-units needed across {len(lec_rooms)} room(s) "
-            f"({actual_lec_slots} available) — {lec_util}% utilization."
+            f"({round(actual_lec_slots)} available) — {lec_util}% utilization."
             + (" Rooms are critically overbooked." if lec_util > 95
                else " Getting tight — consider adding a lecture room." if lec_util > 80
                else "")
+            + lunch_note
         ),
         "metric": {"value": lec_util, "label": "Lecture utilization", "unit": "%"},
     })
 
     # 3. Lab room capacity
     if has_lab_courses and len(lab_rooms) > 0:
-        actual_lab_slots = usable_per_day * n_days * len(lab_rooms)
+        actual_lab_slots = usable_lab * n_days * len(lab_rooms)
         lab_util = round(total_lab_demand / actual_lab_slots * 100, 1) if actual_lab_slots > 0 else 999
         checks.append({
             "id":     "lab_capacity",
@@ -1617,7 +722,7 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "status": "fail" if lab_util > 95 else "warn" if lab_util > 80 else "pass",
             "detail": (
                 f"{total_lab_demand} lab slot-units needed across {len(lab_rooms)} room(s) "
-                f"({actual_lab_slots} available) — {lab_util}% utilization."
+                f"({round(actual_lab_slots)} available) — {lab_util}% utilization."
                 + (" Lab rooms are critically overbooked." if lab_util > 95
                    else " Lab capacity is tight." if lab_util > 80
                    else "")
@@ -1625,95 +730,153 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "metric": {"value": lab_util, "label": "Lab utilization", "unit": "%"},
         })
 
-    # 4. NSTP slot pool check
-    # NSTP is restricted to Fri/Sat only. Multiple sections can run in parallel across rooms.
-    nstp_days = sum(1 for d in (settings_days or []) if d in ('Friday', 'Saturday'))
-    nstp_time_positions = nstp_days * 3  # up to 3 valid fixed offsets per active Fri/Sat
-    nstp_available_slots = nstp_time_positions * max(len(lec_rooms), 1)
-    nstp_total_blocks = sum(
-        int(c.get("blocks", 1) or 1)
-        for c in courses if "NSTP" in (c.get("courseCode") or "").upper()
-    )
-    # Each pair of blocks shares one slot → round up for odd block counts
-    nstp_sessions_needed = math.ceil(nstp_total_blocks / 2) if nstp_total_blocks > 0 else 0
-    if nstp_total_blocks > 0:
-        nstp_ok = nstp_sessions_needed <= nstp_available_slots
+    # 4. Slot pool per policy category (NSTP / GEC&MAT / PE)
+    pool_ids = {"NSTP": "nstp_slots", "GEC": "gec_slots", "PE": "pe_placement"}
+    pool_pct: dict[str, float] = {}
+    pool_cache: dict[str, dict] = {}
+    for key in ("NSTP", "GEC", "PE"):
+        if not cat_blocks.get(key):
+            continue
+        cat   = cats[key]
+        label = cat.get("label", key)
+        durs  = cat_durs.get(key) or [3]
+        typ   = max(1, round(sum(durs) / len(durs)))
+        pool  = _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ)
+        pool_cache[key] = pool
+        needed    = cat_needed[key]
+        positions = pool["positions"]
+        pct       = round(needed / max(positions, 1) * 100, 1)
+        pool_pct[key] = pct
+        dead      = positions == 0
+        if key == "PE":
+            status = "fail" if (dead or needed > positions) else "pass"
+        else:
+            status = "fail" if (dead or pct > 90 or positions < needed) else "warn" if pct > 70 else "pass"
+
+        days_txt = "/".join(d[:3] for d in pool["days"]) or "none"
+        merge_txt = (" (blocks pair up, so demand is halved)" if cat.get("mergeBlocks") else " (blocks are placed separately)")
+        if dead:
+            detail = f"{label}: {pool['why']}. These classes cannot be placed. Change this in Settings → Scheduling policy."
+        else:
+            detail = (
+                f"{label} — {describe_category(cat)}. "
+                f"{len(pool['days'])} active day(s) ({days_txt}) × {pool['per_day']} start position(s) a day "
+                f"× {max(len(lec_rooms), 1)} lecture room(s) = {positions} positions. "
+                f"{cat_blocks[key]} block(s) → {needed} slot(s) needed{merge_txt} — {pct}% of the pool."
+                + (" PE is placed last at the edges of the day, so this cannot be fully predicted before solving."
+                   if key == "PE" else "")
+                + (" Pool nearly exhausted or insufficient — high risk of failure." if status == "fail"
+                   else " Pool is getting tight." if status == "warn"
+                   else (" Pool has sufficient headroom." if key != "PE" else ""))
+            )
         checks.append({
-            "id":     "nstp_slots",
-            "label":  "NSTP slot pool",
-            "status": "pass" if nstp_ok else ("warn" if nstp_sessions_needed <= nstp_available_slots * 1.5 else "fail"),
-            "detail": (
-                f"NSTP restricted to Fri/Sat, 3 fixed time slots × {len(lec_rooms)} lecture room(s) "
-                f"= {nstp_available_slots} effective positions. "
-                f"{nstp_total_blocks} block(s) → {nstp_sessions_needed} merged slot(s) needed "
-                f"(blocks are paired, so demand is halved)."
-                + (" Fits comfortably." if nstp_ok
-                   else " Very tight — some NSTP sections may fail to place.")
-            ),
-            "metric": {"value": nstp_sessions_needed, "label": "merged slots needed", "unit": f"/ {nstp_available_slots}"},
+            "id":     pool_ids[key],
+            "label":  f"{label} slot pool" if key != "PE" else f"{label} placement",
+            "status": status,
+            "detail": detail,
+            "metric": {"value": pct, "label": f"{label} pool usage", "unit": "%"} if not dead else None,
+            "category": key,
         })
 
-    # 5. GEC/MAT slot pool check
-    # GEC/MAT restricted to Mon–Thu, 8 fixed start offsets per day.
-    # GEC_MAT is restricted to Mon-Thu. Valid offsets are based on specific clock hours.
-    # [7.0, 8.5, 10.0, 12.5, 14.0, 15.5, 17.5, 19.0]
-    gec_days = sum(1 for d in (settings_days or []) if d in ('Monday', 'Tuesday', 'Wednesday', 'Thursday'))
-    gec_offsets = [h for h in [7.0, 8.5, 10.0, 12.5, 14.0, 15.5, 17.5, 19.0] if start_t <= h < end_t]
-    gec_available = gec_days * len(gec_offsets) * max(len(lec_rooms), 1)
-    
-    gec_raw_blocks = sum(
-        int(c.get("blocks", 1) or 1)
-        for c in courses
-        if (c.get("courseCode") or "").upper().startswith(("GEC", "MAT"))
-    )
-    # Each pair of blocks shares one slot position (merged in scheduler)
-    gec_sessions_needed = math.ceil(gec_raw_blocks / 2) if gec_raw_blocks > 0 else 0
-    if gec_sessions_needed > 0:
-        gec_pct = round(gec_sessions_needed / max(gec_available, 1) * 100, 1)
+    # 5. Strict "never overlap lunch" (per category)
+    for key, cat in cats.items():
+        if not cat.get("strictLunch"):
+            continue
+        has_demand = bool(cat_blocks.get(key)) or (key == "MAJORS" and bool(per_section_load))
+        if not has_demand:
+            continue
+        label = cat.get("label", key)
+        durs  = cat_durs.get(key) or [3]
+        typ   = max(1, round(sum(durs) / len(durs)))
+        pool  = pool_cache.get(key) or _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ)
+        before, after = len(pool["starts_all"]), len(pool["starts"])
+        long_after = None
+        has_full = cat.get("mode") == "templates" and any(t["layout"] == "full" for t in cat.get("templates", []))
+        if has_full and cat_max_total.get(key):
+            long_h = cat_max_total[key] / 2.0
+            long_after = len([t for t in pool["starts_all"]
+                              if t + long_h <= LUNCH_START + 1e-9 or t >= LUNCH_END - 1e-9])
+        if after == 0:
+            status = "fail"
+            detail = (f"{label}: “never overlap lunch” is on, but no start time clears "
+                      f"{_fmt_hour(LUNCH_START)} – {_fmt_hour(LUNCH_END)} for a typical {typ / 2:g}-hour class. "
+                      f"Add a start time outside lunch or turn the rule off.")
+        elif long_after == 0:
+            status = "warn"
+            detail = (f"{label}: “never overlap lunch” is on and short classes fit ({after} of {before} start times), "
+                      f"but a full-day block of {cat_max_total[key] / 2:g} hours cannot avoid lunch. "
+                      f"Those courses will not be placed on a full-day template.")
+        elif before and after < max(2, math.ceil(before * 0.4)):
+            status = "warn"
+            detail = (f"{label}: “never overlap lunch” leaves only {after} of {before} start times "
+                      f"for a typical {typ / 2:g}-hour class. Placement will be tight.")
+        else:
+            status = "pass"
+            detail = (f"{label}: “never overlap lunch” is on. {after} of {before} start times clear "
+                      f"{_fmt_hour(LUNCH_START)} – {_fmt_hour(LUNCH_END)} for a typical {typ / 2:g}-hour class.")
         checks.append({
-            "id":     "gec_slots",
-            "label":  "GEC / MAT slot pool",
-            "status": "fail" if gec_pct > 90 or gec_available < gec_sessions_needed else "warn" if gec_pct > 70 else "pass",
-            "detail": (
-                f"GEC/MAT restricted to Mon–Thu, {len(gec_offsets)} valid time pattern(s) inside your {start_t}:00–{end_t}:00 window × {len(lec_rooms)} lecture room(s) "
-                f"across {gec_days} active Mon-Thu day(s) = {gec_available} effective positions. "
-                f"{gec_raw_blocks} block(s) → {gec_sessions_needed} merged slot(s) needed "
-                f"({gec_pct}% of pool). Note: the solver also enforces Mon↔Tue / Wed↔Thu "
-                f"pairing per course."
-                + (" Pool nearly exhausted or insufficient — high risk of failure." if gec_pct > 90 or gec_available < gec_sessions_needed
-                   else " Pool is getting tight." if gec_pct > 70
-                   else " Pool has sufficient headroom.")
-            ),
-            "metric": {"value": gec_pct, "label": "GEC/MAT pool usage", "unit": "%"},
+            "id":     f"strict_lunch_{key}",
+            "label":  f"Lunch rule — {label}",
+            "status": status,
+            "detail": detail,
+            "metric": {"value": round(after / before * 100) if before else 0, "label": "start times clear of lunch", "unit": "%"},
+            "category": key,
         })
 
-    # 5b. PE / PATHFIT informational note
-    # PE is placed LAST (Phase 7) at the edges of existing sessions on each day.
-    # Its feasibility depends entirely on schedule density at solve time — there is
-    # no fixed slot pool to check against. We report the count as an informational note.
-    pe_total_blocks = sum(
-        int(c.get("blocks", 1) or 1)
-        for c in courses
-        if "PE" in (c.get("courseCode") or "").upper() or "PATHFIT" in (c.get("courseCode") or "").upper()
-    )
-    if pe_total_blocks > 0:
+    # 6. Strict "blocks must merge" (per category)
+    for key, cat in cats.items():
+        if not (cat.get("mergeBlocks") and cat.get("strictMerge")):
+            continue
+        pairs = cat_pairs.get(key, 0)
+        if not pairs:
+            continue
+        label = cat.get("label", key)
+        pct   = pool_pct.get(key, lec_util)
+        status = "warn" if (pct > 60 or not has_lec_room) else "pass"
         checks.append({
-            "id":     "pe_placement",
-            "label":  "PE / PATHFIT placement",
-            "status": "pass",
+            "id":     f"strict_merge_{key}",
+            "label":  f"Merge rule — {label}",
+            "status": status,
             "detail": (
-                f"{pe_total_blocks} PE/PATHFIT block(s) found. "
-                "These are scheduled last, at the edges of existing sessions on each day. "
-                "Feasibility depends on how much free edge-time remains after all other courses are placed — "
-                "this cannot be accurately predicted before solving."
+                f"{label}: “blocks must merge” is on. {pairs} block pair(s) must share one room and time"
+                + (f"; {cat_unpaired[key]} odd block(s) have no partner and are placed alone" if cat_unpaired.get(key) else "")
+                + f". If a pair cannot find a common slot the course is left unscheduled instead of splitting. "
+                + (f"The pool is at {pct}%, so some pairs may not fit." if status == "warn"
+                   else f"The pool is at {pct}%, so pairs should fit.")
             ),
+            "metric": {"value": min(100, pct), "label": "pool used by merged pairs", "unit": "%"},
+            "category": key,
+        })
+
+    # 7. Where Major courses may go, and per-section daily load
+    maj_cat  = cats["MAJORS"]
+    maj_pool = _policy_pool(maj_cat, active_days, start_t, end_t, len(lec_rooms), 3)
+    section_days = len(maj_pool["days"])
+    if per_section_load and section_days == 0:
+        checks.append({
+            "id":     "majors_pattern",
+            "label":  "Major course days",
+            "status": "fail",
+            "detail": "Major courses: none of their allowed days or day templates are active this term, so they cannot be placed.",
             "metric": None,
+            "category": "MAJORS",
         })
+    elif per_section_load and maj_cat.get("mode") == "templates":
+        skipped = [t for t in maj_cat.get("templates", []) if not all(d in active_days for d in t["days"])]
+        if skipped:
+            checks.append({
+                "id":     "majors_pattern",
+                "label":  "Major course day templates",
+                "status": "warn",
+                "detail": (f"{len(skipped)} of {len(maj_cat['templates'])} day template(s) use a day that is switched off this term and "
+                           f"will be skipped. Major courses can only use {', '.join(d[:3] for d in maj_pool['days'])}."),
+                "metric": None,
+                "category": "MAJORS",
+            })
 
-    # 6. Per-section daily load check
-    # Each section has MAX_PHYSICAL_SESSIONS_PER_DAY = 2 physical sessions/day
-    # Total physical sessions per section ≤ 2 × n_days
-    max_sessions_per_section = 2 * n_days
+    # Each section may hold `max_per_day` physical sessions a day (Settings -> max sessions per day)
+    days_for_sections = section_days or n_days
+    max_sessions_per_section = max_per_day * days_for_sections
     overloaded_sections = []
     for sk, total_slots_sk in per_section_load.items():
         # Estimate number of sessions: total_slots / avg_duration (3 slots ≈ 1.5 hr)
@@ -1728,8 +891,8 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "label":  "Section daily limits",
             "status": "warn",
             "detail": (
-                f"{len(overloaded_sections)} section(s) may exceed the 2-sessions-per-day limit "
-                f"({sample}{'…' if len(overloaded_sections) > 3 else ''}). "
+                f"{len(overloaded_sections)} section(s) may exceed the {max_per_day}-sessions-per-day limit "
+                f"over {days_for_sections} usable day(s) ({sample}{'…' if len(overloaded_sections) > 3 else ''}). "
                 "The solver will try to spread them but may not always succeed."
             ),
             "metric": None,
@@ -1739,11 +902,11 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "id":     "section_overload",
             "label":  "Section daily limits",
             "status": "pass",
-            "detail": "All sections are within the 2 physical sessions per day limit.",
+            "detail": f"All sections are within the {max_per_day} physical sessions per day limit.",
             "metric": None,
         })
 
-    # 7. Faculty specialization coverage — matched by courseTitle (stable key)
+    # 8. Faculty specialization coverage — matched by courseTitle (stable key)
     title_spec_index: dict[str, int] = defaultdict(int)
     for f in active_faculty:
         for s in (f.get("specializations") or []):
@@ -1758,15 +921,22 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         cc = (c.get("courseCode") or "").strip().lower()
         return title_spec_index.get(ct) or title_spec_index.get(cc) or 0
 
-    major_codes = [
-        c for c in courses
-        if not any((c.get("courseCode") or "").upper().startswith(p) for p in OTHER_PREFIXES)
-    ]
+    def _is_major(c) -> bool:
+        code_u = (c.get("courseCode") or "").upper()
+        return classify_course_code(code_u, pol) == "MAJORS" and not _is_other_dept(code_u, dept)
+
+    major_codes = [c for c in courses if _is_major(c)]
     no_pool   = [c for c in major_codes if _title_spec_count(c) == 0]
     thin_pool = [c for c in major_codes if _title_spec_count(c) == 1]
 
     if no_pool:
         sample = ", ".join((c.get("title") or c.get("courseCode") or "") for c in no_pool[:4])
+        minor_prefixes = get_minor_prefixes(dept)
+        minor_clause = (
+            f"specialization is only a hard requirement for {'/'.join(minor_prefixes)}"
+            if minor_prefixes
+            else "no minor-course prefixes require strict specialization"
+        )
         checks.append({
             "id":     "faculty_coverage",
             "label":  "Faculty specialization coverage",
@@ -1775,7 +945,7 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
                 f"{len(no_pool)} major course(s) have no faculty with matching specializations "
                 f"({sample}{'…' if len(no_pool) > 4 else ''}). "
                 "The auto-assigner will most likely still fill these with the least-loaded available "
-                "faculty member (specialization is only a hard requirement for GEC/MAT/PE/NSTP), so expect "
+                f"faculty member ({minor_clause}), so expect "
                 "mismatched instructors, not TBA. Add specializations so the right people get them."
             ),
             "metric": {"value": len(no_pool), "label": "Unmatched courses", "unit": ""},
@@ -1802,12 +972,12 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "metric": {"value": covered_pct, "label": "Coverage", "unit": "%"},
         })
 
-    # 8. Overall faculty unit capacity
+    # 9. Overall faculty unit capacity
     total_unit_demand = sum(
         (float(c.get("unitsLecture", 0) or 0) + float(c.get("unitsLab", 0) or 0))
         * int(c.get("blocks", 1) or 1)
         for c in courses
-        if not any((c.get("courseCode") or "").upper().startswith(p) for p in OTHER_PREFIXES)
+        if _is_major(c)
     )
     total_faculty_capacity = sum(
         24.0 if f.get("status", "full-time") == "full-time" else 15.0
@@ -1873,104 +1043,16 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
             "failCount":        n_fail,
             "warnCount":        n_warn,
         },
+        "policy": {
+            "maxSessionsPerDay": max_per_day,
+            "rules": [
+                {"key": k, "label": cats[k].get("label", k), "summary": describe_category(cats[k])}
+                for k in ("NSTP", "GEC", "PE", "MAJORS")
+            ],
+        },
         "accuracy_note": (
             "This check catches definite resource shortfalls and constraint violations with high accuracy. "
             "It cannot predict interaction effects between multiple constraints or edge cases in the CP-SAT solver. "
             "A 'feasible' verdict does not guarantee a perfect schedule — always review the result after solving."
         ),
     }
-
-
-def _build_diagnostic_recommendations(checks, courses, faculty, lec_rooms, lab_rooms, semester):
-    import math
-    recs = []
-    check_map = {c["id"]: c for c in checks}
-
-    if check_map.get("data_completeness", {}).get("status") == "fail":
-        recs.append({
-            "priority": 1, "type": "blocker",
-            "title": "Fix missing data before scheduling",
-            "body": "The scheduler needs faculty, courses, and at least one lecture room. Add the missing items first.",
-        })
-
-    if check_map.get("lab_rooms_missing", {}).get("status") == "fail":
-        recs.append({
-            "priority": 2, "type": "blocker",
-            "title": "Add lab rooms in Settings",
-            "body": "Lab courses are configured but no lab rooms exist. Add at least one lab room or remove the lab unit values from those courses.",
-        })
-
-    lec_check = check_map.get("lecture_capacity", {})
-    if lec_check.get("status") in ("fail", "warn"):
-        metric = lec_check.get("metric", {}) or {}
-        util = metric.get("value", 0)
-        if util > 95:
-            recs.append({
-                "priority": 3, "type": "blocker",
-                "title": f"Add lecture rooms — current utilization is {util}%",
-                "body": f"With {len(lec_rooms)} lecture room(s), there is not enough physical space for all sessions. Add at least {max(1, math.ceil(len(lec_rooms) * (util / 100 - 1) + 1))} more room(s).",
-            })
-        else:
-            recs.append({
-                "priority": 5, "type": "suggestion",
-                "title": "Consider adding a lecture room as buffer",
-                "body": f"Lecture rooms are at {util}% utilization. A single additional room would give the solver more flexibility.",
-            })
-
-    lab_check = check_map.get("lab_capacity", {})
-    if lab_check.get("status") in ("fail", "warn"):
-        metric = lab_check.get("metric", {}) or {}
-        util = metric.get("value", 0)
-        recs.append({
-            "priority": 4 if util > 95 else 6, "type": "blocker" if util > 95 else "suggestion",
-            "title": f"Lab rooms at {util}% — {'critically ' if util > 95 else ''}overloaded",
-            "body": "Add more lab rooms or reduce the number of lab blocks. Lab sessions require contiguous multi-slot windows which are harder to place.",
-        })
-
-    if check_map.get("nstp_slots", {}).get("status") in ("fail", "warn"):
-        recs.append({
-            "priority": 3, "type": "warning",
-            "title": "Reduce NSTP sections or allow Friday/Saturday scheduling",
-            "body": "NSTP is pinned to Friday/Saturday with only 3 time-slot positions per active day. Ensure Friday or Saturday is enabled in Settings, or add more lecture rooms.",
-        })
-
-    if check_map.get("gec_slots", {}).get("status") in ("fail", "warn"):
-        metric = check_map.get("gec_slots", {}).get("metric", {}) or {}
-        pct = metric.get("value", 0)
-        recs.append({
-            "priority": 4, "type": "warning" if pct <= 90 else "blocker",
-            "title": f"GEC/MAT pool at {pct}% — reduce sections or add days",
-            "body": "GEC and MAT courses use a restricted set of fixed time patterns on Mon–Thu. Reducing blocks or splitting across semesters would help.",
-        })
-
-    if check_map.get("faculty_coverage", {}).get("status") == "warn":
-        recs.append({
-            "priority": 5, "type": "suggestion",
-            "title": "Add specializations to improve instructor matching",
-            "body": "Major courses with no matching faculty usually still get a fallback instructor (least-loaded available), just a poorly matched one. Add specializations now so the right instructors are picked.",
-        })
-
-    cap_check = check_map.get("faculty_capacity", {})
-    if cap_check.get("status") in ("fail", "warn"):
-        metric = cap_check.get("metric", {}) or {}
-        util = metric.get("value", 0)
-        recs.append({
-            "priority": 4, "type": "blocker" if util > 100 else "warning",
-            "title": f"Faculty load at {util}% — {'add faculty or reduce blocks' if util > 100 else 'monitor for overloads'}",
-            "body": (
-                "Total teaching units exceed faculty capacity. Some sessions will be TBA. "
-                "Add more faculty, reduce block counts, or split across semesters."
-                if util > 100 else
-                "Faculty are near maximum capacity. Expect some members to be near or over their unit cap post-scheduling."
-            ),
-        })
-
-    if not recs:
-        recs.append({
-            "priority": 99, "type": "success",
-            "title": "Configuration looks solid",
-            "body": "All pre-scheduling checks passed. Run the scheduler with confidence. Review the result for any solver-level edge cases.",
-        })
-
-    recs.sort(key=lambda r: r["priority"])
-    return recs

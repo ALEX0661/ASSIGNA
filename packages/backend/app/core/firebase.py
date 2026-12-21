@@ -132,75 +132,123 @@ def refresh_faculty_cache():
         _cache_status["faculty"] = "fallback"
 
 
-def refresh_rooms_cache():
+_rooms_by_dept = {}
+_time_by_dept  = {}
+_days_by_dept  = {}
+
+
+def refresh_rooms_cache(department: str = "CCS"):
     global _rooms_cache
+    from app.core.departments import effective_dept, scoped_doc_id, DEFAULT_DEPARTMENT
+    dept = effective_dept(department)
+    doc_id = scoped_doc_id("rooms", dept)
+    snap_key = "rooms" if dept == DEFAULT_DEPARTMENT else f"rooms_{dept}"
     try:
         def _fetch():
-            doc = db.collection("rooms").document("rooms").get()
-            return doc.to_dict() if doc.exists else None
-        result = _retry(_fetch, label="refresh_rooms_cache")
-        if result is not None:
+            doc = db.collection("rooms").document(doc_id).get()
+            return doc.to_dict() if doc.exists else {"lecture": [], "lab": []}
+        result = _retry(_fetch, label=f"refresh_rooms_cache({dept})")
+        _rooms_by_dept[dept] = result
+        if dept == DEFAULT_DEPARTMENT:
             _rooms_cache = result
-            _save_snapshot("rooms", _rooms_cache)
-        _cache_status["rooms"] = "live"
+            _cache_status["rooms"] = "live"
+        _save_snapshot(snap_key, result)
     except (GoogleAPICallError, RetryError) as e:
-        logger.error(f"refresh_rooms_cache: giving up, falling back to disk snapshot: {e}")
-        _rooms_cache = _load_snapshot("rooms", _rooms_cache)
-        _cache_status["rooms"] = "fallback"
+        logger.error(f"refresh_rooms_cache({dept}): falling back to disk snapshot: {e}")
+        fallback = _load_snapshot(snap_key, _rooms_by_dept.get(dept, {"lecture": [], "lab": []}))
+        _rooms_by_dept[dept] = fallback
+        if dept == DEFAULT_DEPARTMENT:
+            _rooms_cache = fallback
+            _cache_status["rooms"] = "fallback"
 
 
-def refresh_time_cache():
+def refresh_time_cache(department: str = "CCS"):
     global _time_cache
+    from app.core.departments import effective_dept, scoped_doc_id, DEFAULT_DEPARTMENT
+    dept = effective_dept(department)
+    doc_id = scoped_doc_id("time", dept)
+    snap_key = "time" if dept == DEFAULT_DEPARTMENT else f"time_{dept}"
     try:
         def _fetch():
-            doc = db.collection("settings").document("time").get()
-            return doc.to_dict() if doc.exists else None
-        result = _retry(_fetch, label="refresh_time_cache")
-        if result is not None:
+            doc = db.collection("settings").document(doc_id).get()
+            return doc.to_dict() if doc.exists else {"start_time": 7, "end_time": 21}
+        result = _retry(_fetch, label=f"refresh_time_cache({dept})")
+        _time_by_dept[dept] = result
+        if dept == DEFAULT_DEPARTMENT:
             _time_cache = result
-            _save_snapshot("time", _time_cache)
-        _cache_status["time"] = "live"
+            _cache_status["time"] = "live"
+        _save_snapshot(snap_key, result)
     except (GoogleAPICallError, RetryError) as e:
-        logger.error(f"refresh_time_cache: giving up, falling back to disk snapshot: {e}")
-        _time_cache = _load_snapshot("time", _time_cache)
-        _cache_status["time"] = "fallback"
+        logger.error(f"refresh_time_cache({dept}): falling back to disk snapshot: {e}")
+        fallback = _load_snapshot(snap_key, _time_by_dept.get(dept, {"start_time": 7, "end_time": 21}))
+        _time_by_dept[dept] = fallback
+        if dept == DEFAULT_DEPARTMENT:
+            _time_cache = fallback
+            _cache_status["time"] = "fallback"
 
 
-def refresh_days_cache():
+def refresh_days_cache(department: str = "CCS"):
     global _days_cache
+    from app.core.departments import effective_dept, scoped_doc_id, DEFAULT_DEPARTMENT
+    dept = effective_dept(department)
+    doc_id = scoped_doc_id("days", dept)
+    snap_key = "days" if dept == DEFAULT_DEPARTMENT else f"days_{dept}"
+    default_days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     try:
         def _fetch():
-            doc = db.collection("settings").document("days").get()
-            return doc.to_dict().get("days") if doc.exists else None
-        result = _retry(_fetch, label="refresh_days_cache")
-        if result is not None:
+            doc = db.collection("settings").document(doc_id).get()
+            return (doc.to_dict() or {}).get("days") or list(default_days) if doc.exists else list(default_days)
+        result = _retry(_fetch, label=f"refresh_days_cache({dept})")
+        _days_by_dept[dept] = result
+        if dept == DEFAULT_DEPARTMENT:
             _days_cache = result
-            _save_snapshot("days", _days_cache)
-        _cache_status["days"] = "live"
+            _cache_status["days"] = "live"
+        _save_snapshot(snap_key, result)
     except (GoogleAPICallError, RetryError) as e:
-        logger.error(f"refresh_days_cache: giving up, falling back to disk snapshot: {e}")
-        _days_cache = _load_snapshot("days", _days_cache)
-        _cache_status["days"] = "fallback"
+        logger.error(f"refresh_days_cache({dept}): falling back to disk snapshot: {e}")
+        fallback = _load_snapshot(snap_key, _days_by_dept.get(dept, list(default_days)))
+        _days_by_dept[dept] = fallback
+        if dept == DEFAULT_DEPARTMENT:
+            _days_cache = fallback
+            _cache_status["days"] = "fallback"
 
 
-def get_courses():
-    return _courses_cache
+def get_courses(department: str | None = None):
+    if department is None:
+        return _courses_cache
+    from app.core.departments import belongs_to_dept
+    return [c for c in _courses_cache if belongs_to_dept(c, department)]
 
 
-def get_faculty():
-    return _faculty_cache
+def get_faculty(department: str | None = None):
+    if department is None:
+        return _faculty_cache
+    from app.core.departments import belongs_to_dept
+    return [f for f in _faculty_cache if belongs_to_dept(f, department)]
 
 
-def get_rooms():
-    return _rooms_cache
+def get_rooms(department: str = "CCS"):
+    from app.core.departments import effective_dept
+    dept = effective_dept(department)
+    if dept not in _rooms_by_dept:
+        refresh_rooms_cache(dept)
+    return _rooms_by_dept.get(dept, _rooms_cache)
 
 
-def get_time():
-    return _time_cache
+def get_time(department: str = "CCS"):
+    from app.core.departments import effective_dept
+    dept = effective_dept(department)
+    if dept not in _time_by_dept:
+        refresh_time_cache(dept)
+    return _time_by_dept.get(dept, _time_cache)
 
 
-def get_days():
-    return _days_cache
+def get_days(department: str = "CCS"):
+    from app.core.departments import effective_dept
+    dept = effective_dept(department)
+    if dept not in _days_by_dept:
+        refresh_days_cache(dept)
+    return _days_by_dept.get(dept, _days_cache)
 
 
 def load_all_caches():

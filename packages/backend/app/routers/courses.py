@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from app.core.auth import admin_only, any_authenticated  # admin_only kept for any route that stays admin-exclusive
+from app.core.departments import belongs_to_dept, scoped_doc_id, user_dept
 from app.core.firebase import db, refresh_courses_cache, get_courses
 from app.models.course import Course, CourseUpdate
+from app.core.audit import log_activity, diff_fields, diff_specializations
 from google.cloud import firestore as fs
 import pandas as pd
 import io
@@ -9,6 +11,21 @@ import logging
 import base64
 
 logger = logging.getLogger("courses")
+
+COURSE_AUDIT_LABELS = {
+    "courseCode": "Course code", "title": "Title", "program": "Program",
+    "yearLevel": "Year level", "unitsLecture": "Lecture units", "unitsLab": "Lab units",
+    "blocks": "Blocks", "semester": "Semester",
+    "preferredRoom": "Assigned room", "preferredRoomLec": "Lecture room",
+    "preferredRoomLab": "Lab room", "onlineOnly": "Online class",
+}
+
+
+def _audit_course(action, user, dept, code, program, changes=None, details=""):
+    log_activity(action, user, "courses", f"{code} ({program})", dept, details,
+                 changes=changes, program=program, entity_type="course", entity_id=f"{code}_{program}")
+
+
 router = APIRouter()
 
 # ─── Column aliases (case-insensitive matching) ───────────────────────────────
@@ -28,7 +45,7 @@ COLUMN_ALIASES = {
 
 # ─── Template enforcement ─────────────────────────────────────────────────────
 
-# Only files using the official CCS Course List template are accepted.
+# Only files using the official Course List template are accepted.
 # The template has exactly these three sheets (any subset is also valid).
 TEMPLATE_SHEETS = ["First Semester", "Second Semester", "Midyear"]
 TEMPLATE_SHEETS_SET = set(TEMPLATE_SHEETS)
@@ -151,12 +168,14 @@ def _parse_excel(contents: bytes, sheet_name: str) -> list[dict]:
     return courses
 
 
-def _cascade_course_update(old_code: str, new_code: str, new_title: str = None):
+def _cascade_course_update(old_code: str, new_code: str, new_title: str = None, department: str = "CCS"):
     faculty_docs = db.collection("faculty").stream()
     batch = db.batch()
     batch_count = 0
     for doc in faculty_docs:
         data = doc.to_dict()
+        if not belongs_to_dept(data, department):
+            continue
         specs = data.get("specializations", [])
         changed = False
         for i, spec in enumerate(specs):
@@ -191,6 +210,8 @@ def _cascade_course_update(old_code: str, new_code: str, new_title: str = None):
         batch_count = 0
         for doc in sched_docs:
             data = doc.to_dict()
+            if not belongs_to_dept(data, department):
+                continue
             events = data.get("events", [])
             changed = False
             for ev in events:
@@ -211,12 +232,14 @@ def _cascade_course_update(old_code: str, new_code: str, new_title: str = None):
         if batch_count > 0:
             batch.commit()
 
-def _cascade_course_deletion(old_code: str):
+def _cascade_course_deletion(old_code: str, department: str = "CCS"):
     faculty_docs = db.collection("faculty").stream()
     batch = db.batch()
     batch_count = 0
     for doc in faculty_docs:
         data = doc.to_dict()
+        if not belongs_to_dept(data, department):
+            continue
         specs = data.get("specializations", [])
         changed = False
         for i, s in enumerate(specs):
@@ -246,6 +269,8 @@ def _cascade_course_deletion(old_code: str):
         batch_count = 0
         for doc in sched_docs:
             data = doc.to_dict()
+            if not belongs_to_dept(data, department):
+                continue
             events = data.get("events", [])
             changed = False
             for ev in events:
@@ -266,7 +291,8 @@ def _cascade_course_deletion(old_code: str):
 
 @router.get("/")
 def get_all_courses(semester: str = None, user=Depends(any_authenticated)):
-    courses = list(get_courses())  # served from in-memory cache (0 reads)
+    dept = user_dept(user)
+    courses = list(get_courses(dept))  # served from in-memory cache (0 reads)
     if semester:
         courses = [c for c in courses if c.get("semester", "1st Semester") == semester]
     return courses
@@ -275,16 +301,20 @@ def get_all_courses(semester: str = None, user=Depends(any_authenticated)):
 @router.post("/add")
 def add_course(data: Course, user=Depends(any_authenticated)):
     _require_program_access(user, data.program)
+    dept = user_dept(user)
     if "-COPY" in data.courseCode.upper():
         raise HTTPException(400, "Course code cannot contain '-COPY'")
-    existing = db.collection("courses").where("courseCode", "==", data.courseCode).get()
+    existing = [c for c in get_courses(dept) if c.get("courseCode") == data.courseCode]
     if existing:
-        conflict_title = existing[0].to_dict().get("title", "another course")
+        conflict_title = existing[0].get("title", "another course")
         raise HTTPException(400, f"This code is already used by '{conflict_title}'")
         
-    doc_id = f"{data.courseCode}_{data.program}"
+    doc_id = scoped_doc_id(f"{data.courseCode}_{data.program}", dept)
     ref = db.collection("courses").document(doc_id)
-    ref.set(data.dict())
+    payload = {**data.dict(), "department": dept}
+    ref.set(payload)
+    _audit_course("COURSE_CREATED", user, dept, data.courseCode, data.program,
+                  details=f"Added '{data.title}' ({data.unitsLecture}+{data.unitsLab} units, Year {data.yearLevel}, {data.semester})")
     refresh_courses_cache()
     return {"id": doc_id, "message": "Course added"}
 
@@ -292,10 +322,11 @@ def add_course(data: Course, user=Depends(any_authenticated)):
 @router.put("/update/{course_code}/{program}")
 def update_course(course_code: str, program: str, data: CourseUpdate, user=Depends(any_authenticated)):
     _require_program_access(user, program)
+    dept = user_dept(user)
     if getattr(data, "courseCode", None) and "-COPY" in data.courseCode.upper():
         raise HTTPException(400, "Course code cannot contain '-COPY'")
 
-    doc_id  = f"{course_code}_{program}"
+    doc_id  = scoped_doc_id(f"{course_code}_{program}", dept)
     doc_ref = db.collection("courses").document(doc_id)
     if not doc_ref.get().exists:
         raise HTTPException(404, "Course not found")
@@ -326,31 +357,53 @@ def update_course(course_code: str, program: str, data: CourseUpdate, user=Depen
         # Nothing actually changed — return success without hitting Firestore.
         return {"updated": doc_id}
 
+    _old_course = doc_ref.get().to_dict() or {}
+    _audit_new = {k: (None if v is fs.DELETE_FIELD else v) for k, v in update_data.items()}
     new_code = update_data.get("courseCode")
     new_title = update_data.get("title")
     code_changed = new_code and new_code != course_code
 
     if code_changed:
-        # Check global uniqueness of new code
-        existing = db.collection("courses").where("courseCode", "==", new_code).get()
+        # Check uniqueness of new code within this department
+        existing = [c for c in get_courses(dept) if c.get("courseCode") == new_code]
         if existing:
-            conflict_title = existing[0].to_dict().get("title", "another course")
+            conflict_title = existing[0].get("title", "another course")
             raise HTTPException(400, f"This code is already used by '{conflict_title}'")
             
         # Create new document and delete old one
         old_data = doc_ref.get().to_dict()
         old_data.update(update_data)
-        new_doc_id = f"{new_code}_{program}"
+        old_data["department"] = dept
+        new_doc_id = scoped_doc_id(f"{new_code}_{program}", dept)
         db.collection("courses").document(new_doc_id).set(old_data, merge=True)
         doc_ref.delete()
-        _cascade_course_update(course_code, new_code, new_title)
+        _cascade_course_update(course_code, new_code, new_title, department=dept)
         final_doc_id = new_doc_id
     else:
         doc_ref.update(update_data)
         if new_title:
-            _cascade_course_update(course_code, course_code, new_title)
+            _cascade_course_update(course_code, course_code, new_title, department=dept)
         final_doc_id = doc_id
 
+    _chg = diff_fields(_old_course, _audit_new, COURSE_AUDIT_LABELS)
+    _ROOM_FIELDS = {"preferredRoom", "preferredRoomLec", "preferredRoomLab", "onlineOnly"}
+    _changed_fields = {c["field"] for c in _chg}
+    _room_only = bool(_changed_fields) and _changed_fields <= _ROOM_FIELDS
+    if _room_only:
+        log_activity(
+            "COURSE_ROOM_ASSIGNED", user, "rooms",
+            f"{course_code} ({program})", dept,
+            changes=_chg, program=program,
+            entity_type="room", entity_id=f"{course_code}_{program}",
+        )
+    else:
+        _extra = " (updated linked faculty specializations and schedules)" if code_changed else ""
+        _audit_course(
+            "COURSE_CODE_CHANGED" if code_changed else "COURSE_UPDATED", user, dept,
+            course_code if not code_changed else f"{course_code} → {new_code}", program,
+            changes=_chg,
+            details=("; ".join(f"{c['label']}: {c['from']} → {c['to']}" for c in _chg) + _extra) if _chg else "",
+        )
     refresh_courses_cache()
     return {"updated": final_doc_id}
 
@@ -358,8 +411,9 @@ def update_course(course_code: str, program: str, data: CourseUpdate, user=Depen
 @router.delete("/delete/{course_code}/{program}")
 def delete_course(course_code: str, program: str, user=Depends(any_authenticated)):
     _require_program_access(user, program)
+    dept = user_dept(user)
 
-    doc_id  = f"{course_code}_{program}"
+    doc_id  = scoped_doc_id(f"{course_code}_{program}", dept)
     doc_ref = db.collection("courses").document(doc_id)
     if not doc_ref.get().exists:
         raise HTTPException(404, "Course not found")
@@ -367,9 +421,12 @@ def delete_course(course_code: str, program: str, user=Depends(any_authenticated
     from datetime import datetime
     data = doc_ref.get().to_dict()
     data["archivedAt"] = (datetime.utcnow().isoformat() + "Z")
+    data["archivedBy"] = user.get("email") or user.get("name") or user.get("uid") or ""
     db.collection("archived_courses").document(doc_id).set(data)
     doc_ref.delete()
-    _cascade_course_deletion(course_code)
+    _cascade_course_deletion(course_code, department=dept)
+    _audit_course("COURSE_DELETED", user, dept, course_code, program,
+                  details=f"Archived '{data.get('title', '')}'; faculty/schedule links marked unmatched")
     refresh_courses_cache()
     return {"deleted": doc_id, "archived": True}
 
@@ -377,7 +434,7 @@ def delete_course(course_code: str, program: str, user=Depends(any_authenticated
 @router.post("/upload")
 async def upload_courses_excel(file: UploadFile = File(...), user=Depends(any_authenticated)):
     """
-    Accepts the official CCS Course List template (.xlsx).
+    Accepts the official Course List template (.xlsx).
     Validates that every sheet in the file belongs to the known template sheets,
     then returns the valid sheet list and a base64-encoded copy of the file.
     """
@@ -397,7 +454,7 @@ async def upload_courses_excel(file: UploadFile = File(...), user=Depends(any_au
         raise HTTPException(400, "Invalid Excel file format or corrupted file.")
 
     # ── Template enforcement ──────────────────────────────────────────────────
-    # Reject any file whose sheets don't match the official CCS Course List
+    # Reject any file whose sheets don't match the official Course List
     # template.  Every sheet present must be one of the three template sheets;
     # stray sheets (e.g. from a generic spreadsheet) are not allowed.
     unrecognised = [s for s in sheets if s not in TEMPLATE_SHEETS_SET]
@@ -405,7 +462,7 @@ async def upload_courses_excel(file: UploadFile = File(...), user=Depends(any_au
         raise HTTPException(
             400,
             f"Wrong template — unrecognised sheet(s): {', '.join(repr(s) for s in unrecognised)}. "
-            "Please download and use the official CCS Course List template "
+            "Please download and use the official Course List template "
             f"(expected sheets: {', '.join(TEMPLATE_SHEETS)}).",
         )
 
@@ -477,6 +534,7 @@ def commit_uploaded_courses(data: dict, user=Depends(any_authenticated)):
 
     is_admin      = user.get("role") == "admin"
     coord_program = user.get("coordinatorProgram")
+    dept          = user_dept(user)
 
     saved  = 0
     failed = []
@@ -500,7 +558,7 @@ def commit_uploaded_courses(data: dict, user=Depends(any_authenticated)):
             failed.append({"course": c, "reason": f"Not authorized for program {program}"})
             continue
 
-        doc_id  = f"{code}_{program}"
+        doc_id  = scoped_doc_id(f"{code}_{program}", dept)
         ref     = db.collection("courses").document(doc_id)
         new_doc = {
             "courseCode":   code,
@@ -511,6 +569,7 @@ def commit_uploaded_courses(data: dict, user=Depends(any_authenticated)):
             "unitsLecture": _safe_int(c.get("unitsLecture"), 0),
             "unitsLab":     _safe_int(c.get("unitsLab"),     0),
             "semester":     _safe_str(c.get("semester"), "1st Semester"),
+            "department":   dept,
         }
 
         # commit() fully replaces the document (no merge=True below), so
@@ -534,6 +593,13 @@ def commit_uploaded_courses(data: dict, user=Depends(any_authenticated)):
         logger.exception("Firestore batch commit failed")
         raise HTTPException(500, f"Database error during commit: {exc}")
 
+    if saved:
+        _lines = []
+        if created_names: _lines.append(f"created {len(created_names)}: " + ", ".join(created_names[:12]))
+        if updated_names: _lines.append(f"updated {len(updated_names)}: " + ", ".join(updated_names[:12]))
+        if unchanged_names: _lines.append(f"unchanged {len(unchanged_names)}")
+        log_activity("COURSES_IMPORTED", user, "courses", "Excel import", dept, "; ".join(_lines),
+                     program=None if is_admin else coord_program, entity_type="course")
     refresh_courses_cache()
     return {
         "committed": saved,

@@ -10,11 +10,16 @@ from google.cloud import firestore
 
 from app.core.coordinator_auth import coordinator_only
 from app.core.auth import admin_only
-from app.core.firebase import db, get_courses, get_rooms, get_time, get_days, get_faculty
-from app.core.globals import schedule_dict, progress_state, running_processes, cancel_flags, failure_details
-from app.core.scheduler import generate_coordinator_schedule, validate_phase_order, DEFAULT_PHASE_ORDER
+from app.core.departments import DEFAULT_DEPARTMENT, belongs_to_dept, scoped_doc_id, user_dept
+from app.core.firebase import db, get_courses, get_rooms, get_time, get_days, get_faculty, refresh_faculty_cache
+from app.core.globals import (
+    get_schedule_dict, set_schedule_dict, get_compliance_report,
+    process_departments, progress_state, running_processes, cancel_flags, failure_details,
+)
+from app.core.scheduler import (generate_coordinator_schedule, validate_phase_order, DEFAULT_PHASE_ORDER,
+                                check_policy_override, prepare_resume, ResumeError, get_partial, last_policy_override)
 from app.core.event_cache import event_cache
-from app.core.audit import log_audit_event
+from app.core.audit import log_audit_event, log_activity, diff_fields
 from app.core.unit_balancing import evaluate_workload
 # Reuse the admin analytics helpers so coordinator numbers match the dean's.
 # ADJUST THIS ONE LINE if analytics.py lives somewhere other than app/routers/.
@@ -26,6 +31,14 @@ class GenerateScheduleRequest(BaseModel):
     # None (the default) means "use the tested default order" end-to-end —
     # this field is entirely opt-in.
     phase_order: list[str] | None = None
+    locked_events: list[dict] | None = None
+    # Continue a failed attempt of this program: {"from": process_id, "free_phases": [phase]}.
+    resume: dict | None = None
+    # Placement-rule exceptions for THIS generation only: {group: {setting: value}}. Never saved.
+    policy_override: dict | None = None
+    # Optional program-scoped Load Plan mode ("time_first" | "load_first")
+    assignment_strategy: str = "time_first"
+    strict_load_plan: bool = False
 
 class SaveScheduleRequest(BaseModel):
     name: str
@@ -40,11 +53,42 @@ class RoomSelectionRequest(BaseModel):
     lecture: list = []
     lab: list = []
 
-def _get_active_queue():
-    queues = db.collection("coordinator_queues").where("status", "==", "active").limit(1).get()
-    if not queues:
-        return None, None
-    return queues[0].id, queues[0].to_dict()
+class FacultyPoolRequest(BaseModel):
+    faculty: list[str] = []
+    allowMinorsDeptWide: bool = True
+
+class CoordFacultyUpdateRequest(BaseModel):
+    specializations: list[dict] | None = None
+    deloading: list[dict] | None = None
+
+class CoordLoadPlanSaveRequest(BaseModel):
+    semester: str | None = None
+    target_preps: int = 2
+    entries: dict = {}
+
+class CoordLoadPlanSuggestRequest(BaseModel):
+    semester: str | None = None
+    target_preps: int = 2
+    entries: dict = {}
+    save: bool = False
+
+
+def _get_selected_faculty(program: str, dept: str) -> tuple[list[str], bool]:
+    doc = db.collection("coordinator_faculty_selections").document(scoped_doc_id(program, dept)).get()
+    if doc.exists:
+        d = doc.to_dict() or {}
+        facs = [str(x).strip() for x in (d.get("faculty") or []) if str(x).strip()]
+        allow_minors = bool(d.get("allowMinorsDeptWide", True))
+        return facs, allow_minors
+    return [], True
+
+def _get_active_queue(department: str = "CCS"):
+    queues = db.collection("coordinator_queues").where("status", "==", "active").get()
+    for q in queues:
+        data = q.to_dict()
+        if belongs_to_dept(data, department):
+            return q.id, data
+    return None, None
 
 def _set_program_status(queue_id: str, program: str, new_status: str, only_if: str = None):
     """Update a single program's entry in a queue's flat programStatus map
@@ -67,13 +111,15 @@ def _set_program_status(queue_id: str, program: str, new_status: str, only_if: s
         "updatedAt": (datetime.utcnow().isoformat() + "Z")
     })
 
-def _verify_schedule_ownership(schedule_id: str, program: str):
+def _verify_schedule_ownership(schedule_id: str, program: str, dept: str | None = None):
     doc_ref = db.collection("coordinator_schedules").document(schedule_id)
     doc = doc_ref.get()
     if not doc.exists:
         raise HTTPException(status_code=404, detail="Schedule not found")
     data = doc.to_dict()
     if data.get("programCode") != program:
+        raise HTTPException(status_code=403, detail="Not authorized to access this schedule")
+    if dept is not None and not belongs_to_dept(data, dept):
         raise HTTPException(status_code=403, detail="Not authorized to access this schedule")
     return doc_ref, data
 
@@ -221,20 +267,17 @@ def list_schedules(
     limit: int = Query(None, ge=1, le=200),
 ):
     program = user.get("coordinatorProgram")
+    dept = user_dept(user)
     if not program:
         raise HTTPException(status_code=400, detail="User missing coordinatorProgram")
 
-    query = db.collection("coordinator_schedules").where("programCode", "==", program)
-    if limit:
-        # Note: Removing order_by to avoid needing a composite index which causes 500 errors.
-        query = query.limit(limit)
-        docs = query.stream()
-    else:
-        docs = query.stream()
+    docs = db.collection("coordinator_schedules").where("programCode", "==", program).stream()
 
     schedules = []
     for doc in docs:
         data = doc.to_dict()
+        if not belongs_to_dept(data, dept):
+            continue
         schedules.append({
             "id": doc.id,
             "name": data.get("name"),
@@ -247,29 +290,37 @@ def list_schedules(
             "rejectionFeedback": data.get("rejectionFeedback"),
             "unfinalizedNote": data.get("unfinalizedNote")
         })
+        if limit and len(schedules) >= limit:
+            break
     return schedules
 
 @router.get("/schedule/counts")
 def get_schedule_counts(user: dict = Depends(coordinator_only)):
-    """Status breakdown for the dashboard's stat card, without reading every
-    schedule document. Firestore's count() aggregation is billed as a single
-    read per query regardless of how many documents match, so this is 4
-    reads total (one per status + total) instead of one per schedule this
-    program has ever created — and that cost stays flat as history grows,
-    unlike GET /schedule/list without a limit."""
+    """Status breakdown for the dashboard's stat card scoped to this program & department."""
     program = user.get("coordinatorProgram")
+    dept = user_dept(user)
     if not program:
         raise HTTPException(status_code=400, detail="User missing coordinatorProgram")
 
-    base = db.collection("coordinator_schedules").where("programCode", "==", program)
-
-    def _count(query):
-        return query.count().get()[0][0].value
-
-    total = _count(base)
-    drafts = _count(base.where("status", "==", "draft"))
-    submitted = _count(base.where("status", "==", "submitted"))
-    approved = _count(base.where("status", "==", "approved"))
+    docs = (
+        db.collection("coordinator_schedules")
+        .where("programCode", "==", program)
+        .select(["status", "department"])
+        .stream()
+    )
+    total = drafts = submitted = approved = 0
+    for d in docs:
+        data = d.to_dict() or {}
+        if not belongs_to_dept(data, dept):
+            continue
+        total += 1
+        st = data.get("status")
+        if st == "draft":
+            drafts += 1
+        elif st == "submitted":
+            submitted += 1
+        elif st == "approved":
+            approved += 1
 
     return {"total": total, "drafts": drafts, "submitted": submitted, "approved": approved}
 
@@ -297,8 +348,9 @@ def generate(background_tasks: BackgroundTasks,
             raise HTTPException(status_code=400, detail=str(e))
         
     program = user.get("coordinatorProgram")
+    dept = user_dept(user)
     
-    queue_id, queue_doc = _get_active_queue()
+    queue_id, queue_doc = _get_active_queue(dept)
     if not queue_id:
         raise HTTPException(status_code=400, detail="No active queue found")
 
@@ -320,6 +372,24 @@ def generate(background_tasks: BackgroundTasks,
     if current_program != program:
         raise HTTPException(status_code=403, detail=f"Not your turn. It is currently {current_program}'s turn.")
 
+    # This run's rule exceptions are checked the way a save would be, but never saved. Check before the
+    # queue status flips to "generating", so a refusal doesn't leave it stuck there.
+    policy_override = req.policy_override or None
+    if policy_override:
+        t = get_time(dept)
+        _, problems = check_policy_override(policy_override, get_days(dept), t.get("start_time", 7), t.get("end_time", 21), department=dept)
+        if problems:
+            raise HTTPException(status_code=400, detail="\n".join(problems))
+
+    # Continue a failed attempt of this program instead of starting over.
+    phase_order, locked_events, resume = req.phase_order, req.locked_events, None
+    if isinstance(req.resume, dict) and req.resume.get("from"):
+        try:
+            phase_order, resume = prepare_resume(req.resume, semester, owner=program, locked_events=req.locked_events, department=dept)
+        except ResumeError as e:
+            raise HTTPException(status_code=e.status, detail=e.detail)
+        locked_events = None
+
     # So the rest of the queue can see you're actually running the solver
     # right now, not just sitting on your turn.
     _set_program_status(queue_id, program, "generating")
@@ -331,23 +401,137 @@ def generate(background_tasks: BackgroundTasks,
         .stream()
     for doc in approved_docs:
         data = doc.to_dict()
+        if not belongs_to_dept(data, dept):
+            continue
         pre_booked_events.extend(data.get("schedule", []))
 
     selected_rooms = None
-    room_doc = db.collection("coordinator_room_selections").document(program).get()
+    room_doc = db.collection("coordinator_room_selections").document(scoped_doc_id(program, dept)).get()
     if room_doc.exists:
         selected_rooms = room_doc.to_dict()
         selected_rooms.pop("updatedAt", None)
+        selected_rooms.pop("department", None)
 
+    selected_faculty, allow_minors_dept_wide = _get_selected_faculty(program, dept)
+    strategy = "load_first" if req.assignment_strategy == "load_first" else "time_first"
+
+    for stale in [k for k in failure_details if k not in running_processes and process_departments.get(k, "CCS") == dept]:
+        failure_details.pop(stale, None)    # nothing is running for this dept, so old diagnostics are stale
     process_id = str(uuid.uuid4())
+    process_departments[process_id] = dept
     progress_state[process_id] = 0  
     background_tasks.add_task(
         generate_coordinator_schedule,
-        process_id, program, semester, selected_rooms, pre_booked_events, req.phase_order
+        process_id, program, semester, selected_rooms, pre_booked_events, phase_order, locked_events,
+        resume, policy_override, dept,
+        selected_faculty or None, allow_minors_dept_wide, strategy, bool(req.strict_load_plan),
     )
 
     log_audit_event(queue_id, "GENERATION_STARTED", user, target_program=program, details=f"Started generating schedule")
     return {"process_id": process_id, "status": "started", "semester": semester, "academicYear": academic_year}
+
+def _coord_manual_context(program: str, department: str = DEFAULT_DEPARTMENT, fallback_semester: str = None):
+    """Load active queue semester, pre_booked_events, and selected_rooms for a coordinator."""
+    queue_id, queue_doc = _get_active_queue(department)
+    semester = (queue_doc.get("semester") if queue_doc else None) or fallback_semester
+    pre_booked_events = []
+    if queue_id:
+        approved_docs = db.collection("coordinator_schedules") \
+            .where("queueId", "==", queue_id) \
+            .where("status", "==", "approved") \
+            .stream()
+        for doc in approved_docs:
+            data = doc.to_dict()
+            if not belongs_to_dept(data, department):
+                continue
+            # Tagged so the manual modal can draw other programs' approved classes apart from this schedule.
+            pre_booked_events.extend(dict(ev, _source="approved") for ev in data.get("schedule", []))
+    selected_rooms = None
+    room_doc = db.collection("coordinator_room_selections").document(scoped_doc_id(program, department)).get()
+    if room_doc.exists:
+        selected_rooms = room_doc.to_dict()
+        selected_rooms.pop("updatedAt", None)
+        selected_rooms.pop("department", None)
+    return semester, selected_rooms, pre_booked_events
+
+
+@router.get("/schedule/manual/requirements")
+def get_coord_manual_requirements(
+    semester: str = None, phase_order: str = None, user: dict = Depends(coordinator_only)
+):
+    """Ordered course-block requirements for a coordinator's Interactive / Manual placement mode."""
+    from app.core.manual_placer import list_manual_requirements
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    sem, selected_rooms, pre_booked = _coord_manual_context(program, department=dept, fallback_semester=semester)
+    order_list = [p for p in phase_order.split(",") if p] if phase_order else None
+    return list_manual_requirements(
+        semester=sem,
+        program=program,
+        selected_rooms=selected_rooms,
+        phase_order=order_list,
+        pre_booked_events=pre_booked,
+        department=dept,
+    )
+
+
+@router.post("/schedule/manual/recommend")
+def post_coord_manual_recommend(data: dict, user: dict = Depends(coordinator_only)):
+    """Compute conflict-free placement recommendations for one coordinator requirement."""
+    from app.core.manual_placer import recommend_for_requirement
+    req_spec = data.get("requirement")
+    if not isinstance(req_spec, dict) or not req_spec.get("courseCode"):
+        raise HTTPException(status_code=400, detail="Missing or invalid 'requirement' payload.")
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    sem, selected_rooms, pre_booked = _coord_manual_context(program, department=dept, fallback_semester=data.get("semester"))
+    # Read-only extras that still count as occupied, e.g. the classes a failed attempt of theirs placed.
+    extra = data.get("pre_booked_events")
+    if isinstance(extra, list):
+        pre_booked = pre_booked + [e for e in extra if isinstance(e, dict)]
+    return recommend_for_requirement(
+        req_spec=req_spec,
+        locked_events=data.get("locked_events") or [],
+        semester=sem,
+        program=program,
+        selected_rooms=selected_rooms,
+        pre_booked_events=pre_booked,
+        include_custom=bool(data.get("include_custom", False)),
+        department=dept,
+        faculty_name=data.get("faculty") or None,
+    )
+
+
+@router.get("/schedule/failure/{process_id}")
+def get_coord_failure(process_id: str, user: dict = Depends(coordinator_only)):
+    """Why a solve failed: title, reasons, notes and the fixes the page can offer. null if there is nothing."""
+    dept = user_dept(user)
+    if process_id in process_departments and process_departments[process_id] != dept:
+        raise HTTPException(status_code=403, detail="Process belongs to another department.")
+    return {"failure": failure_details.get(process_id)}
+
+
+@router.get("/schedule/attempt/{process_id}")
+def get_coord_attempt(process_id: str, user: dict = Depends(coordinator_only)):
+    """Classes this coordinator's failed attempt had already placed, as read-only context for manual placement.
+    Only their own attempts are readable. Their manual pins are left out: the page already has those."""
+    part = get_partial(process_id, owner=user.get("coordinatorProgram"), department=user_dept(user))
+    if not part:
+        raise HTTPException(
+            status_code=410,
+            detail="That attempt's progress is no longer available. The server restarted or a newer "
+                   "attempt replaced it. Start over instead.")
+    internal = ("_start_slot", "_duration", "_room_type", "_room_idx", "_locked", "_resumed", "_phase")
+    events = []
+    for e in part["events"]:
+        if e.get("manualLocked"):
+            continue
+        ev = {k: v for k, v in e.items() if k not in internal}
+        ev["_locked"] = False
+        ev["_source"] = "attempt"
+        events.append(ev)
+    return {"events": events, "failed_phase": part.get("failed_phase"), "semester": part.get("semester")}
+
 
 @router.get("/schedule/phases")
 def get_coord_phases(user: dict = Depends(coordinator_only)):
@@ -368,6 +552,9 @@ def get_coord_phases(user: dict = Depends(coordinator_only)):
 
 @router.get("/schedule/status/{process_id}")
 def schedule_status(process_id: str, user: dict = Depends(coordinator_only)):
+    dept = user_dept(user)
+    if process_id in process_departments and process_departments[process_id] != dept:
+        raise HTTPException(status_code=403, detail="Process belongs to another department.")
     val = progress_state.get(process_id, None)
     program = user.get("coordinatorProgram")
     
@@ -375,7 +562,7 @@ def schedule_status(process_id: str, user: dict = Depends(coordinator_only)):
         return {"status": "not_found", "progress": 0}
         
     if val == -1:
-        queue_id, _ = _get_active_queue()
+        queue_id, _ = _get_active_queue(dept)
         _set_program_status(queue_id, program, "active", only_if="generating")
         detail = failure_details.get(process_id)
         if detail:
@@ -388,23 +575,13 @@ def schedule_status(process_id: str, user: dict = Depends(coordinator_only)):
             }
         return {"status": "failed", "progress": 0, "reasons": ["Unspecified constraint failure."]}
     if val == -2:
-        # Cancellation was requested (progress_state flips to -2 the instant
-        # /cancel is called), but generate_coordinator_schedule only notices
-        # cancel_flags — and removes itself from running_processes — between
-        # phases, which can lag the request. Reporting "cancelled" before that
-        # actually happens lets a client think it's safe to call /generate
-        # again while the old task is still physically running, which races
-        # /generate's running_processes check and produces a spurious 409.
-        # For the same reason, don't flip the queue status back to "active"
-        # until it's truly stopped — otherwise the rest of the queue would
-        # see the coordinator as idle while the solver is still crunching.
         if process_id in running_processes:
             return {"status": "stopping", "progress": 0}
-        queue_id, _ = _get_active_queue()
+        queue_id, _ = _get_active_queue(dept)
         _set_program_status(queue_id, program, "active", only_if="generating")
         return {"status": "cancelled", "progress": 0}
     if val == 100:
-        queue_id, _ = _get_active_queue()
+        queue_id, _ = _get_active_queue(dept)
         _set_program_status(queue_id, program, "active", only_if="generating")
         return {"status": "completed", "progress": 100}
         
@@ -412,6 +589,9 @@ def schedule_status(process_id: str, user: dict = Depends(coordinator_only)):
 
 @router.delete("/schedule/cancel/{process_id}")
 def cancel_schedule(process_id: str, user: dict = Depends(coordinator_only)):
+    dept = user_dept(user)
+    if process_id in process_departments and process_departments[process_id] != dept:
+        raise HTTPException(status_code=403, detail="Process belongs to another department.")
     cancel_flags.add(process_id)
     if process_id in progress_state:
         progress_state[process_id] = -2
@@ -419,17 +599,19 @@ def cancel_schedule(process_id: str, user: dict = Depends(coordinator_only)):
 
 @router.get("/schedule/result")
 def schedule_result(user: dict = Depends(coordinator_only)):
-    return {"schedule": list(schedule_dict.values())}
+    dept = user_dept(user)
+    return {"schedule": list(get_schedule_dict(dept).values()), "compliance": get_compliance_report(dept)}
 
 @router.post("/schedule/save")
 def save_schedule(req: SaveScheduleRequest, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
     uid = user.get("uid")
+    dept = user_dept(user)
     
     schedule_id = str(uuid.uuid4())
     now = (datetime.utcnow().isoformat() + "Z")
 
-    queue_id, queue_doc = _get_active_queue()
+    queue_id, queue_doc = _get_active_queue(dept)
     semester = queue_doc.get("semester") if queue_doc else None
     academic_year = queue_doc.get("academicYear") if queue_doc else None
 
@@ -442,7 +624,8 @@ def save_schedule(req: SaveScheduleRequest, user: dict = Depends(coordinator_onl
         "coordinatorId": uid,
         "semester": semester,
         "academicYear": academic_year,
-        "schedule": list(schedule_dict.values()),
+        "schedule": list(get_schedule_dict(dept).values()),
+        "department": dept,
         "selectedRooms": {},
         "version": 1,
         "versionHistory": [],
@@ -453,9 +636,14 @@ def save_schedule(req: SaveScheduleRequest, user: dict = Depends(coordinator_onl
         "approvedBy": None
     }
     
-    room_doc = db.collection("coordinator_room_selections").document(program).get()
+    room_doc = db.collection("coordinator_room_selections").document(scoped_doc_id(program, dept)).get()
     if room_doc.exists:
         doc_data["selectedRooms"] = room_doc.to_dict()
+
+    # If this schedule was generated with rule exceptions, say so on the draft so the dean can see them.
+    used = last_policy_override.get(dept) or {}
+    if used.get("program") == program and used.get("override"):
+        doc_data["policyOverrides"] = used["override"]
     
     db.collection("coordinator_schedules").document(schedule_id).set(doc_data)
     
@@ -464,39 +652,24 @@ def save_schedule(req: SaveScheduleRequest, user: dict = Depends(coordinator_onl
 @router.get("/schedule/{schedule_id}")
 def get_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    _, data = _verify_schedule_ownership(schedule_id, program)
-    
-    schedule_dict.clear()
-    for event in data.get("schedule", []):
-        schedule_dict[str(event.get("schedule_id", uuid.uuid4()))] = event
-        
+    dept = user_dept(user)
+    _, data = _verify_schedule_ownership(schedule_id, program, dept)
+    set_schedule_dict(dept, data.get("schedule", []))
     return data
 
 @router.put("/schedule/{schedule_id}")
 def save_schedule_inplace(schedule_id: str, payload: dict, user: dict = Depends(coordinator_only)):
-    """Save-in-place for the editor: persists the current in-memory
-    schedule_dict (populated by GET /schedule/{schedule_id}) back onto the
-    SAME doc — unlike POST /schedule/save which always mints a new draft —
-    and, same as the admin editor, archives the previous state as a new
-    version whenever the content actually changed.
-
-    Note: schedule_dict is a process-wide shared buffer (same one the admin
-    editor and every other coordinator's session read/write). It's loaded
-    fresh by GET /schedule/{schedule_id} right before editing starts, same
-    convention the rest of this file already uses — but two coordinators
-    (or a coordinator and an admin) editing at the same moment can still
-    clobber each other's in-memory buffer. Fine for now since each program
-    only has one active coordinator, but worth a per-session store later.
-    """
+    """Save-in-place for the editor: persists the department's current schedule
+    back onto the SAME doc and archives previous state as a new version when changed."""
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    dept = user_dept(user)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, dept)
     _require_editable(data)
 
-    current_events = payload.get("events") if payload and payload.get("events") else list(schedule_dict.values())
+    sched = get_schedule_dict(dept)
+    current_events = payload.get("events") if payload and payload.get("events") else list(sched.values())
     if payload and payload.get("events"):
-        schedule_dict.clear()
-        for ev in payload.get("events"):
-            schedule_dict[str(ev.get("schedule_id", uuid.uuid4()))] = ev
+        set_schedule_dict(dept, payload.get("events"))
     existing_events = data.get("schedule", [])
 
     current_fp  = _event_fingerprint(current_events)
@@ -555,13 +728,15 @@ def override_session(schedule_id: str, body: dict, user: dict = Depends(coordina
     admin_only. `force_override` is accepted but — same as the admin
     route — not currently acted on."""
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    dept = user_dept(user)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, dept)
     _require_editable(data)
 
+    sched = get_schedule_dict(dept)
     sid = body.get("schedule_id")
-    target = schedule_dict.get(str(sid))
+    target = sched.get(str(sid))
     if not target:
-        for ev in schedule_dict.values():
+        for ev in sched.values():
             if (ev.get("courseCode") == body.get("courseCode")
                     and ev.get("block") == body.get("block")
                     and ev.get("session") == body.get("session")):
@@ -576,7 +751,7 @@ def override_session(schedule_id: str, body: dict, user: dict = Depends(coordina
 
     if new_room and new_day and new_period:
         if new_room.lower() not in ("online", "tba"):
-            for ev in schedule_dict.values():
+            for ev in sched.values():
                 if ev is target:
                     continue
                 provisional_target = {**target, "room": new_room, "day": new_day, "period": new_period}
@@ -622,7 +797,8 @@ def restore_schedule_version(schedule_id: str, version: int, user: dict = Depend
     state (loaded into schedule_dict too), same as the admin editor's
     restore. The coordinator reviews and hits Save if they want to keep it."""
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    dept = user_dept(user)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, dept)
     _require_editable(data)
 
     version_history = data.get("versionHistory", [])
@@ -656,8 +832,7 @@ def restore_schedule_version(schedule_id: str, version: int, user: dict = Depend
         _write_version_snapshot(doc_ref, current_version, current_live_events)
         _prune_version_snapshots(doc_ref, {v.get("version") for v in version_history})
 
-    schedule_dict.clear()
-    schedule_dict.update({str(ev.get("schedule_id", uuid.uuid4())): ev for ev in restored_events})
+    set_schedule_dict(dept, restored_events)
 
     doc_ref.update({
         "schedule":            restored_events,
@@ -681,7 +856,7 @@ def get_schedule_version_diff(schedule_id: str, version: int, user: dict = Depen
     before it. Read-only — allowed regardless of draft/submitted/approved
     status, same as the admin editor's diff endpoint."""
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, user_dept(user))
 
     version_history = sorted(
         data.get("versionHistory", []),
@@ -710,7 +885,7 @@ def get_schedule_version_diff(schedule_id: str, version: int, user: dict = Depen
 @router.delete("/schedule/{schedule_id}")
 def delete_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, user_dept(user))
     
     if data.get("status") != "draft":
         raise HTTPException(status_code=400, detail="Only draft schedules can be deleted")
@@ -721,7 +896,7 @@ def delete_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
 @router.patch("/schedule/{schedule_id}/rename")
 def rename_schedule(schedule_id: str, req: RenameRequest, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, user_dept(user))
     
     doc_ref.update({
         "name": req.name,
@@ -752,9 +927,9 @@ def duplicate_schedule(schedule_id: str, req: DuplicateRequest, user: dict = Dep
     
     return {"message": "Schedule duplicated successfully", "id": new_id}
 
-def _term_conflict(program: str, academic_year, semester, exclude_id: str):
+def _term_conflict(program: str, academic_year, semester, exclude_id: str, department: str = DEFAULT_DEPARTMENT):
     """A program may only have one submitted-or-approved schedule per
-    academic term. Returns the conflicting schedule's dict, or None."""
+    academic term within the same department. Returns the conflicting schedule's dict, or None."""
     if not academic_year or not semester:
         return None
     docs = db.collection("coordinator_schedules") \
@@ -764,19 +939,21 @@ def _term_conflict(program: str, academic_year, semester, exclude_id: str):
         .where("status", "in", ["submitted", "approved"]) \
         .stream()
     for doc in docs:
-        if doc.id != exclude_id:
-            return doc.to_dict()
+        d = doc.to_dict()
+        if doc.id != exclude_id and belongs_to_dept(d, department):
+            return d
     return None
 
 @router.post("/schedule/{schedule_id}/submit")
 def submit_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    dept = user_dept(user)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, dept)
     
     if data.get("status") != "draft":
         raise HTTPException(status_code=400, detail="Only draft schedules can be submitted")
 
-    queue_id, queue_doc = _get_active_queue()
+    queue_id, queue_doc = _get_active_queue(dept)
     if not queue_id:
         raise HTTPException(status_code=400, detail="There is no active scheduling queue.")
         
@@ -797,11 +974,14 @@ def submit_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
 
     # Block submission if another schedule for the same term is already submitted/approved
     if queue_id:
-        existing = db.collection("coordinator_schedules") \
-            .where("programCode", "==", program) \
-            .where("queueId", "==", queue_id) \
-            .where("status", "in", ["submitted", "approved"]) \
+        existing = [
+            d for d in db.collection("coordinator_schedules")
+            .where("programCode", "==", program)
+            .where("queueId", "==", queue_id)
+            .where("status", "in", ["submitted", "approved"])
             .get()
+            if belongs_to_dept(d.to_dict(), dept)
+        ]
         if len(existing) > 0:
             raise HTTPException(status_code=400, detail=f"You already have a submitted or approved schedule in the active queue.")
     doc_ref.update({
@@ -819,7 +999,7 @@ def submit_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
 @router.post("/schedule/{schedule_id}/unsubmit")
 def unsubmit_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    doc_ref, data = _verify_schedule_ownership(schedule_id, program)
+    doc_ref, data = _verify_schedule_ownership(schedule_id, program, user_dept(user))
     
     if data.get("status") != "submitted":
         raise HTTPException(status_code=400, detail="Only submitted schedules can be unsubmitted")
@@ -835,23 +1015,37 @@ def unsubmit_schedule(schedule_id: str, user: dict = Depends(coordinator_only)):
 
 @router.get("/rooms")
 def get_global_rooms(user: dict = Depends(coordinator_only)):
-    return get_rooms()
+    return get_rooms(user_dept(user))
 
 @router.post("/rooms/select")
 def save_room_selection(req: RoomSelectionRequest, user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
+    dept = user_dept(user)
     doc_data = {
+        "program": program,
         "lecture": req.lecture,
         "lab": req.lab,
+        "department": dept,
         "updatedAt": (datetime.utcnow().isoformat() + "Z")
     }
-    db.collection("coordinator_room_selections").document(program).set(doc_data)
+    _ref = db.collection("coordinator_room_selections").document(scoped_doc_id(program, dept))
+    _old = _ref.get().to_dict() or {}
+    _ref.set(doc_data)
+    _chg = []
+    for _k, _lbl in (("lecture", "Lecture rooms"), ("lab", "Lab rooms")):
+        _a, _b = set(_old.get(_k) or []), set(doc_data.get(_k) or [])
+        for _r in sorted(_b - _a):
+            _chg.append({"field": _k, "label": f"{_lbl} added", "from": "—", "to": _r})
+        for _r in sorted(_a - _b):
+            _chg.append({"field": _k, "label": f"{_lbl} removed", "from": _r, "to": "—"})
+    log_activity("PROGRAM_ROOM_POOL_UPDATED", user, "rooms", f"{program} room pool", dept, changes=_chg, program=program, entity_type="room")
     return {"message": "Room selection saved successfully"}
 
 @router.get("/rooms/selected")
 def get_selected_rooms(user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    doc = db.collection("coordinator_room_selections").document(program).get()
+    dept = user_dept(user)
+    doc = db.collection("coordinator_room_selections").document(scoped_doc_id(program, dept)).get()
     if doc.exists:
         return doc.to_dict()
     return {"lecture": [], "lab": []}
@@ -859,32 +1053,449 @@ def get_selected_rooms(user: dict = Depends(coordinator_only)):
 @router.get("/courses")
 def get_coordinator_courses(user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
-    all_courses = get_courses()
+    dept = user_dept(user)
+    all_courses = get_courses(dept)
     filtered = [c for c in all_courses if c.get('program') == program]
-    # DEBUG: print it to the terminal too
-    print(f"DEBUG: program={program}, all_courses_len={len(all_courses)}, filtered_len={len(filtered)}")
-    # We must return a list because the frontend expects an array.
     return filtered
 
 @router.get("/faculty")
 def get_coordinator_faculty(include_archived: bool = False, user: dict = Depends(coordinator_only)):
-    """Full faculty roster for the coordinator's schedule view / session picker.
-
-    GET /faculty/ is scoped to the caller's own record for non-admins, which left
-    the picker with a single name. The roster is served from the same in-memory
-    cache the admin route uses (0 Firestore reads). SexAtBirth is not needed for
-    scheduling, so it is not sent to coordinators.
-    """
-    roster = list(get_faculty())
+    dept = user_dept(user)
+    roster = list(get_faculty(dept))
     if not include_archived:
         roster = [f for f in roster if not f.get("archived", False)]
     return [{k: v for k, v in f.items() if k != "SexAtBirth"} for f in roster]
+
+
+_COMMIT_DAY_ORDER = {
+    "Monday": 0, "Tuesday": 1, "Wednesday": 2,
+    "Thursday": 3, "Friday": 4, "Saturday": 5, "Sunday": 6,
+}
+
+
+def _get_external_faculty_commitments(program: str, dept: str) -> dict:
+    """Summarize faculty units, preps, programs, and sessions already locked by
+    OTHER programs' approved schedules in the active queue.
+
+    Uses `events_to_pre_booked_load` so unit/prep totals match the solver's
+    FacultyAssigner 1-to-1 (including merged-block deduplication).
+    """
+    from app.core.scheduler_helpers import events_to_pre_booked_load, _parse_time_str
+
+    queue_id, queue_doc = _get_active_queue(dept)
+    if not queue_id:
+        return {
+            "queueId": None,
+            "semester": None,
+            "academicYear": None,
+            "approvedPrograms": [],
+            "byFaculty": {},
+            "preBookedLoad": {},
+        }
+
+    ext_events: list[dict] = []
+    approved_programs: set[str] = set()
+    approved_docs = (
+        db.collection("coordinator_schedules")
+        .where("queueId", "==", queue_id)
+        .where("status", "==", "approved")
+        .stream()
+    )
+    prog_upper = str(program or "").strip().upper()
+    for doc in approved_docs:
+        data = doc.to_dict() or {}
+        if not belongs_to_dept(data, dept):
+            continue
+        pcode = str(data.get("programCode") or "").strip().upper()
+        if pcode and pcode == prog_upper:
+            continue
+        if pcode:
+            approved_programs.add(pcode)
+        for ev in data.get("schedule", []) or []:
+            if isinstance(ev, dict):
+                ext_events.append(ev)
+
+    raw_load = events_to_pre_booked_load(ext_events, department=dept)
+
+    sessions_by_fac: dict[str, list[dict]] = defaultdict(list)
+    programs_by_fac: dict[str, set[str]] = defaultdict(set)
+    seen_session: set[tuple] = set()
+
+    for ev in ext_events:
+        fname = str(ev.get("faculty") or ev.get("assigned_faculty") or "").strip()
+        if not fname or fname.upper() == "TBA":
+            continue
+        ev_prog = str(ev.get("program") or "").strip().upper()
+        if ev_prog:
+            programs_by_fac[fname].add(ev_prog)
+        code = str(ev.get("courseCode") or ev.get("baseCourseCode") or "").strip()
+        day = str(ev.get("day") or "").strip()
+        period = str(ev.get("period") or ev.get("timeSlot") or ev.get("time") or "").strip()
+        room = str(ev.get("room") or "TBA").strip()
+        block = str(ev.get("block") or "").strip()
+        session_type = str(ev.get("session") or "").strip()
+        year = ev.get("year")
+        dedup_key = (fname, day, period, room, code, ev_prog)
+        if dedup_key in seen_session:
+            # Merge block labels if same class is merged across blocks
+            for existing in sessions_by_fac[fname]:
+                if (
+                    existing["day"] == day
+                    and existing["period"] == period
+                    and existing["room"] == room
+                    and existing["courseCode"] == code
+                    and existing["program"] == ev_prog
+                ):
+                    if block and block not in existing["blocks"]:
+                        existing["blocks"].append(block)
+                        existing["blocks"].sort()
+                    break
+            continue
+        seen_session.add(dedup_key)
+        start_sort = 99.0
+        parts = period.split(" - ")
+        if len(parts) == 2:
+            try:
+                start_sort = float(_parse_time_str(parts[0]))
+            except Exception:
+                start_sort = 99.0
+        sessions_by_fac[fname].append({
+            "day": day,
+            "period": period,
+            "courseCode": code,
+            "title": str(ev.get("title") or ev.get("courseTitle") or "").strip(),
+            "program": ev_prog,
+            "year": year,
+            "blocks": [block] if block else [],
+            "room": room,
+            "session": session_type,
+            "units": round(float(ev.get("units", 0) or 0), 2),
+            "_sort": (_COMMIT_DAY_ORDER.get(day, 99), start_sort, code),
+        })
+
+    by_faculty: dict[str, dict] = {}
+    pre_booked_load: dict[str, dict] = {}
+    all_fac_names = set(raw_load.keys()) | set(sessions_by_fac.keys())
+    for fname in sorted(all_fac_names):
+        entry = raw_load.get(fname) or {}
+        units = round(float(entry.get("units", 0.0) or 0.0), 2)
+        inside = round(float(entry.get("inside", 0.0) or 0.0), 2)
+        outside = round(float(entry.get("outside", 0.0) or 0.0), 2)
+        preps = sorted(entry.get("preps") or [])
+        progs = sorted(programs_by_fac.get(fname, set()))
+        sess_list = sorted(sessions_by_fac.get(fname, []), key=lambda s: s["_sort"])
+        clean_sess = [{k: v for k, v in s.items() if k != "_sort"} for s in sess_list]
+        by_faculty[fname] = {
+            "units": units,
+            "inside": inside,
+            "outside": outside,
+            "preps": preps,
+            "programs": progs,
+            "sessionCount": len(clean_sess),
+            "sessions": clean_sess,
+        }
+        pre_booked_load[fname] = {
+            "units": units,
+            "inside": inside,
+            "outside": outside,
+            "preps": set(preps),
+            "programs": progs,
+        }
+
+    return {
+        "queueId": queue_id,
+        "semester": (queue_doc or {}).get("semester"),
+        "academicYear": (queue_doc or {}).get("academicYear"),
+        "approvedPrograms": sorted(approved_programs),
+        "byFaculty": by_faculty,
+        "preBookedLoad": pre_booked_load,
+    }
+
+
+@router.get("/faculty/commitments")
+def get_coordinator_faculty_commitments(user: dict = Depends(coordinator_only)):
+    """Return per-faculty units & weekly sessions already booked by other
+    approved programs in the active queue so the next Program Chair can plan
+    their faculty pool and load without overloading or guessing."""
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    info = _get_external_faculty_commitments(program, dept)
+    return {
+        "queueId": info["queueId"],
+        "semester": info["semester"],
+        "academicYear": info["academicYear"],
+        "approvedPrograms": info["approvedPrograms"],
+        "byFaculty": info["byFaculty"],
+    }
+
+
+@router.get("/faculty/selected")
+def get_selected_faculty_pool(user: dict = Depends(coordinator_only)):
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    facs, allow_minors = _get_selected_faculty(program, dept)
+    return {"faculty": facs, "allowMinorsDeptWide": allow_minors}
+
+
+@router.post("/faculty/select")
+def save_selected_faculty_pool(req: FacultyPoolRequest, user: dict = Depends(coordinator_only)):
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    clean_facs = sorted({str(x).strip() for x in (req.faculty or []) if str(x).strip()})
+    doc_data = {
+        "faculty": clean_facs,
+        "allowMinorsDeptWide": bool(req.allowMinorsDeptWide),
+        "department": dept,
+        "program": program,
+        "updatedAt": (datetime.utcnow().isoformat() + "Z"),
+    }
+    _fref = db.collection("coordinator_faculty_selections").document(scoped_doc_id(program, dept))
+    _fold = _fref.get().to_dict() or {}
+    _fref.set(doc_data)
+    _fa, _fb = set(_fold.get("faculty") or []), set(clean_facs)
+    _fchg = []
+    if _fb - _fa: _fchg.append({"field": "faculty", "label": "Faculty pool added", "from": "—", "to": ", ".join(sorted(_fb - _fa))})
+    if _fa - _fb: _fchg.append({"field": "faculty", "label": "Faculty pool removed", "from": ", ".join(sorted(_fa - _fb)), "to": "—"})
+    if bool(_fold.get("allowMinorsDeptWide")) != bool(req.allowMinorsDeptWide):
+        _fchg.append({"field": "allowMinorsDeptWide", "label": "Dept-wide minors", "from": str(bool(_fold.get("allowMinorsDeptWide"))), "to": str(bool(req.allowMinorsDeptWide))})
+    log_activity("PROGRAM_FACULTY_POOL_UPDATED", user, "faculty", f"{program} faculty pool", dept, changes=_fchg, program=program, entity_type="faculty")
+    return {"message": "Faculty pool saved successfully", "faculty": clean_facs, "allowMinorsDeptWide": bool(req.allowMinorsDeptWide)}
+
+
+@router.put("/faculty/{faculty_id}")
+def update_coordinator_faculty(faculty_id: str, req: CoordFacultyUpdateRequest, user: dict = Depends(coordinator_only)):
+    dept = user_dept(user)
+    doc_ref = db.collection("faculty").document(faculty_id)
+    doc = doc_ref.get()
+    if not doc.exists:
+        raise HTTPException(status_code=404, detail="Faculty not found")
+    existing = doc.to_dict() or {}
+    if not belongs_to_dept(existing, dept):
+        raise HTTPException(status_code=403, detail="Faculty belongs to another department")
+
+    update_data: dict = {}
+    if req.deloading is not None:
+        clean_deload = []
+        for item in req.deloading:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            try:
+                units = round(max(0.0, float(item.get("units", 0) or 0)), 2)
+            except (TypeError, ValueError):
+                units = 0.0
+            if label and units > 0:
+                clean_deload.append({"label": label, "units": units})
+        update_data["deloading"] = clean_deload
+
+    if req.specializations is not None:
+        clean_specs = []
+        seen_codes = set()
+        for sp in req.specializations:
+            if not isinstance(sp, dict):
+                continue
+            code = str(sp.get("courseCode") or "").strip().upper()
+            title = str(sp.get("title") or sp.get("courseTitle") or "").strip()
+            if not code and not title:
+                continue
+            dedup = code or title.lower()
+            if dedup in seen_codes:
+                continue
+            seen_codes.add(dedup)
+            try:
+                rating = max(1, min(5, int(sp.get("rating", 3) or 3)))
+            except (TypeError, ValueError):
+                rating = 3
+            clean_specs.append({
+                "courseCode": code,
+                "title": title,
+                "rating": rating,
+                "priority": bool(sp.get("priority")),
+            })
+        update_data["specializations"] = clean_specs
+
+    if not update_data:
+        return {"updated": faculty_id}
+
+    doc_ref.update(update_data)
+    from app.routers.faculty import audit_faculty_changes
+    audit_faculty_changes(user, dept, faculty_id, existing, update_data)
+    refresh_faculty_cache()
+    return {"updated": faculty_id, **update_data}
+
+
+@router.get("/load-plan")
+def get_coord_load_plan(
+    semester: str | None = Query(default=None),
+    user: dict = Depends(coordinator_only),
+):
+    from app.core.faculty_assigner import FacultyAssigner
+    from app.core.load_planner import (
+        TARGET_PREPS_DEFAULT,
+        build_sections,
+        get_plan,
+        validate_plan,
+    )
+    from app.routers.load_plan import _serialize_faculty
+
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    selected_faculty, _ = _get_selected_faculty(program, dept)
+    commitments = _get_external_faculty_commitments(program, dept)
+    pre_booked_load = commitments["preBookedLoad"]
+
+    saved = get_plan(dept, semester, program=program)
+    target_preps = int((saved or {}).get("target_preps") or TARGET_PREPS_DEFAULT)
+    entries = (saved or {}).get("entries") or {}
+
+    assigner = FacultyAssigner(department=dept)
+    assigner.load_faculty()
+    if selected_faculty:
+        allowed = set(selected_faculty)
+        assigner.faculty_list = [f for f in assigner.faculty_list if f.get("name") in allowed]
+    assigner._course_title_map = assigner._build_title_map()
+
+    sections = build_sections(dept, semester, program=program)
+    validation = validate_plan(
+        dept, semester, entries,
+        target_preps=target_preps,
+        program=program,
+        selected_faculty=selected_faculty or None,
+        pre_booked_load=pre_booked_load,
+        _sections=sections,
+    )
+
+    serialized_faculty = _serialize_faculty(assigner)
+    for f_row in serialized_faculty:
+        pb = pre_booked_load.get(f_row["name"]) or {}
+        f_row["priorUnits"] = round(float(pb.get("units", 0.0) or 0.0), 2)
+        f_row["priorPreps"] = sorted(pb.get("preps") or [])
+        f_row["priorPrograms"] = list(pb.get("programs") or [])
+
+    return {
+        "department": dept,
+        "program": program,
+        "semester": semester or "",
+        "externalPrograms": commitments["approvedPrograms"],
+        "sections": sections,
+        "faculty": serialized_faculty,
+        "plan": saved or {
+            "department": dept,
+            "program": program,
+            "semester": semester or "",
+            "target_preps": target_preps,
+            "entries": {},
+            "updated_at": None,
+            "updated_by": None,
+        },
+        **validation,
+    }
+
+
+@router.put("/load-plan")
+def put_coord_load_plan(
+    req: CoordLoadPlanSaveRequest,
+    user: dict = Depends(coordinator_only),
+):
+    from app.core.load_planner import save_plan, validate_plan
+
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    selected_faculty, _ = _get_selected_faculty(program, dept)
+    pre_booked_load = _get_external_faculty_commitments(program, dept)["preBookedLoad"]
+    updated_by = user.get("email") or user.get("uid") or ""
+    saved = save_plan(
+        dept,
+        req.semester,
+        req.entries,
+        target_preps=req.target_preps,
+        updated_by=updated_by,
+        program=program,
+    )
+    pinned = sum(1 for v in (saved.get("entries") or {}).values() if v)
+    log_activity(
+        "LOAD_PLAN_UPDATED", user, "schedules",
+        f"{program} load plan ({req.semester or 'All terms'})", dept,
+        details=f"Saved {pinned} pre-assigned section(s) (target preps: {saved.get('target_preps')})",
+        program=program, entity_type="schedule",
+    )
+    validation = validate_plan(
+        dept,
+        req.semester,
+        saved["entries"],
+        target_preps=saved["target_preps"],
+        program=program,
+        selected_faculty=selected_faculty or None,
+        pre_booked_load=pre_booked_load,
+    )
+    return {"plan": saved, **validation}
+
+
+@router.post("/load-plan/suggest")
+def post_coord_load_plan_suggest(
+    req: CoordLoadPlanSuggestRequest,
+    user: dict = Depends(coordinator_only),
+):
+    from app.core.load_planner import save_plan, suggest_plan
+
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    selected_faculty, _ = _get_selected_faculty(program, dept)
+    pre_booked_load = _get_external_faculty_commitments(program, dept)["preBookedLoad"]
+    res = suggest_plan(
+        dept,
+        req.semester,
+        req.entries,
+        target_preps=req.target_preps,
+        program=program,
+        selected_faculty=selected_faculty or None,
+        pre_booked_load=pre_booked_load,
+    )
+    saved = None
+    if req.save:
+        updated_by = user.get("email") or user.get("uid") or ""
+        saved = save_plan(
+            dept,
+            req.semester,
+            res["entries"],
+            target_preps=req.target_preps,
+            updated_by=updated_by,
+            program=program,
+        )
+        pinned = sum(1 for v in (saved.get("entries") or {}).values() if v)
+        log_activity(
+            "LOAD_PLAN_UPDATED", user, "schedules",
+            f"{program} load plan ({req.semester or 'All terms'})", dept,
+            details=f"Auto-suggested and saved {pinned} pre-assigned section(s)",
+            program=program, entity_type="schedule",
+        )
+    return {**res, "plan": saved}
+
+
+@router.delete("/load-plan")
+def delete_coord_load_plan(
+    semester: str | None = Query(default=None),
+    user: dict = Depends(coordinator_only),
+):
+    from app.core.load_planner import delete_plan
+
+    program = user.get("coordinatorProgram")
+    dept = user_dept(user)
+    deleted = delete_plan(dept, semester, program=program)
+    if deleted:
+        log_activity(
+            "LOAD_PLAN_CLEARED", user, "schedules",
+            f"{program} load plan ({semester or 'All terms'})", dept,
+            details=f"Cleared {program} faculty load plan",
+            program=program, entity_type="schedule",
+        )
+    return {"deleted": deleted}
 
 @router.get("/queue/my-turn")
 def check_queue_turn(user: dict = Depends(coordinator_only)):
     program = user.get("coordinatorProgram")
     
-    queue_id, data = _get_active_queue()
+    queue_id, data = _get_active_queue(user_dept(user))
     if not queue_id:
         return {
             "isMyTurn": False,
@@ -948,11 +1559,9 @@ def get_submitted_master_schedule(
     # (approvedPrograms, semester, etc.) onto the parent doc itself. So the
     # scheduler page's room/faculty conflict checks against the master board
     # were silently running against an empty list the whole time.
-    queues = db.collection("coordinator_queues").where("status", "==", "active").limit(1).get()
-    if not queues:
+    queue_id, _qdata = _get_active_queue(user_dept(user))
+    if not queue_id:
         return {"schedule": [], "approvedPrograms": []}
-
-    queue_id = queues[0].id
     docs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
     if not docs:
         return {"schedule": [], "approvedPrograms": []}
@@ -976,10 +1585,13 @@ def get_submitted_master_schedule(
 
 @router.get("/settings")
 def get_global_settings(user: dict = Depends(coordinator_only)):
+    from app.core.scheduling_policy import get_policy
+    dept = user_dept(user)
     return {
-        "rooms": get_rooms(),
-        "time": get_time(),
-        "days": get_days()
+        "rooms": get_rooms(dept),
+        "time": get_time(dept),
+        "days": get_days(dept),
+        "schedulingPolicy": get_policy(department=dept),
     }
 
 
@@ -1001,462 +1613,22 @@ def get_global_settings(user: dict = Depends(coordinator_only)):
 #  match what the dean sees for the same events.
 # ══════════════════════════════════════════════════════════════════════════════
 
-_DAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-_NO_ROOM_NAMES = {"", "tba", "online", "virtual", "online/virtual"}
-_LONG_GAP_MIN = 90        # an in-day gap at least this long counts as a "long gap"
-_NEAR_CAP_PCT = 85
-
-
-def _ev_slot(e: dict) -> str:
-    return str(e.get("period") or e.get("timeSlot") or e.get("time") or "").strip()
-
-
-def _brief(e: dict, external: bool) -> dict:
-    return {
-        "courseCode": e.get("courseCode"),
-        "block":      e.get("block"),
-        "year":       e.get("year"),
-        "session":    e.get("session"),
-        "room":       e.get("room"),
-        "faculty":    e.get("faculty"),
-        "program":    e.get("program"),
-        "external":   external,
-    }
-
-
-def _external_approved_events(queue_id, program: str):
-    """Events of every APPROVED schedule in this queue that belongs to another
-    program. Returns (events, [program codes])."""
-    if not queue_id:
-        return [], []
-    events, programs = [], []
-    docs = db.collection("coordinator_schedules") \
-        .where("queueId", "==", queue_id) \
-        .where("status", "==", "approved") \
-        .stream()
-    for doc in docs:
-        d = doc.to_dict()
-        if d.get("programCode") == program:
-            continue
-        events.extend(d.get("schedule", []) or [])
-        if d.get("programCode"):
-            programs.append(d.get("programCode"))
-    return events, sorted(set(programs))
-
-
-def _coord_conflicts(mine: list, external: list) -> dict:
-    """Room / faculty / section overlaps.
-
-    'internal' = both sessions are in this schedule.
-    'cross'    = one session is this schedule's, the other belongs to an
-                 already-approved program (the approved one is what wins, so
-                 the fix is always on this coordinator's side).
-    Two external sessions clashing with each other is not this coordinator's
-    problem and is ignored."""
-    tagged = [(e, False) for e in mine] + [(e, True) for e in external]
-    buckets = {"room": defaultdict(list), "faculty": defaultdict(list), "section": defaultdict(list)}
-
-    for idx, (e, _) in enumerate(tagged):
-        day = (e.get("day") or "").strip()
-        if not day:
-            continue
-        room = (e.get("room") or "").strip()
-        fac = (e.get("faculty") or "").strip()
-        prog, year, block = e.get("program"), str(e.get("year", "")), e.get("block")
-        if room and room.lower() not in _NO_ROOM_NAMES:
-            buckets["room"][(day, room.lower())].append(idx)
-        if fac and fac.upper() != "TBA":
-            buckets["faculty"][(day, fac.lower())].append(idx)
-        if prog and year and block:
-            buckets["section"][(day, prog, year, block)].append(idx)
-
-    found: dict = {}
-    for kind, groups in buckets.items():
-        for idxs in groups.values():
-            for x in range(len(idxs)):
-                for y in range(x + 1, len(idxs)):
-                    i, j = idxs[x], idxs[y]
-                    (ea, xa), (eb, xb) = tagged[i], tagged[j]
-                    if xa and xb:
-                        continue
-                    if _an._are_merge_partners(ea, eb):
-                        continue
-                    sa, sb = _ev_slot(ea), _ev_slot(eb)
-                    pa, pb = _an._parse_slot(sa), _an._parse_slot(sb)
-                    clash = _an._slots_overlap(pa, pb) if (pa is not None and pb is not None) \
-                        else (bool(sa) and sa == sb)
-                    if clash:
-                        found.setdefault((i, j), set()).add(kind)
-
-    internal_ids, cross_ids, items = set(), set(), []
-    for (i, j), kinds in found.items():
-        (ea, xa), (eb, xb) = tagged[i], tagged[j]
-        scope = "cross" if (xa or xb) else "internal"
-        for idx, is_ext in ((i, xa), (j, xb)):
-            if not is_ext:
-                (cross_ids if scope == "cross" else internal_ids).add(idx)
-        items.append({
-            "scope":  scope,
-            "kinds":  sorted(kinds),
-            "day":    (ea.get("day") or "").strip(),
-            "period": _ev_slot(ea),
-            "a":      _brief(ea, xa),
-            "b":      _brief(eb, xb),
-        })
-
-    def _day_i(d):
-        return _DAY_ORDER.index(d) if d in _DAY_ORDER else 99
-
-    items.sort(key=lambda p: (p["scope"] != "internal", _day_i(p["day"]), p["period"]))
-    return {
-        "internal":   len(internal_ids),
-        "cross":      len(cross_ids),
-        "totalPairs": len(items),
-        "items":      items[:25],
-    }
-
-
-def _section_stats(events: list) -> list:
-    """What each student section actually experiences: contact hours, days on
-    campus, longest day, and dead time between classes."""
-    secs: dict = {}
-    for e in events:
-        year = str(e.get("year", "") or "")
-        block = str(e.get("block", "") or "")
-        s = secs.setdefault((year, block), {"sessions": 0, "days": defaultdict(list)})
-        s["sessions"] += 1
-        day = (e.get("day") or "").strip()
-        rng = _an._event_minutes(e)
-        if day and rng:
-            s["days"][day].append(rng)
-
-    def _sort_key(k):
-        try:
-            return (int(k[0]), k[1])
-        except ValueError:
-            return (99, k[1])
-
-    rows = []
-    for (year, block), s in sorted(secs.items(), key=lambda kv: _sort_key(kv[0])):
-        total_min, max_day, long_gaps, gap_min = 0, 0, 0, 0
-        for ranges in s["days"].values():
-            ranges.sort()
-            day_min = sum(b - a for a, b in ranges)
-            total_min += day_min
-            max_day = max(max_day, day_min)
-            reach = ranges[0][1]
-            for a, b in ranges[1:]:
-                gap = a - reach
-                if gap > 0:
-                    gap_min += gap
-                    if gap >= _LONG_GAP_MIN:
-                        long_gaps += 1
-                reach = max(reach, b)
-        rows.append({
-            "section":     f"{year}-{block}" if year and block else (year or block or "—"),
-            "year":        year,
-            "block":       block,
-            "sessions":    s["sessions"],
-            "hours":       round(total_min / 60, 1),
-            "days":        len(s["days"]),
-            "maxDayHours": round(max_day / 60, 1),
-            "longGaps":    long_gaps,
-            "gapHours":    round(gap_min / 60, 1),
-        })
-    return rows
-
-
-def _room_rows(events: list, selected_rooms: dict, window_hours: float) -> dict:
-    """Hours booked per room. Rooms the coordinator selected but never used
-    are included at zero so idle rooms are visible."""
-    def _names(v):
-        out = []
-        for r in (v or []):
-            n = r if isinstance(r, str) else (r.get("name") if isinstance(r, dict) else None)
-            if n:
-                out.append(str(n).strip())
-        return out
-
-    kind = {}
-    for n in _names((selected_rooms or {}).get("lecture")):
-        kind[n.lower()] = ("lecture", n)
-    for n in _names((selected_rooms or {}).get("lab")):
-        kind[n.lower()] = ("lab", n)
-
-    booked: dict = {}
-    seen = set()
-    for e in events:
-        room = (e.get("room") or "").strip()
-        if room.lower() in _NO_ROOM_NAMES:
-            continue
-        rng = _an._event_minutes(e)
-        key = (e.get("day"), _ev_slot(e), room.lower(), e.get("courseCode"), e.get("faculty"))
-        if key in seen:               # merged sections = one physical class
-            continue
-        seen.add(key)
-        b = booked.setdefault(room.lower(), {"room": room, "sessions": 0, "minutes": 0})
-        b["sessions"] += 1
-        if rng:
-            b["minutes"] += rng[1] - rng[0]
-
-    for low, (_, name) in kind.items():
-        booked.setdefault(low, {"room": name, "sessions": 0, "minutes": 0})
-
-    rows = []
-    for low, b in booked.items():
-        hours = b["minutes"] / 60
-        rows.append({
-            "room":         b["room"],
-            "type":         kind.get(low, (None,))[0],
-            "sessions":     b["sessions"],
-            "hours":        round(hours, 1),
-            "occupancyPct": round(hours / window_hours * 100, 1) if window_hours else 0,
-        })
-    rows.sort(key=lambda r: (-r["hours"], r["room"]))
-    return {
-        "rows":        rows[:16],
-        "idle":        sum(1 for r in rows if r["sessions"] == 0),
-        "windowHours": round(window_hours, 1),
-        "hasSelection": bool(kind),
-    }
-
-
-def _hour_heatmap(events: list) -> list:
-    heat: dict = defaultdict(int)
-    seen = set()
-    for e in events:
-        day = (e.get("day") or "").strip()
-        rng = _an._event_minutes(e)
-        if not day or not rng:
-            continue
-        key = (day, _ev_slot(e), e.get("room"), e.get("courseCode"), e.get("faculty"))
-        if key in seen:
-            continue
-        seen.add(key)
-        h = rng[0] // 60
-        while h * 60 < rng[1] and h < 24:
-            heat[(day, h)] += 1
-            h += 1
-    return [{"day": d, "hour": h, "count": c} for (d, h), c in sorted(heat.items())]
-
-
-def _faculty_ledger(events: list, external: list, faculty_list: list, courses: list):
-    """One row per instructor teaching this schedule: how loaded they are
-    (this program vs. what other approved programs already gave them, against
-    their cap) and how well the schedule fits their specialization/preferences."""
-    sat = _an._satisfaction_analysis(events, faculty_list, courses)
-
-    mine_d = {f"m{i}": e for i, e in enumerate(events)}
-    all_d = dict(mine_d)
-    all_d.update({f"x{i}": e for i, e in enumerate(external)})
-    wl_mine = {r["name"]: r for r in evaluate_workload(faculty_list, mine_d)}
-    wl_all = {r["name"]: r for r in evaluate_workload(faculty_list, all_d)}
-
-    rows = []
-    for r in sat["rows"]:
-        name = r["name"]
-        m, a = wl_mine.get(name), wl_all.get(name)
-        cap = (a or m or {}).get("effective_max")
-        mine_u = round(float((m or {}).get("assigned", 0) or 0), 1)
-        total_u = round(float((a or {}).get("assigned", mine_u) or 0), 1)
-        pct = round(total_u / cap * 100, 1) if cap else None
-        overloaded = bool((a or {}).get("overloaded", False))
-        rows.append({
-            "name":           name,
-            "status":         r["status"],
-            "sessions":       r["sessions"],
-            "courses":        r["courses"],
-            "satisfaction":   r["satisfaction"],
-            "band":           r["band"],
-            "specScore":      r["specScore"],
-            "dayScore":       r["dayScore"],
-            "timeScore":      r["timeScore"],
-            "mineUnits":      mine_u,
-            "elsewhereUnits": round(max(total_u - mine_u, 0), 1),
-            "totalUnits":     total_u,
-            "cap":            cap,
-            "loadPct":        pct,
-            "overloaded":     overloaded,
-            "nearCap":        (not overloaded) and pct is not None and pct >= _NEAR_CAP_PCT,
-        })
-    return rows, sat["summary"]
-
-
-def _readiness(conflicts: dict, has_external: bool, tba_n: int, fac_rows: list,
-               sat_summary: dict, room_summary: dict, n_events: int) -> dict:
-    if n_events == 0:
-        return {"verdict": "empty", "headline": "This schedule has no sessions yet.", "items": []}
-
-    overloaded = sum(1 for r in fac_rows if r["overloaded"])
-    near = sum(1 for r in fac_rows if r["nearCap"])
-    poor = (sat_summary.get("bands") or {}).get("poor", 0)
-    items = []
-
-    n = conflicts["internal"]
-    items.append({
-        "id": "conflicts", "label": "Conflicts inside this schedule", "count": n,
-        "status": "fail" if n else "pass",
-        "detail": (f"{n} session{'s' if n != 1 else ''} share a room, instructor or section at the same time."
-                   if n else "No room, instructor or section double-bookings."),
-    })
-
-    n = conflicts["cross"]
-    if has_external:
-        items.append({
-            "id": "cross", "label": "Clashes with approved programs", "count": n,
-            "status": "fail" if n else "pass",
-            "detail": (f"{n} of your sessions collide with a room or instructor already locked in by another program. Yours has to move."
-                       if n else "Nothing collides with programs that are already approved."),
-        })
-    else:
-        items.append({
-            "id": "cross", "label": "Clashes with approved programs", "count": 0, "status": "info",
-            "detail": "No other program has been approved in this queue yet, so there is nothing to check against.",
-        })
-
-    items.append({
-        "id": "tba", "label": "Sessions without an instructor", "count": tba_n,
-        "status": "warn" if tba_n else "pass",
-        "detail": (f"{tba_n} major-course session{'s' if tba_n != 1 else ''} still TBA."
-                   if tba_n else "Every major-course session has an instructor."),
-    })
-
-    items.append({
-        "id": "load", "label": "Instructor unit caps", "count": overloaded + near,
-        "status": "fail" if overloaded else "warn" if near else "pass",
-        "detail": (f"{overloaded} over cap (counting units from other approved programs)."
-                   if overloaded else
-                   f"{near} at {_NEAR_CAP_PCT}% or more of their cap." if near else
-                   "Everyone is under their cap."),
-    })
-
-    rs = room_summary or {}
-    if rs.get("sessionsWithPref"):
-        v = rs.get("violatedSessions", 0)
-        items.append({
-            "id": "rooms", "label": "Assigned rooms respected", "count": v,
-            "status": "warn" if v else "pass",
-            "detail": (f"{v} of {rs['sessionsWithPref']} sessions with a preferred room landed somewhere else."
-                       if v else "Every session with a preferred room is in it."),
-        })
-
-    items.append({
-        "id": "fit", "label": "Instructor fit", "count": poor,
-        "status": "warn" if poor else "pass",
-        "detail": (f"{poor} instructor{'s' if poor != 1 else ''} score below 40 on specialization and preferences."
-                   if poor else "No instructor is badly matched."),
-    })
-
-    fails = sum(1 for i in items if i["status"] == "fail")
-    warns = sum(1 for i in items if i["status"] == "warn")
-    if fails:
-        verdict, headline = "not_ready", f"{fails} issue{'s' if fails != 1 else ''} to fix before you submit."
-    elif warns:
-        verdict, headline = "review", f"No blockers, but {warns} thing{'s' if warns != 1 else ''} worth a look."
-    else:
-        verdict, headline = "ready", "Ready to submit."
-    return {"verdict": verdict, "headline": headline, "items": items}
-
-
-def _analyze_schedule(events: list, external: list, program: str, semester, selected_rooms: dict) -> dict:
-    active_faculty = [f for f in get_faculty() if not f.get("archived", False)]
-    prog_courses = [c for c in get_courses() if c.get("program") == program]
-    term_courses = [c for c in prog_courses
-                    if not semester or c.get("semester", "1st Semester") == semester]
-
-    major = [e for e in events if not _an._is_other_dept(e.get("courseCode", ""))]
-    tba_events = [e for e in major if (e.get("faculty") or "TBA") == "TBA"]
-
-    conflicts = _coord_conflicts(events, external)
-    fac_rows, sat_summary = _faculty_ledger(events, external, active_faculty, prog_courses)
-    room_comp = _an._room_compliance_analysis(events, prog_courses, get_rooms())
-
-    try:
-        t = get_time() or {}
-        start_t, end_t = int(t.get("start_time", 7)), int(t.get("end_time", 21))
-    except Exception:
-        start_t, end_t = 7, 21
-    n_days = len(get_days() or []) or 6
-    window_hours = max(end_t - start_t, 1) * n_days
-
-    day_map: dict = defaultdict(int)
-    for e in events:
-        d = (e.get("day") or "").strip()
-        if d:
-            day_map[d] += 1
-    by_day = [{"day": d, "sessions": day_map[d]} for d in _DAY_ORDER if d in day_map]
-    by_day += [{"day": d, "sessions": c} for d, c in day_map.items() if d not in _DAY_ORDER]
-
-    tba_map: dict = {}
-    for e in tba_events:
-        code = (e.get("courseCode") or "").strip() or "Unknown"
-        r = tba_map.setdefault(code, {
-            "courseCode": code, "sessions": 0, "blocks": set(),
-            "title": e.get("courseTitle") or e.get("title") or "",
-        })
-        r["sessions"] += 1
-        if e.get("block"):
-            r["blocks"].add(str(e.get("block")))
-    tba_courses = sorted(
-        [{**r, "blocks": sorted(r["blocks"])} for r in tba_map.values()],
-        key=lambda r: (-r["sessions"], r["courseCode"]),
-    )[:10]
-
-    staffing = [
-        {"courseCode": r["courseCode"], "title": r["title"], "facultyCount": r["facultyCount"]}
-        for r in _an._compute_specialization_coverage(term_courses, active_faculty)
-        if r["facultyCount"] <= 1
-    ][:10]
-
-    sections = _section_stats(events)
-    rooms = _room_rows(events, selected_rooms or {}, window_hours)
-    rc = room_comp["summary"]
-    rooms["compliance"] = {
-        "respectPct":      rc["respectPct"],
-        "sessionsWithPref": rc["sessionsWithPref"],
-        "violated":        rc["violatedSessions"],
-        "rows": [
-            {k: r[k] for k in ("courseCode", "title", "preferredLec", "preferredLab",
-                                "rooms", "violated", "sessions", "status")}
-            for r in room_comp["rows"] if r["status"] != "respected"
-        ][:6],
-    }
-
-    readiness = _readiness(conflicts, bool(external), len(tba_events), fac_rows,
-                           sat_summary, rc, len(events))
-
-    typ = {"lecture": 0, "lab": 0}
-    for e in events:
-        typ["lab" if "lab" in (e.get("session") or "").lower() else "lecture"] += 1
-
-    return {
-        "summary": {
-            "sessions":        len(events),
-            "majorSessions":   len(major),
-            "tbaSessions":     len(tba_events),
-            "coveragePct":     round((len(major) - len(tba_events)) / len(major) * 100, 1) if major else 0,
-            "sections":        len(sections),
-            "faculty":         len(fac_rows),
-            "lectureSessions": typ["lecture"],
-            "labSessions":     typ["lab"],
-            "conflicts":       conflicts["internal"],
-            "crossConflicts":  conflicts["cross"],
-            "overloaded":      sum(1 for r in fac_rows if r["overloaded"]),
-            "nearCap":         sum(1 for r in fac_rows if r["nearCap"]),
-            "avgSatisfaction": sat_summary.get("avgSatisfaction"),
-            "poorFit":         (sat_summary.get("bands") or {}).get("poor", 0),
-            "roomRespectPct":  rc["respectPct"],
-        },
-        "readiness":     readiness,
-        "conflicts":     conflicts,
-        "faculty":       fac_rows,
-        "byDay":         by_day,
-        "heatmap":       _hour_heatmap(events),
-        "sections":      sections,
-        "rooms":         rooms,
-        "tbaCourses":    tba_courses,
-        "staffingRisks": staffing,
-    }
+from app.routers.coordinator_analytics import (
+    _DAY_ORDER,
+    _NO_ROOM_NAMES,
+    _LONG_GAP_MIN,
+    _NEAR_CAP_PCT,
+    _ev_slot,
+    _brief,
+    _external_approved_events,
+    _coord_conflicts,
+    _section_stats,
+    _room_rows,
+    _hour_heatmap,
+    _faculty_ledger,
+    _readiness,
+    _analyze_schedule,
+)
 
 
 @router.get("/analytics/schedule/{schedule_id}")
@@ -1464,11 +1636,12 @@ def coordinator_schedule_analytics(schedule_id: str, user: dict = Depends(coordi
     """Full analytics for ONE of this coordinator's own schedules (draft,
     submitted or approved). Read-only; does not touch schedule_dict."""
     program = user.get("coordinatorProgram")
-    _, data = _verify_schedule_ownership(schedule_id, program)
+    dept = user_dept(user)
+    _, data = _verify_schedule_ownership(schedule_id, program, dept)
     events = data.get("schedule", []) or []
     external, ext_programs = _external_approved_events(data.get("queueId"), program)
 
-    out = _analyze_schedule(events, external, program, data.get("semester"), data.get("selectedRooms") or {})
+    out = _analyze_schedule(events, external, program, data.get("semester"), data.get("selectedRooms") or {}, department=dept)
     out["schedule"] = {
         "id":           schedule_id,
         "name":         data.get("name"),
@@ -1497,10 +1670,11 @@ def coordinator_analytics_overview(
     Costs one document read per schedule plus one per approved schedule in the
     queue (once, shared)."""
     program = user.get("coordinatorProgram")
+    dept = user_dept(user)
     if not program:
         raise HTTPException(status_code=400, detail="User missing coordinatorProgram")
 
-    _, queue_doc = _get_active_queue()
+    _, queue_doc = _get_active_queue(dept)
     term = None
     if queue_doc:
         term = {"semester": queue_doc.get("semester"), "academicYear": queue_doc.get("academicYear")}
@@ -1508,6 +1682,8 @@ def coordinator_analytics_overview(
     docs = []
     for doc in db.collection("coordinator_schedules").where("programCode", "==", program).stream():
         d = doc.to_dict()
+        if not belongs_to_dept(d, dept):
+            continue
         if term and not all_terms and (d.get("semester") != term["semester"] or d.get("academicYear") != term["academicYear"]):
             continue
         docs.append((doc.id, d))
@@ -1522,7 +1698,7 @@ def coordinator_analytics_overview(
             ext_cache[qid] = _external_approved_events(qid, program)
         external, _ = ext_cache[qid]
         events = d.get("schedule", []) or []
-        a = _analyze_schedule(events, external, program, d.get("semester"), d.get("selectedRooms") or {})
+        a = _analyze_schedule(events, external, program, d.get("semester"), d.get("selectedRooms") or {}, department=dept)
         s = a["summary"]
         rows.append({
             "id":              sid,

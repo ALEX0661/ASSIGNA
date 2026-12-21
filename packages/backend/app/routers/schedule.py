@@ -1,11 +1,58 @@
 from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 from app.core.auth import admin_only, any_authenticated
+from app.core.departments import belongs_to_dept, scoped_doc_id, user_dept
 from app.core.firebase import db
-from app.core.globals import schedule_dict, progress_state, running_processes, cancel_flags, failure_details, phase_state
-from app.core.scheduler import generate_schedule, validate_phase_order, DEFAULT_PHASE_ORDER
+from app.core.globals import (
+    schedule_dict, progress_state, running_processes, cancel_flags,
+    failure_details, phase_state, last_compliance_report,
+    get_schedule_dict, set_schedule_dict, get_compliance_report,
+    process_departments, plan_reports, pending_approvals, clear_dept_failures,
+)
+from app.core.scheduler import (
+    generate_schedule, validate_phase_order, DEFAULT_PHASE_ORDER,
+    partial_results, get_partial,
+)
+
+
+def _resolve_final_schedule_ref(name: str, dept: str):
+    """Resolve a `final_schedules` doc ID or display name strictly within `dept`.
+
+    Supports scoped IDs (e.g. 'CAHS__A.Y. ...' or 'CCS__A.Y. ...'), clean display
+    names mapped via `scoped_doc_id(name, dept)`, and legacy unscoped IDs belonging
+    to `dept`. If an unscoped doc ID belongs to another department, falls back to
+    `f"{dept}__{name}"` so two departments can safely share the same display name.
+    """
+    prefixed = f"{dept}__{name}"
+    scoped = scoped_doc_id(name, dept)
+    if name.startswith(f"{dept}__"):
+        candidates = [name]
+    else:
+        candidates = []
+        for cid in (scoped, prefixed, name):
+            if cid not in candidates:
+                candidates.append(cid)
+
+    foreign_hit = False
+    for cid in candidates:
+        ref = db.collection("final_schedules").document(cid)
+        snap = ref.get()
+        if snap.exists:
+            data = snap.to_dict() or {}
+            if belongs_to_dept(data, dept):
+                return ref, snap, data, cid
+            foreign_hit = True
+
+    if foreign_hit and "__" in name and not name.startswith(f"{dept}__"):
+        raise HTTPException(403, "Schedule belongs to another department.")
+
+    default_id = (
+        name if name.startswith(f"{dept}__")
+        else (prefixed if foreign_hit else scoped)
+    )
+    return db.collection("final_schedules").document(default_id), None, {}, default_id
 from app.core.event_cache import event_cache
-from app.core.audit import log_audit_event
+from app.core.audit import log_audit_event, log_activity
 from app.core.schedule_naming import base_schedule_name, unique_schedule_name, is_placeholder_name
 import uuid
 import hashlib
@@ -247,11 +294,134 @@ def trigger_solve(background_tasks: BackgroundTasks, semester: str = None,
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    dept = user_dept(user)
+    clear_dept_failures(dept)   # nothing is running, so any old diagnostic for this dept is stale
     process_id = str(uuid.uuid4())
     progress_state[process_id] = 0
     process_semester[process_id] = semester
-    background_tasks.add_task(generate_schedule, process_id, semester, order_list)
+    process_departments[process_id] = dept
+    background_tasks.add_task(generate_schedule, process_id, semester, order_list, None, None, dept)
     return {"process_id": process_id, "status": "started", "semester": semester}
+
+
+@router.post("/generate")
+def trigger_solve_post(data: dict, background_tasks: BackgroundTasks, user=Depends(admin_only)):
+    """Start schedule generation with optional locked_events from Manual Mode."""
+    is_running = any(0 <= v < 100 for v in progress_state.values()) or bool(running_processes)
+    if is_running:
+        raise HTTPException(
+            status_code=409,
+            detail="A solve is already running. Please wait for it to stop before starting a new one.",
+        )
+
+    dept = user_dept(user)
+    semester = data.get("semester")
+    phase_order = data.get("phase_order")
+    locked_events = data.get("locked_events") or None
+    assignment_strategy = (data.get("assignment_strategy") or "time_first").strip().lower()
+    strict_load_plan = bool(data.get("strict_load_plan", False))
+    if assignment_strategy not in ("time_first", "load_first"):
+        raise HTTPException(
+            status_code=400,
+            detail="assignment_strategy must be 'time_first' or 'load_first'.",
+        )
+
+    # Continue a failed attempt: keep the classes it already placed, put the phase that failed
+    # first, and re-solve only the phases listed in resume.free_phases (if any).
+    resume = None
+    resume_req = data.get("resume")
+    if isinstance(resume_req, dict) and resume_req.get("from"):
+        part = get_partial(resume_req["from"], owner=None, department=dept)
+        if not part:
+            raise HTTPException(
+                status_code=410,
+                detail="That attempt's progress is no longer available. The server restarted or a newer "
+                       "attempt replaced it. Start over instead.")
+        if part.get("semester") != semester:
+            raise HTTPException(status_code=400, detail="That attempt was for a different semester. Start over instead.")
+        free = resume_req.get("free_phases") or []
+        if not isinstance(free, list) or not all(isinstance(p, str) for p in free):
+            raise HTTPException(status_code=400, detail="free_phases must be a list of phase names.")
+        base = part.get("order") or DEFAULT_PHASE_ORDER
+        failed = part.get("failed_phase")
+        unknown = [p for p in free if p not in DEFAULT_PHASE_ORDER]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown phase: {', '.join(unknown)}.")
+        # Failed phase first (it gets the room), then the freed ones re-fit around it, then the rest.
+        phase_order = ([failed]
+                       + [p for p in base if p in free and p != failed]
+                       + [p for p in base if p != failed and p not in free])
+        # The page sends its full set of manual pins. When it does, that replaces the attempt's own
+        # (they are a subset of it); when it doesn't, the attempt's are kept.
+        resume = {"events": part["events"], "fingerprint": part.get("fingerprint"), "free_phases": free,
+                  "manual_events": locked_events if locked_events else None}
+        locked_events = None
+
+    if isinstance(phase_order, str):
+        order_list = [p for p in phase_order.split(",") if p] or None
+    elif isinstance(phase_order, list):
+        order_list = phase_order or None
+    else:
+        order_list = None
+
+    if order_list:
+        try:
+            validate_phase_order(order_list)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    clear_dept_failures(dept)   # nothing is running, so any old diagnostic for this dept is stale
+    process_id = str(uuid.uuid4())
+    progress_state[process_id] = 0
+    process_semester[process_id] = semester
+    process_departments[process_id] = dept
+    background_tasks.add_task(
+        generate_schedule,
+        process_id,
+        semester,
+        order_list,
+        locked_events,
+        resume,
+        dept,
+        assignment_strategy=assignment_strategy,
+        strict_load_plan=strict_load_plan,
+    )
+    return {
+        "process_id": process_id,
+        "status": "started",
+        "semester": semester,
+        "locked_count": len(locked_events or []),
+        "resumed": bool(resume),
+        "assignment_strategy": assignment_strategy,
+        "strict_load_plan": strict_load_plan,
+    }
+
+
+@router.get("/manual/requirements")
+def get_manual_requirements(semester: str = None, phase_order: str = None, user=Depends(admin_only)):
+    """Return ordered course-block requirements for Interactive / Manual placement mode."""
+    from app.core.manual_placer import list_manual_requirements
+    order_list = [p for p in phase_order.split(",") if p] if phase_order else None
+    return list_manual_requirements(semester=semester, phase_order=order_list, department=user_dept(user))
+
+
+@router.post("/manual/recommend")
+def post_manual_recommend(data: dict, user=Depends(admin_only)):
+    """Compute conflict-free placement recommendations for one requirement."""
+    from app.core.manual_placer import recommend_for_requirement
+    req_spec = data.get("requirement")
+    if not isinstance(req_spec, dict) or not req_spec.get("courseCode"):
+        raise HTTPException(status_code=400, detail="Missing or invalid 'requirement' payload.")
+    return recommend_for_requirement(
+        req_spec=req_spec,
+        locked_events=data.get("locked_events") or [],
+        semester=data.get("semester"),
+        include_custom=bool(data.get("include_custom", False)),
+        # Read-only classes that still count as occupied, e.g. the ones a failed attempt placed.
+        pre_booked_events=data.get("pre_booked_events") or None,
+        department=user_dept(user),
+        faculty_name=data.get("faculty") or None,
+    )
 
 @router.get("/phases")
 def get_phases(user=Depends(admin_only)):
@@ -270,13 +440,20 @@ def get_phases(user=Depends(admin_only)):
         "default": DEFAULT_PHASE_ORDER,
     }
 
+def _require_process_dept(process_id: str, dept: str):
+    if process_id in process_departments and process_departments[process_id] != dept:
+        raise HTTPException(403, "Process belongs to another department.")
+
+
 @router.get("/status/{process_id}")
 def get_status(process_id: str, user=Depends(admin_only)):
-    payload = _get_status(process_id)
+    dept = user_dept(user)
+    _require_process_dept(process_id, dept)
+    payload = _get_status(process_id, dept)
     payload["semester"] = process_semester.get(process_id)
     return payload
 
-def _get_status(process_id: str):
+def _get_status(process_id: str, dept: str = "CCS"):
     prog = progress_state.get(process_id, 0)
     if prog == -2:
         # Cancellation was requested (progress_state flips to -2 the instant
@@ -292,12 +469,18 @@ def _get_status(process_id: str):
             return {"status": "stopping", "progress": 0}
         return {"status": "cancelled", "progress": 0}
     if prog == -1:
-        diagnostic = failure_details.pop(process_id, None)
+        # .get, not .pop: the failure modal fetches /failure/{id} after the
+        # poller has already seen "failed". Stale entries are cleared when the
+        # next solve starts.
+        diagnostic = failure_details.get(process_id)
         if diagnostic:
             return {"status": "failed", "progress": 0, "diagnostic": diagnostic}
         return {"status": "failed", "progress": 0}
     if prog == 100:
-        return {"status": "complete", "progress": 100, "event_count": len(schedule_dict.values())}
+        out = {"status": "complete", "progress": 100, "event_count": len(get_schedule_dict(dept))}
+        if process_id in plan_reports:
+            out["load_plan_report"] = plan_reports[process_id]
+        return out
 
     response = {"status": "in_progress", "progress": prog}
     phase_info = phase_state.get(process_id)
@@ -305,7 +488,79 @@ def _get_status(process_id: str):
         response["phase"] = phase_info["phase"]
         response["totalPhases"] = phase_info["totalPhases"]
         response["phaseName"] = phase_info["phaseName"]
+        if phase_info.get("phaseKey"):
+            response["phaseKey"] = phase_info["phaseKey"]
+        if phase_info.get("detail"):
+            response["detail"] = phase_info["detail"]
+    pending = pending_approvals.get(process_id)
+    if pending:
+        response["status"] = "awaiting_approval"
+        response["approval"] = {
+            "id": pending.get("id"),
+            "kind": pending.get("kind"),
+            "phase": pending.get("phase"),
+            "phaseKey": pending.get("phaseKey"),
+            "title": pending.get("title"),
+            "summary": pending.get("summary"),
+            "reasons": pending.get("reasons") or [],
+            "impact": pending.get("impact") or "",
+        }
     return response
+
+
+class ApprovalDecisionRequest(BaseModel):
+    approval_id: str
+    decision: str  # "allow" | "allow_all" | "stop"
+
+
+@router.post("/approval/{process_id}")
+def respond_solve_approval(process_id: str, req: ApprovalDecisionRequest, user=Depends(admin_only)):
+    """Unblock a paused solve waiting for user approval to relax constraints."""
+    _require_process_dept(process_id, user_dept(user))
+    decision = (req.decision or "").strip().lower()
+    if decision not in ("allow", "allow_all", "stop"):
+        raise HTTPException(status_code=400, detail="decision must be 'allow', 'allow_all', or 'stop'.")
+    pending = pending_approvals.get(process_id)
+    if not pending:
+        return {"ok": True, "resolved": False, "detail": "No pending approval for this process."}
+    if req.approval_id and pending.get("id") != req.approval_id:
+        return {"ok": True, "resolved": False, "detail": "Approval already superseded."}
+    pending["decision"] = decision
+    evt = pending.get("event")
+    if evt is not None:
+        evt.set()
+    return {"ok": True, "resolved": True, "decision": decision}
+
+@router.get("/attempt/{process_id}")
+def get_attempt(process_id: str, user=Depends(admin_only)):
+    """Classes a failed attempt had already placed, in the plain event shape the manual placer reads.
+    The manual-by-hand flow passes them as read-only context so they block time and rooms without
+    needing to be placed again. Manual pins are left out: the page already has those."""
+    dept = user_dept(user)
+    _require_process_dept(process_id, dept)
+    part = get_partial(process_id, owner=None, department=dept)
+    if not part:
+        raise HTTPException(
+            status_code=410,
+            detail="That attempt's progress is no longer available. The server restarted or a newer "
+                   "attempt replaced it. Start over instead.")
+    internal = ("_start_slot", "_duration", "_room_type", "_room_idx", "_locked", "_resumed", "_phase")
+    events = []
+    for e in part["events"]:
+        if e.get("manualLocked"):
+            continue
+        ev = {k: v for k, v in e.items() if k not in internal}
+        ev["_locked"] = False      # shown as scheduled, not as one of the dean's pins
+        events.append(ev)
+    return {"events": events, "failed_phase": part.get("failed_phase"), "semester": part.get("semester")}
+
+@router.get("/failure/{process_id}")
+def get_failure(process_id: str, user=Depends(admin_only)):
+    """Why a solve failed, in the shape the failure modal renders:
+    title, reasons, and a list of `fixes` the page can run. `failure` is null
+    when the backend has nothing to say (the page then shows a generic modal)."""
+    _require_process_dept(process_id, user_dept(user))
+    return {"failure": failure_details.get(process_id)}
 
 @router.delete("/cancel/{process_id}")
 def cancel_solve(process_id: str, user=Depends(admin_only)):
@@ -314,7 +569,14 @@ def cancel_solve(process_id: str, user=Depends(admin_only)):
     actually stops (checked between phases) instead of running to completion
     in the background — which used to let it race a subsequently-started
     solve and corrupt shared state."""
+    _require_process_dept(process_id, user_dept(user))
     cancel_flags.add(process_id)
+    pending = pending_approvals.get(process_id)
+    if pending:
+        pending["decision"] = "stop"
+        evt = pending.get("event")
+        if evt is not None:
+            evt.set()
     if process_id in progress_state:
         progress_state[process_id] = -2   # -2 = cancelled
     return {"cancelled": process_id}
@@ -328,11 +590,12 @@ def get_diagnostic(semester: str = None, user=Depends(admin_only)):
         # Refresh data
         load_all_caches()
 
-        # Get basic data
-        courses = get_courses()
-        rooms = get_rooms()
-        time_settings = get_time()
-        days = get_days()
+        # Get basic data scoped to the Dean's department
+        dept = user_dept(user)
+        courses = get_courses(dept)
+        rooms = get_rooms(dept)
+        time_settings = get_time(dept)
+        days = get_days(dept)
 
         # Apply semester filter
         if semester:
@@ -411,14 +674,22 @@ def get_diagnostic(semester: str = None, user=Depends(admin_only)):
         }
 
 def get_result(user=Depends(admin_only)):
-    return {"schedule": list(schedule_dict.values()), "count": len(schedule_dict)}
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    return {"schedule": list(sched.values()), "count": len(sched), "compliance": get_compliance_report(dept)}
 
 @router.get("/result")
 def get_result_endpoint(user=Depends(admin_only)):
-    return {"schedule": list(schedule_dict.values()), "count": len(schedule_dict)}
+    dept = user_dept(user)
+    sched = get_schedule_dict(dept)
+    return {"schedule": list(sched.values()), "count": len(sched), "compliance": get_compliance_report(dept)}
 
-def _final_name_taken(name: str) -> bool:
-    return db.collection("final_schedules").document(name).get().exists
+def _final_name_taken(name: str, dept: str = "CCS") -> bool:
+    for cid in dict.fromkeys((scoped_doc_id(name, dept), f"{dept}__{name}", name)):
+        snap = db.collection("final_schedules").document(cid).get()
+        if snap.exists and belongs_to_dept(snap.to_dict() or {}, dept):
+            return True
+    return False
 
 
 @router.get("/suggest-name")
@@ -426,28 +697,35 @@ def suggest_schedule_name(academic_year: str = None, semester: str = None,
                           label: str = None, user=Depends(admin_only)):
     """Next free Dean name for a term, e.g. "A.Y. 2026-2027, 1st Semester (Dean v2)".
     Lets the frontend prefill the name box with the same convention /save uses."""
+    dept = user_dept(user)
     base = base_schedule_name(academic_year, semester, source="admin", label=label)
-    return {"name": unique_schedule_name(base, _final_name_taken)}
+    return {"name": unique_schedule_name(base, lambda n: _final_name_taken(n, dept))}
 
 
 @router.post("/save")
 def save_schedule(data: dict, user=Depends(admin_only)):
+    dept = user_dept(user)
     name = data.get("schedule_name")
     # A blank / "unnamed" name, or an explicit auto_name flag, gets the Dean
     # convention. A name the dean typed themselves is never touched, and
     # re-saving an existing schedule keeps its name (auto_name only applies
     # when that name isn't already a saved schedule).
-    if is_placeholder_name(name) or (data.get("auto_name") and not _final_name_taken(name or "")):
+    if is_placeholder_name(name) or (data.get("auto_name") and not _final_name_taken(name or "", dept)):
         ay  = data.get("academic_year")
         sem = data.get("semester")
         base = base_schedule_name(ay, sem, source="admin", label=data.get("label"))
-        name = unique_schedule_name(base, _final_name_taken)
+        name = unique_schedule_name(base, lambda n: _final_name_taken(n, dept))
     current_time = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
-    doc_ref = db.collection("final_schedules").document(name)
-    existing_doc = doc_ref.get()
-    existing_data = existing_doc.to_dict() if existing_doc.exists else {}
+    doc_ref, existing_doc, existing_data, doc_id = _resolve_final_schedule_ref(name, dept)
+    has_existing = bool(existing_doc and existing_doc.exists)
+    display_name = (
+        existing_data.get("schedule_name")
+        if has_existing and name == doc_id and name.startswith(f"{dept}__")
+        else (name[len(f"{dept}__"):] if name.startswith(f"{dept}__") else name)
+    )
 
+    dept_sched = get_schedule_dict(dept)
     current_events = data.get("events")
     if current_events is not None:
         # Every event needs a permanent schedule_id before it's stored --
@@ -465,19 +743,19 @@ def save_schedule(data: dict, user=Depends(admin_only)):
         # any event with schedule_id is None from both sides of the diff --
         # that's why a just-split session's second half never showed up as
         # "added" in Version History).
-        schedule_dict.clear()
+        dept_sched.clear()
         for ev in current_events:
             if not ev.get("schedule_id"):
                 ev["schedule_id"] = str(uuid.uuid4())
-            schedule_dict[str(ev["schedule_id"])] = ev
+            dept_sched[str(ev["schedule_id"])] = ev
     else:
         # Back-compat path: caller didn't send events explicitly (e.g. the
         # auto-save-after-drag-drop flow), fall back to whatever is
         # currently in the shared in-memory dict.
-        current_events = list(schedule_dict.values())
+        current_events = list(dept_sched.values())
 
     # Load existing events — from embedded field (new) or subcollection (legacy).
-    existing_events = _read_events_embedded(existing_data, doc_ref, cache_key=f"final:{name}") if existing_doc.exists else []
+    existing_events = _read_events_embedded(existing_data, doc_ref, cache_key=f"final:{doc_id}") if has_existing else []
 
     # A brand-new schedule (nothing in Firestore yet) always counts as changed
     is_new         = not existing_data
@@ -539,7 +817,8 @@ def save_schedule(data: dict, user=Depends(admin_only)):
     version = (max(known_versions) + 1) if events_changed else existing_version
 
     doc_data = {
-        "schedule_name":  name,
+        "schedule_name":  display_name,
+        "department":     dept,
         "academicYear":   data.get("academic_year") or existing_data.get("academicYear"),
         "semester":       data.get("semester") or existing_data.get("semester"),
         "finalized":      data.get("finalized", existing_data.get("finalized", False)),
@@ -556,18 +835,19 @@ def save_schedule(data: dict, user=Depends(admin_only)):
 
     doc_ref.set(doc_data)
     # Warm the cache immediately so the next read is free.
-    event_cache.put(f"final:{name}", current_events)
+    event_cache.put(f"final:{doc_id}", current_events)
 
     # ── Legacy subcollection cleanup ─────────────────────────────────────────
     # If this schedule previously used the old subcollection layout, clean up
     # the orphaned event docs now that events are embedded in the parent doc.
     # We only do this when we *know* the old format was in use (no "events"
     # field existed before this save).
-    if existing_doc.exists and "events" not in existing_data:
+    if existing_doc is not None and existing_doc.exists and "events" not in existing_data:
         _delete_subcollection(doc_ref.collection("events"))
 
     return {
-        "saved":        name,
+        "saved":        display_name,
+        "id":           doc_id,
         "version":      version,
         "savedAt":      current_time,
         "eventCount":   len(current_events),
@@ -579,25 +859,33 @@ class RenameAdminRequest(BaseModel):
 
 @router.patch("/rename/{name}")
 def rename_admin_schedule(name: str, req: RenameAdminRequest, user=Depends(admin_only)):
-    old_ref = db.collection("final_schedules").document(name)
-    old_doc = old_ref.get()
-    if not old_doc.exists:
+    dept = user_dept(user)
+    old_ref, old_doc, doc_data, old_doc_id = _resolve_final_schedule_ref(name, dept)
+    if not old_doc or not old_doc.exists:
         raise HTTPException(404, "Schedule not found")
 
     new_name = req.newName.strip()
     if not new_name:
         raise HTTPException(400, "New name cannot be empty")
-    if name == new_name:
-        return {"renamed": name}
+    old_display = doc_data.get("schedule_name") or (old_doc_id[len(f"{dept}__"):] if old_doc_id.startswith(f"{dept}__") else old_doc_id)
+    new_doc_id = scoped_doc_id(new_name, dept)
+    if old_display == new_name or old_doc_id == new_doc_id:
+        return {"renamed": new_name, "id": old_doc_id}
 
-    new_ref = db.collection("final_schedules").document(new_name)
-    if new_ref.get().exists:
-        raise HTTPException(400, "A schedule with that name already exists")
+    new_ref = db.collection("final_schedules").document(new_doc_id)
+    new_snap = new_ref.get()
+    if new_snap.exists:
+        if belongs_to_dept(new_snap.to_dict() or {}, dept):
+            raise HTTPException(400, "A schedule with that name already exists")
+        new_doc_id = f"{dept}__{new_name}"
+        new_ref = db.collection("final_schedules").document(new_doc_id)
+        if new_ref.get().exists:
+            raise HTTPException(400, "A schedule with that name already exists")
 
     # Copy main document (events are already embedded in doc_data for new-format
     # schedules, so the new doc gets them for free with a single set() call).
-    doc_data = old_doc.to_dict()
     doc_data["schedule_name"] = new_name
+    doc_data["department"] = dept
     doc_data["lastModified"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
     new_ref.set(doc_data)
 
@@ -630,39 +918,45 @@ def rename_admin_schedule(name: str, req: RenameAdminRequest, user=Depends(admin
         batch.commit()
 
     old_ref.delete()
-    event_cache.invalidate(f"final:{name}")
+    event_cache.invalidate(f"final:{old_doc_id}")
     # Warm cache for the new name immediately.
     events = doc_data.get("events") or []
     if events:
-        event_cache.put(f"final:{new_name}", events)
+        event_cache.put(f"final:{new_doc_id}", events)
 
-    return {"renamed": new_name}
+    return {"renamed": new_name, "id": new_doc_id}
 
 @router.get("/final")
 def list_saved(user=Depends(any_authenticated)):
-    # Use select() to project only metadata, skipping the massive 'events' array
-    # which can take megabytes of bandwidth and severely slow down the list view.
+    dept = user_dept(user)
     docs = db.collection("final_schedules").select([
-        "schedule_name", "academicYear", "semester", "finalized", 
+        "schedule_name", "academicYear", "semester", "finalized", "department",
         "createdAt", "lastModified", "savedAt", "version", "eventCount", "source"
     ]).stream()
     
-    return [{
-        "id": d.id,
-        "name": d.to_dict().get("schedule_name", d.id),
-        "academicYear": d.to_dict().get("academicYear"),
-        "semester": d.to_dict().get("semester"),
-        "finalized": d.to_dict().get("finalized", False),
-        "createdAt": d.to_dict().get("createdAt"),
-        "lastModified": d.to_dict().get("lastModified"),
-        "savedAt": d.to_dict().get("savedAt"),
-        "version": d.to_dict().get("version", 1),
-        "eventCount": d.to_dict().get("eventCount", 0),
-        "source": d.to_dict().get("source")
-    } for d in docs]
+    out = []
+    for d in docs:
+        data = d.to_dict()
+        if not belongs_to_dept(data, dept):
+            continue
+        out.append({
+            "id": d.id,
+            "name": data.get("schedule_name", d.id),
+            "academicYear": data.get("academicYear"),
+            "semester": data.get("semester"),
+            "finalized": data.get("finalized", False),
+            "createdAt": data.get("createdAt"),
+            "lastModified": data.get("lastModified"),
+            "savedAt": data.get("savedAt"),
+            "version": data.get("version", 1),
+            "eventCount": data.get("eventCount", 0),
+            "source": data.get("source"),
+        })
+    return out
 
 @router.get("/final/active")
 def get_active(academic_year: str, semester: str, user=Depends(any_authenticated)):
+    dept = user_dept(user)
     docs = db.collection("final_schedules")\
         .where("academicYear", "==", academic_year)\
         .where("semester", "==", semester)\
@@ -670,24 +964,24 @@ def get_active(academic_year: str, semester: str, user=Depends(any_authenticated
         .stream()
     for d in docs:
         data = d.to_dict()
+        if not belongs_to_dept(data, dept):
+            continue
         data["schedule"] = _read_events_embedded(data, d.reference, cache_key=f"final:{d.id}")
         return data
     raise HTTPException(404, "Active schedule not found")
 
 @router.get("/final/{name}")
 def load_saved(name: str, user=Depends(any_authenticated)):
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    if not doc.exists:
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
-    data = doc.to_dict()
 
     # _read_events_embedded: if "events" is in data (new hybrid format) this
     # costs 0 extra Firestore reads — the events are already in `data`.
     # Falls back to subcollection stream for legacy schedules.
-    raw_list = _read_events_embedded(data, doc_ref, cache_key=f"final:{name}")
-    schedule_dict.clear()
-    schedule_dict.update({str(ev.get("schedule_id")): ev for ev in raw_list})
+    raw_list = _read_events_embedded(data, doc_ref, cache_key=f"final:{doc_id}")
+    set_schedule_dict(dept, {str(ev.get("schedule_id")): ev for ev in raw_list})
 
     # Strip embedded events from the metadata payload — the frontend expects
     # them under the "schedule" key, not "events", and we don't want to send
@@ -695,11 +989,12 @@ def load_saved(name: str, user=Depends(any_authenticated)):
     response_data = {k: v for k, v in data.items() if k != "events"}
     return {
         **response_data,
+        "id": doc_id,
         "schedule": raw_list,
         "versionHistory": data.get("versionHistory", []),
     }
 
-def _unfinalize_final_schedule(doc_ref, data: dict, user: dict):
+def _unfinalize_final_schedule(doc_ref, data: dict, user: dict, department: str | None = None):
     """Shared core of unpublishing a final_schedules doc: flips its own
     finalized flag, unapproves any coordinator submissions for that term,
     and — if it was generated from a Master Schedule queue — puts that master
@@ -710,6 +1005,7 @@ def _unfinalize_final_schedule(doc_ref, data: dict, user: dict):
     "un-publish whatever else was published for this term" step, so that
     replacing the published schedule for a term is a real revert-to-draft in
     every case, not just a flipped flag on the doc that got bumped."""
+    dept = department or (data.get("department") or user_dept(user))
     doc_ref.update({"finalized": False})
 
     ay = data.get("academicYear")
@@ -726,6 +1022,8 @@ def _unfinalize_final_schedule(doc_ref, data: dict, user: dict):
     count = 0
     now = (datetime.utcnow().isoformat() + "Z")
     for s in schedules:
+        if not belongs_to_dept(s.to_dict() or {}, dept):
+            continue
         batch.update(s.reference, {
             "status": "draft",
             "approvedAt": None,
@@ -753,6 +1051,8 @@ def _unfinalize_final_schedule(doc_ref, data: dict, user: dict):
     if origin_queue_id:
         master_docs = db.collection("master_schedules").where("queueId", "==", origin_queue_id).get()
         for m in master_docs:
+            if not belongs_to_dept(m.to_dict() or {}, dept):
+                continue
             m.reference.update({"status": "draft", "updatedAt": now})
             event_cache.invalidate(f"master:{m.id}")
 
@@ -762,11 +1062,12 @@ def _unfinalize_final_schedule(doc_ref, data: dict, user: dict):
 @router.get("/active-queue")
 def active_queue(user=Depends(admin_only)):
     """Which queue is active right now, if any. (No longer used by the
-    unpublish flow, since unpublishing never reopens a queue.)
-    One equality filter on a single field (no composite index) with limit(1)
-    -> at most 1 document read. Only called when that modal opens."""
-    for d in db.collection("coordinator_queues").where("status", "==", "active").limit(1).get():
-        o = d.to_dict()
+    unpublish flow, since unpublishing never reopens a queue.)"""
+    dept = user_dept(user)
+    for d in db.collection("coordinator_queues").where("status", "==", "active").stream():
+        o = d.to_dict() or {}
+        if not belongs_to_dept(o, dept):
+            continue
         return {"queue": {"id": d.id, "semester": o.get("semester"), "academicYear": o.get("academicYear")}}
     return {"queue": None}
 
@@ -776,15 +1077,17 @@ def publish_impact(academic_year: str, semester: str, user=Depends(admin_only)):
     """Read-only preview of what publishing a schedule for this term would touch.
 
     Same academicYear+semester equality query finalize_schedule already runs on
-    coordinator_queues (no new index needed). limit(1) because create_queue only
-    allows one queue per term -> at most 1 document read. The queue doc already
+    coordinator_queues (no new index needed). The queue doc already
     carries programStatus, so no extra queries are needed for the counts."""
+    dept = user_dept(user)
     docs = db.collection("coordinator_queues") \
         .where("academicYear", "==", academic_year) \
         .where("semester", "==", semester) \
-        .limit(1).get()
+        .stream()
     for d in docs:
-        q = d.to_dict()
+        q = d.to_dict() or {}
+        if not belongs_to_dept(q, dept):
+            continue
         if q.get("status") == "completed":
             return {"queue": None}
         statuses = q.get("programStatus", {}) or {}
@@ -797,12 +1100,11 @@ def publish_impact(academic_year: str, semester: str, user=Depends(admin_only)):
 
 @router.post("/final/{name}/finalize")
 def finalize_schedule(name: str, user=Depends(admin_only)):
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    if not doc.exists:
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
 
-    data = doc.to_dict()
     ay = data.get("academicYear")
     sem = data.get("semester")
 
@@ -814,14 +1116,15 @@ def finalize_schedule(name: str, user=Depends(admin_only)):
             .stream()
 
         for d in other_docs:
-            if d.id != name:
+            other_data = d.to_dict() or {}
+            if d.id != doc_id and belongs_to_dept(other_data, dept):
                 # Full revert-to-draft for whatever was previously published,
                 # not just flipping its finalized flag -- otherwise a sibling
                 # that came from a Master Schedule queue would be left
                 # showing "finalized: false" while its queue stayed
                 # "completed" and its master schedule stayed "finalized",
                 # a state the dedicated /unfinalize endpoint never produces.
-                _unfinalize_final_schedule(d.reference, d.to_dict(), user)
+                _unfinalize_final_schedule(d.reference, other_data, user, department=dept)
 
     doc_ref.update({"finalized": True})
 
@@ -845,29 +1148,46 @@ def finalize_schedule(name: str, user=Depends(admin_only)):
             .where("semester", "==", sem) \
             .stream()
         for q in matching_queues:
-            if q.to_dict().get("status") == "completed":
+            q_data = q.to_dict() or {}
+            if not belongs_to_dept(q_data, dept):
+                continue
+            if q_data.get("status") == "completed":
                 continue
             q.reference.update({"status": "completed", "updatedAt": now})
             log_audit_event(q.id, "QUEUE_FINISHED", user, target_program="Master", details=f"Auto-finished — {sem} {ay} was published from the schedule list view")
 
-    return {"finalized": name}
+    sched_label = data.get("name") or name
+    term_str = " ".join(x for x in (sem, ay) if x)
+    log_activity(
+        "SCHEDULE_FINALIZED", user, "schedules", sched_label, dept,
+        details=f"Published schedule '{sched_label}'" + (f" ({term_str})" if term_str else ""),
+        entity_type="schedule", entity_id=doc_id,
+    )
+    return {"finalized": doc_id}
 
 @router.post("/final/{name}/unfinalize")
 def unfinalize_schedule(name: str, user=Depends(admin_only)):
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    if not doc.exists:
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
 
-    data = doc.to_dict()
-    _unfinalize_final_schedule(doc_ref, data, user)
+    _unfinalize_final_schedule(doc_ref, data, user, department=dept)
 
-    return {"unfinalized": name, "queueReopened": False}
+    sched_label = data.get("name") or name
+    term_str = " ".join(x for x in (data.get("semester"), data.get("academicYear")) if x)
+    log_activity(
+        "SCHEDULE_UNFINALIZED", user, "schedules", sched_label, dept,
+        details=f"Unpublished schedule '{sched_label}'" + (f" ({term_str})" if term_str else ""),
+        entity_type="schedule", entity_id=doc_id,
+    )
+    return {"unfinalized": doc_id, "queueReopened": False}
 
 @router.put("/final/{name}/metadata")
 def update_metadata(name: str, data: dict, user=Depends(admin_only)):
-    doc_ref = db.collection("final_schedules").document(name)
-    if not doc_ref.get().exists:
+    dept = user_dept(user)
+    doc_ref, doc, _, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
 
     updates = {}
@@ -879,7 +1199,7 @@ def update_metadata(name: str, data: dict, user=Depends(admin_only)):
     if updates:
         doc_ref.update(updates)
 
-    return {"updated": name}
+    return {"updated": doc_id}
 
 @router.post("/final/{name}/restore/{version}")
 def restore_version(name: str, version: int, user=Depends(admin_only)):
@@ -890,12 +1210,10 @@ def restore_version(name: str, version: int, user=Depends(admin_only)):
     The restored events are loaded into schedule_dict so the next
     GET /final/{name} reflects them immediately.
     """
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    if not doc.exists:
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
-
-    data = doc.to_dict()
 
     if data.get("finalized"):
         raise HTTPException(
@@ -928,7 +1246,7 @@ def restore_version(name: str, version: int, user=Depends(admin_only)):
     # entry with that version number already exists forever, and a
     # number-based check would wrongly treat every later restore's live
     # state as "already archived" and skip archiving it, silently losing it.
-    current_live_events = _read_events_embedded(data, doc_ref, cache_key=f"final:{name}")
+    current_live_events = _read_events_embedded(data, doc_ref, cache_key=f"final:{doc_id}")
     # The label for whatever's currently live. If we're already viewing a
     # restored preview, `restoredFromVersion` is what it actually reflects —
     # NOT the frozen `version` field, which never changes across restores
@@ -950,9 +1268,8 @@ def restore_version(name: str, version: int, user=Depends(admin_only)):
         _write_version_snapshot(doc_ref, current_version, current_live_events)
         _prune_version_snapshots(doc_ref, {v.get("version") for v in version_history})
 
-    # Swap schedule_dict to the restored events
-    schedule_dict.clear()
-    schedule_dict.update({str(ev.get("schedule_id")): ev for ev in restored_events})
+    # Swap dept schedule_dict to the restored events
+    set_schedule_dict(dept, {str(ev.get("schedule_id")): ev for ev in restored_events})
 
     # Write restored events back into the parent document (hybrid format)
     # and update metadata in a single doc_ref.update() call.
@@ -966,10 +1283,16 @@ def restore_version(name: str, version: int, user=Depends(admin_only)):
         "restoredBy":          user.get("email", "unknown"),
     })
     # Warm the cache with the restored events.
-    event_cache.put(f"final:{name}", restored_events)
+    event_cache.put(f"final:{doc_id}", restored_events)
 
+    sched_label = data.get("name") or name
+    log_activity(
+        "SCHEDULE_VERSION_RESTORED", user, "schedules", sched_label, dept,
+        details=f"Restored '{sched_label}' from v{current_version} to v{version} ({len(restored_events)} sessions)",
+        entity_type="schedule", entity_id=doc_id,
+    )
     return {
-        "restored": name,
+        "restored": doc_id,
         "fromVersion": version,
         "eventCount": len(restored_events),
         "restoredAt": current_time,
@@ -986,12 +1309,11 @@ def get_version_diff(name: str, version: int, user=Depends(any_authenticated)):
     against, so every session in it is reported as "added" — that's the
     correct reading of "this is where history starts", not a bug.
     """
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    if not doc.exists:
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+    if not doc or not doc.exists:
         raise HTTPException(404, "Schedule not found")
 
-    data = doc.to_dict()
     # Sort by savedAt (not version number) because `version` freezes across
     # restores and can repeat across entries — savedAt is always a real,
     # strictly-increasing timeline of what actually happened.
@@ -1005,7 +1327,7 @@ def get_version_diff(name: str, version: int, user=Depends(any_authenticated)):
         # Not archived as a snapshot yet — only valid if it's the current
         # live version (the one that hasn't been superseded by a save/restore).
         if data.get("version") == version and not data.get("restoredFromVersion"):
-            target_events = _read_events_embedded(data, doc_ref, cache_key=f"final:{name}")
+            target_events = _read_events_embedded(data, doc_ref, cache_key=f"final:{doc_id}")
         else:
             raise HTTPException(404, f"Version {version} has no stored schedule data")
 
@@ -1026,15 +1348,14 @@ def get_version_diff(name: str, version: int, user=Depends(any_authenticated)):
 
 @router.delete("/final/{name}")
 def delete_saved(name: str, user=Depends(admin_only)):
-    doc_ref = db.collection("final_schedules").document(name)
-    doc = doc_ref.get()
-    
-    if doc.exists:
-        data = doc.to_dict()
+    dept = user_dept(user)
+    doc_ref, doc, data, doc_id = _resolve_final_schedule_ref(name, dept)
+
+    if doc and doc.exists:
         ay = data.get("academicYear")
         sem = data.get("semester")
-        
-        # Unapprove associated coordinator schedules
+
+        # Unapprove associated coordinator schedules in this department only
         if ay and sem:
             schedules = db.collection("coordinator_schedules") \
                 .where("academicYear", "==", ay) \
@@ -1045,6 +1366,8 @@ def delete_saved(name: str, user=Depends(admin_only)):
             count = 0
             now = (datetime.utcnow().isoformat() + "Z")
             for s in schedules:
+                if not belongs_to_dept(s.to_dict() or {}, dept):
+                    continue
                 batch.update(s.reference, {
                     "status": "draft",
                     "approvedAt": None,
@@ -1063,5 +1386,12 @@ def delete_saved(name: str, user=Depends(admin_only)):
     _delete_subcollection(doc_ref.collection("events"))
     _delete_subcollection(doc_ref.collection("versions"))
     doc_ref.delete()
-    event_cache.invalidate(f"final:{name}")
-    return {"deleted": name}
+    event_cache.invalidate(f"final:{doc_id}")
+    if doc and doc.exists:
+        sched_label = (data or {}).get("name") or name
+        log_activity(
+            "SCHEDULE_DELETED", user, "schedules", sched_label, dept,
+            details=f"Deleted saved schedule '{sched_label}'",
+            entity_type="schedule", entity_id=doc_id,
+        )
+    return {"deleted": doc_id}

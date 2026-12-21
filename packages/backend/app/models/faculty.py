@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 class Specialization(BaseModel):
@@ -33,10 +33,12 @@ class Faculty(BaseModel):
     preferredDays: List[str] = []
     preferredTimeStart: float = 7.0
     preferredTimeEnd: float = 21.0
+    preferredDayTimes: Optional[Dict[str, Dict[str, float]]] = None  # e.g. {"Monday": {"start": 17.0, "end": 21.0}}
     maxConsecutiveHours: float = 4.0
     archived: bool = False
     coordinatorProgram: Optional[str] = None  # e.g. "BSCS", "BSIT", "BSEMC"
     panelColor: Optional[str] = None  # hex color for faculty panel customization, e.g. "#7C3AED"
+    photoDataUrl: Optional[str] = None  # compressed 128x128 WebP/PNG avatar data URL
 
 
 class FacultyUpdate(BaseModel):
@@ -67,6 +69,7 @@ class FacultyUpdate(BaseModel):
     preferredDays: Optional[List[str]] = None
     preferredTimeStart: Optional[float] = None
     preferredTimeEnd: Optional[float] = None
+    preferredDayTimes: Optional[Dict[str, Dict[str, float]]] = None
 
     # Soft-delete / archive
     archived: Optional[bool] = None
@@ -76,3 +79,6 @@ class FacultyUpdate(BaseModel):
 
     # Panel color customization
     panelColor: Optional[str] = None
+
+    # Profile picture (128x128 WebP/PNG data URL; empty string clears it)
+    photoDataUrl: Optional[str] = None

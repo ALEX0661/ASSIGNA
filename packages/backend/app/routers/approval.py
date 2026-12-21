@@ -6,10 +6,11 @@ from typing import List, Dict, Any
 from google.cloud import firestore
 
 from app.core.auth import admin_only
+from app.core.departments import belongs_to_dept, scoped_doc_id, user_dept
 from app.core.firebase import db
-from app.core.globals import schedule_dict
+from app.core.globals import set_schedule_dict
 from app.core.event_cache import event_cache
-from app.core.audit import log_audit_event
+from app.core.audit import log_audit_event, log_activity
 from app.core.schedule_naming import base_schedule_name, unique_schedule_name, is_placeholder_name
 
 router = APIRouter()
@@ -20,11 +21,25 @@ class RejectRequest(BaseModel):
 class EditScheduleRequest(BaseModel):
     schedule: List[Dict[str, Any]]
 
-def _get_schedule_or_404(schedule_id: str):
+def _get_schedule_or_404(schedule_id: str, dept: str | None = None):
     doc = db.collection("coordinator_schedules").document(schedule_id).get()
     if not doc.exists:
         raise HTTPException(status_code=404, detail="Schedule not found")
-    return doc.to_dict()
+    data = doc.to_dict()
+    if dept is not None and not belongs_to_dept(data, dept):
+        raise HTTPException(status_code=403, detail="Schedule belongs to another department")
+    return data
+
+
+def _get_queue_or_404(queue_id: str, dept: str | None = None):
+    doc_ref = db.collection("coordinator_queues").document(queue_id)
+    doc = doc_ref.get()
+    if not doc.exists:
+        raise HTTPException(status_code=404, detail="Queue not found")
+    data = doc.to_dict()
+    if dept is not None and not belongs_to_dept(data, dept):
+        raise HTTPException(status_code=403, detail="Queue belongs to another department")
+    return doc_ref, data
 
 def _advance_queue(queue_data: dict, queue_id: str):
     """Advance the queue to the next waiting program.
@@ -83,7 +98,7 @@ def _advance_queue(queue_data: dict, queue_id: str):
     return updates
 
 
-def _get_or_create_master(queue_id: str, semester: str, academic_year: str):
+def _get_or_create_master(queue_id: str, semester: str, academic_year: str, department: str = "CCS"):
     """Master schedule doc now holds METADATA ONLY.
     Actual events live in the 'events' subcollection to avoid the
     1 MiB Firestore document size limit."""
@@ -95,6 +110,7 @@ def _get_or_create_master(queue_id: str, semester: str, academic_year: str):
     master_data = {
         "masterId": master_id,
         "queueId": queue_id,
+        "department": department,
         "semester": semester,
         "academicYear": academic_year,
         "approvedPrograms": [],
@@ -188,19 +204,14 @@ def _get_master_events(master_ref, cache_key: str = None):
 
 @router.get("/submitted")
 def get_submitted_schedules(user: dict = Depends(admin_only)):
-    # Was hardcoded to status == "submitted", so an approved schedule
-    # dropped out of this list the instant it was approved — the admin
-    # dashboard's "Approved" section, activity feed, and approved-count
-    # tile all read from this one endpoint, so all of them silently went
-    # empty. "in" pulls both statuses; the frontend still splits them
-    # into pending/approved buckets itself.
-    #
-    # Removed active queue scoping per user request, so past submissions don't disappear when a new queue starts
+    dept = user_dept(user)
     query = db.collection("coordinator_schedules").where("status", "in", ["submitted", "approved"])
     docs = query.get()
     results = []
     for doc in docs:
         data = doc.to_dict()
+        if not belongs_to_dept(data, dept):
+            continue
         results.append({
             # Use the Firestore doc id, not the stored "scheduleId" field —
             # duplicate_schedule() copies the old doc's data wholesale, so a
@@ -230,18 +241,41 @@ def get_submitted_schedules(user: dict = Depends(admin_only)):
 
 @router.get("/schedule/{schedule_id}")
 def get_schedule(schedule_id: str, user: dict = Depends(admin_only)):
-    data = _get_schedule_or_404(schedule_id)
-    # Load into schedule_dict so override engine works
-    schedule_dict.clear()
-    for ev in data.get("schedule", []):
-        schedule_dict[str(ev.get("schedule_id", uuid.uuid4()))] = ev
+    dept = user_dept(user)
+    data = _get_schedule_or_404(schedule_id, dept)
+    # Load into department schedule_dict so override engine works
+    set_schedule_dict(dept, data.get("schedule", []))
     return data
 
 @router.post("/schedule/{schedule_id}/approve")
 def approve_schedule(schedule_id: str, user: dict = Depends(admin_only)):
-    schedule_data = _get_schedule_or_404(schedule_id)
+    dept = user_dept(user)
+    schedule_data = _get_schedule_or_404(schedule_id, dept)
     if schedule_data.get("status") != "submitted":
         raise HTTPException(status_code=400, detail="Schedule is not in submitted status")
+
+    queue_id = schedule_data.get("queueId")
+    if not queue_id:
+        ay = schedule_data.get("academicYear")
+        sem = schedule_data.get("semester")
+        q_docs = [
+            d for d in db.collection("coordinator_queues").where("academicYear", "==", ay).where("semester", "==", sem).get()
+            if belongs_to_dept(d.to_dict(), dept)
+        ]
+        if not q_docs:
+            raise HTTPException(status_code=400, detail="Schedule has no queueId and no matching queue found")
+        queue_id = q_docs[0].id
+        db.collection("coordinator_schedules").document(schedule_id).update({
+            "queueId": queue_id
+        })
+
+    # Verify queue belongs to caller's department BEFORE mutating approval status
+    _, queue_data = _get_queue_or_404(queue_id, dept)
+
+    # Prevent approval if the master schedule is finalized
+    mdocs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
+    if mdocs and mdocs[0].to_dict().get("status") == "finalized":
+        raise HTTPException(status_code=400, detail="Cannot approve schedule because the master schedule is finalized. Unpublish the master schedule first.")
 
     now = (datetime.utcnow().isoformat() + "Z")
     db.collection("coordinator_schedules").document(schedule_id).update({
@@ -250,28 +284,6 @@ def approve_schedule(schedule_id: str, user: dict = Depends(admin_only)):
         "approvedBy": user.get("uid")
     })
 
-    queue_id = schedule_data.get("queueId")
-    if not queue_id:
-        ay = schedule_data.get("academicYear")
-        sem = schedule_data.get("semester")
-        q_docs = db.collection("coordinator_queues").where("academicYear", "==", ay).where("semester", "==", sem).get()
-        if not q_docs:
-            raise HTTPException(status_code=400, detail="Schedule has no queueId and no matching queue found")
-        queue_id = q_docs[0].id
-        db.collection("coordinator_schedules").document(schedule_id).update({
-            "queueId": queue_id
-        })
-
-    # Prevent approval if the master schedule is finalized
-    mdocs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
-    if mdocs and mdocs[0].to_dict().get("status") == "finalized":
-        raise HTTPException(status_code=400, detail="Cannot approve schedule because the master schedule is finalized. Unpublish the master schedule first.")
-
-    queue_doc = db.collection("coordinator_queues").document(queue_id).get()
-    if not queue_doc.exists:
-        raise HTTPException(status_code=404, detail="Queue not found")
-
-    queue_data = queue_doc.to_dict()
     program_status = queue_data.get("programStatus", {})
     program_code = schedule_data.get("programCode")
 
@@ -279,13 +291,6 @@ def approve_schedule(schedule_id: str, user: dict = Depends(admin_only)):
     program_status[program_code] = "approved"
     queue_data["programStatus"] = program_status
 
-    # Only move the turn forward if the program being approved is actually
-    # the one currently holding the turn. Without this check, re-approving
-    # a schedule after an unapprove (where the turn had already moved on
-    # to someone else) would call _advance_queue anyway -- which advances
-    # from whatever currentTurnIndex happens to be right now, silently
-    # skipping past whoever's actual turn it is. Approving out-of-turn
-    # should just record the approval, not touch anyone else's turn.
     queue_list = queue_data.get("queue", [])
     current_index = queue_data.get("currentTurnIndex", -1)
     is_current_turn = 0 <= current_index < len(queue_list) and queue_list[current_index] == program_code
@@ -302,7 +307,8 @@ def approve_schedule(schedule_id: str, user: dict = Depends(admin_only)):
     master_id, master_data = _get_or_create_master(
         queue_id,
         schedule_data.get("semester"),
-        schedule_data.get("academicYear")
+        schedule_data.get("academicYear"),
+        department=dept,
     )
 
     master_ref = db.collection("master_schedules").document(master_id)
@@ -326,7 +332,8 @@ def approve_schedule(schedule_id: str, user: dict = Depends(admin_only)):
 
 @router.post("/schedule/{schedule_id}/reject")
 def reject_schedule(schedule_id: str, req: RejectRequest, user: dict = Depends(admin_only)):
-    schedule_data = _get_schedule_or_404(schedule_id)
+    dept = user_dept(user)
+    schedule_data = _get_schedule_or_404(schedule_id, dept)
     if schedule_data.get("status") != "submitted":
         raise HTTPException(status_code=400, detail="Schedule is not in submitted status")
 
@@ -359,20 +366,25 @@ def reject_schedule(schedule_id: str, req: RejectRequest, user: dict = Depends(a
 
 @router.get("/master/{queue_id}")
 def get_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
+    dept = user_dept(user)
+    qdoc = db.collection("coordinator_queues").document(queue_id).get()
+    if qdoc.exists and not belongs_to_dept(qdoc.to_dict(), dept):
+        raise HTTPException(status_code=403, detail="Queue belongs to another department")
     docs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
     if not docs:
         return {}
     master_doc = docs[0]
     data = master_doc.to_dict()
+    if not belongs_to_dept(data, dept):
+        raise HTTPException(status_code=403, detail="Master schedule belongs to another department")
     data["schedule"] = _get_master_events(master_doc.reference, cache_key=f"master:{master_doc.id}")
     return data
 
 @router.post("/schedule/{schedule_id}/unapprove")
 def unapprove_schedule(schedule_id: str, req: RejectRequest, user: dict = Depends(admin_only)):
+    dept = user_dept(user)
+    data = _get_schedule_or_404(schedule_id, dept)
     doc = db.collection("coordinator_schedules").document(schedule_id).get()
-    if not doc.exists:
-        raise HTTPException(status_code=404, detail="Schedule not found")
-    data = doc.to_dict()
     ay = data.get("academicYear")
     sem = data.get("semester")
     prog = data.get("programCode")
@@ -424,9 +436,13 @@ def unapprove_schedule(schedule_id: str, req: RejectRequest, user: dict = Depend
 
 @router.put("/master/{queue_id}/edit")
 def admin_edit_master_schedule(queue_id: str, payload: EditScheduleRequest, user: dict = Depends(admin_only)):
+    dept = user_dept(user)
+    _get_queue_or_404(queue_id, dept)
     docs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
     if not docs:
         raise HTTPException(status_code=404, detail="Master schedule not found")
+    if not belongs_to_dept(docs[0].to_dict(), dept):
+        raise HTTPException(status_code=403, detail="Master schedule belongs to another department")
     master_ref = docs[0].reference
     cache_key = f"master:{docs[0].id}"
     old_events = _get_master_events(master_ref, cache_key=cache_key)
@@ -443,15 +459,12 @@ def admin_edit_master_schedule(queue_id: str, payload: EditScheduleRequest, user
         
     return {"message": "Master schedule updated"}
 
-def _unfinalize_final_schedule_doc(doc_ref, data: dict, user: dict):
+def _unfinalize_final_schedule_doc(doc_ref, data: dict, user: dict, department: str | None = None):
     """Full revert-to-draft for a final_schedules doc that's about to be
     superseded by a new publish for the same term -- not just flipping its
-    finalized flag. Duplicated from schedule.py's _unfinalize_final_schedule
-    (approval.py doesn't import from schedule.py, same reason as
-    _delete_subcollection above) so that a sibling schedule generated from
-    ANOTHER queue doesn't get left with finalized: false while its master
-    schedule stays "finalized". Unpublishing NEVER reopens a queue: the
-    origin queue stays "completed" and only its master goes back to draft."""
+    finalized flag. Unpublishing NEVER reopens a queue: the origin queue stays
+    'completed' and only its master goes back to draft within this department."""
+    dept = department or user_dept(user)
     doc_ref.update({"finalized": False})
 
     ay = data.get("academicYear")
@@ -468,6 +481,8 @@ def _unfinalize_final_schedule_doc(doc_ref, data: dict, user: dict):
     batch = db.batch()
     count = 0
     for s in schedules:
+        if not belongs_to_dept(s.to_dict(), dept):
+            continue
         batch.update(s.reference, {
             "status": "draft",
             "approvedAt": None,
@@ -486,10 +501,10 @@ def _unfinalize_final_schedule_doc(doc_ref, data: dict, user: dict):
 
     origin_queue_id = data.get("queueId") if data.get("source") == "queue" else None
     if origin_queue_id:
-        # The queue is left exactly as it is (stays closed). Only the master
-        # schedule goes back to draft so it isn't shown as published anymore.
         master_docs = db.collection("master_schedules").where("queueId", "==", origin_queue_id).get()
         for m in master_docs:
+            if not belongs_to_dept(m.to_dict(), dept):
+                continue
             m.reference.update({"status": "draft", "updatedAt": now})
             event_cache.invalidate(f"master:{m.id}")
 
@@ -498,17 +513,16 @@ def _unfinalize_final_schedule_doc(doc_ref, data: dict, user: dict):
 
 @router.get("/master/{queue_id}/publish-impact")
 def master_publish_impact(queue_id: str, user: dict = Depends(admin_only)):
-    """Read-only preview of what publishing this queue's master schedule would touch.
-
-    Mirrors the equality-only queries finalize_master_schedule already runs
-    (academicYear + semester), so no new index is needed. Only called when the
-    publish confirmation opens: 1 doc get + 1 limit(1) query + a capped
-    (limit 10) sibling-queue query."""
+    """Read-only preview of what publishing this queue's master schedule would touch,
+    strictly scoped to the calling Dean's department."""
+    dept = user_dept(user)
     empty = {"published": None, "otherQueues": 0, "queueCompleted": False}
     queue_doc = db.collection("coordinator_queues").document(queue_id).get()
     if not queue_doc.exists:
         return empty
     q = queue_doc.to_dict()
+    if not belongs_to_dept(q, dept):
+        raise HTTPException(status_code=403, detail="Queue belongs to another department")
     ay, sem = q.get("academicYear"), q.get("semester")
     if not (ay and sem):
         return {**empty, "queueCompleted": q.get("status") == "completed"}
@@ -518,21 +532,27 @@ def master_publish_impact(queue_id: str, user: dict = Depends(admin_only)):
             .where("academicYear", "==", ay) \
             .where("semester", "==", sem) \
             .where("finalized", "==", True) \
-            .limit(1).get():
-        published = d.id
+            .stream():
+        dd = d.to_dict()
+        if belongs_to_dept(dd, dept):
+            published = dd.get("schedule_name", d.id)
+            break
 
     others = 0
     for d in db.collection("coordinator_queues") \
             .where("academicYear", "==", ay) \
             .where("semester", "==", sem) \
-            .limit(10).get():
-        if d.id != queue_id and d.to_dict().get("status") != "completed":
+            .stream():
+        dd = d.to_dict()
+        if d.id != queue_id and belongs_to_dept(dd, dept) and dd.get("status") != "completed":
             others += 1
 
     return {"published": published, "otherQueues": others, "queueCompleted": q.get("status") == "completed"}
 
 @router.post("/master/{queue_id}/finalize")
 def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
+    dept = user_dept(user)
+    _get_queue_or_404(queue_id, dept)
     docs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
     if not docs:
         raise HTTPException(status_code=404, detail="Master schedule not found")
@@ -540,6 +560,8 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
     master_doc = docs[0]
     master_id = master_doc.id
     master_data = master_doc.to_dict()
+    if not belongs_to_dept(master_data, dept):
+        raise HTTPException(status_code=403, detail="Master schedule belongs to another department")
 
     now = (datetime.utcnow().isoformat() + "Z")
     master_ref = master_doc.reference
@@ -552,14 +574,12 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
     semester = master_data.get("semester")
     academic_year = master_data.get("academicYear")
 
-    # Coordinator-published masters use the "Coordinators" convention
-    # (see app/core/schedule_naming.py). Each finalize still gets its own saved
-    # version: the base name if free, otherwise "(Coordinators v2)", "(Coordinators v3)", and so on.
     base_final_name = base_schedule_name(academic_year, semester, source="queue")
     final_name = unique_schedule_name(
         base_final_name,
-        lambda n: db.collection("final_schedules").document(n).get().exists,
+        lambda n: db.collection("final_schedules").document(scoped_doc_id(n, dept)).get().exists,
     )
+    final_doc_id = scoped_doc_id(final_name, dept)
 
     if semester and academic_year:
         other_docs = db.collection("final_schedules")\
@@ -569,15 +589,11 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
             .stream()
 
         for d in other_docs:
-            if d.id != final_name:
-                _unfinalize_final_schedule_doc(d.reference, d.to_dict(), user)
+            dd = d.to_dict()
+            if d.id != final_doc_id and belongs_to_dept(dd, dept):
+                _unfinalize_final_schedule_doc(d.reference, dd, user, department=dept)
 
-    # Key the doc by name -- matches schedule.py's save/load/delete
-    # convention, all of which do db.collection("final_schedules").document(name).
-    # Keying by a random uuid instead (as before) meant a master-finalized
-    # schedule's document id never matched the name the frontend looked it
-    # up by, so GET /schedule/final/{name} 404'd for these schedules.
-    final_ref = db.collection("final_schedules").document(final_name)
+    final_ref = db.collection("final_schedules").document(final_doc_id)
 
     # Read events before writing metadata so eventCount is accurate --
     # list_saved()/getSchedules() rely on this field.
@@ -585,6 +601,7 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
 
     final_ref.set({
         "schedule_name": final_name,
+        "department": dept,
         "semester": semester,
         "academicYear": academic_year,
         "finalized": True,
@@ -606,16 +623,7 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
         "updatedAt": now
     })
 
-    # A term is done once its master schedule is published — any other
-    # live queue for the same semester/academicYear (a stray duplicate,
-    # or one recreated for the same term) should be closed out too,
-    # rather than sitting around looking active for a term that's finished.
     if semester and academic_year:
-        # Filtering "not completed" in Python (rather than a 3rd .where()
-        # clause) avoids needing a dedicated Firestore composite index for
-        # academicYear + semester + status "!=" -- see the matching note in
-        # schedule.py's finalize_schedule, which had the same query shape
-        # silently matching nothing without that index.
         sibling_queues = db.collection("coordinator_queues") \
             .where("academicYear", "==", academic_year) \
             .where("semester", "==", semester) \
@@ -623,26 +631,36 @@ def finalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
         for q in sibling_queues:
             if q.id == queue_id:
                 continue
-            if q.to_dict().get("status") == "completed":
+            qd = q.to_dict()
+            if not belongs_to_dept(qd, dept) or qd.get("status") == "completed":
                 continue
             q.reference.update({"status": "completed", "updatedAt": now})
             log_audit_event(q.id, "QUEUE_FINISHED", user, target_program="Master", details=f"Auto-finished — {semester} {academic_year} was published from another queue")
 
     event_cache.invalidate(f"master:{master_id}")
-    event_cache.invalidate(f"final:{final_name}")
+    event_cache.invalidate(f"final:{final_doc_id}")
 
     log_audit_event(queue_id, "MASTER_FINALIZED", user, target_program="Master", details=f"Finalized and published the master schedule for {semester} {academic_year}")
     log_audit_event(queue_id, "QUEUE_FINISHED", user, target_program="Master", details=f"Queue completed after finalizing {semester} {academic_year}")
+    log_activity(
+        "SCHEDULE_FINALIZED", user, "schedules", final_name, dept,
+        details=f"Published master schedule '{final_name}' ({semester} {academic_year})",
+        entity_type="schedule", entity_id=final_doc_id,
+    )
 
-    return {"message": "Master schedule finalized"}
+    return {"message": "Master schedule finalized", "id": final_doc_id, "schedule_name": final_name}
 
 @router.post("/master/{queue_id}/unfinalize")
 def unfinalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
+    dept = user_dept(user)
+    _get_queue_or_404(queue_id, dept)
     docs = db.collection("master_schedules").where("queueId", "==", queue_id).get()
     if not docs:
         raise HTTPException(status_code=404, detail="Master schedule not found")
     master_doc = docs[0]
     master_data = master_doc.to_dict()
+    if not belongs_to_dept(master_data, dept):
+        raise HTTPException(status_code=403, detail="Master schedule belongs to another department")
     
     semester = master_data.get("semester")
     academic_year = master_data.get("academicYear")
@@ -654,32 +672,23 @@ def unfinalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
 
     now = (datetime.utcnow().isoformat() + "Z")
     
-    # 1. Mark this queue's published final schedule(s) as not finalized.
-    #    finalize_master_schedule stamps queueId on every final_schedules doc it
-    #    creates and picks a fresh name each time ("A.Y. X, Sem (Coordinators)",
-    #    then "(Coordinators v2)", "(Coordinators v3)" after an unpublish ->
-    #    re-publish), so look them up by queueId instead of guessing the base
-    #    name -- otherwise a re-published "v2" copy would stay finalized (still visible to faculty) after this
-    #    unpublish. Filtering finalized in Python keeps this a single-field query.
     unfinalized_names = []
     for d in db.collection("final_schedules").where("queueId", "==", queue_id).stream():
-        if d.to_dict().get("finalized"):
+        dd = d.to_dict()
+        if belongs_to_dept(dd, dept) and dd.get("finalized"):
             d.reference.update({"finalized": False})
             unfinalized_names.append(d.id)
 
-    # Legacy fallback: publishes from before queueId was stamped only ever used
-    # the base name. Skip it if it belongs to a different queue.
-    # (Also covers the short-lived plain "A.Y. X, Sem" naming from before the
-    # Dean / Coordinator convention.)
     base_name = f"A.Y. {academic_year}, {semester}".strip()
-    if base_name not in unfinalized_names:
-        base_ref = db.collection("final_schedules").document(base_name)
+    scoped_base_id = scoped_doc_id(base_name, dept)
+    if scoped_base_id not in unfinalized_names:
+        base_ref = db.collection("final_schedules").document(scoped_base_id)
         base_doc = base_ref.get()
         if base_doc.exists:
             base_data = base_doc.to_dict()
-            if base_data.get("finalized") and base_data.get("queueId") in (None, queue_id):
+            if belongs_to_dept(base_data, dept) and base_data.get("finalized") and base_data.get("queueId") in (None, queue_id):
                 base_ref.update({"finalized": False})
-                unfinalized_names.append(base_name)
+                unfinalized_names.append(scoped_base_id)
     
     # 2. Mark master_schedules as draft
     master_doc.reference.update({
@@ -687,7 +696,7 @@ def unfinalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
         "updatedAt": now
     })
     
-    # 3. Unapprove coordinator schedules and add note
+    # 3. Unapprove coordinator schedules (only for this department) and add note
     schedules = db.collection("coordinator_schedules") \
         .where("academicYear", "==", academic_year) \
         .where("semester", "==", semester) \
@@ -697,6 +706,8 @@ def unfinalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
     batch = db.batch()
     count = 0
     for s in schedules:
+        if not belongs_to_dept(s.to_dict(), dept):
+            continue
         batch.update(s.reference, {
             "status": "draft",
             "approvedAt": None,
@@ -721,6 +732,11 @@ def unfinalize_master_schedule(queue_id: str, user: dict = Depends(admin_only)):
 
     audit_details = f"Unpublished the master schedule for {semester} {academic_year}. Queue stays closed."
     log_audit_event(queue_id, "MASTER_UNFINALIZED", user, target_program="Master", details=audit_details)
+    log_activity(
+        "SCHEDULE_UNFINALIZED", user, "schedules", f"{semester} {academic_year} Master Schedule".strip(), dept,
+        details=audit_details,
+        entity_type="schedule", entity_id=master_doc.id,
+    )
 
     return {"message": "Master schedule unpublished", "queueReopened": False}
 
@@ -782,7 +798,8 @@ def _generate_schedule_diff(old_schedule: list, new_schedule: list) -> str:
 
 @router.put("/schedule/{schedule_id}/edit")
 def edit_schedule(schedule_id: str, req: EditScheduleRequest, user: dict = Depends(admin_only)):
-    schedule_data = _get_schedule_or_404(schedule_id)
+    dept = user_dept(user)
+    schedule_data = _get_schedule_or_404(schedule_id, dept)
     program_code = schedule_data.get("programCode")
     queue_id = schedule_data.get("queueId")
 
