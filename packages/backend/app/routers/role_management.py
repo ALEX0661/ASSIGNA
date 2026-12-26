@@ -48,7 +48,10 @@ async def set_faculty_role(faculty_id: str, update: RoleUpdate, admin_user=Depen
         existing_auth = firebase_auth.get_user(faculty_id)
         existing_claims = existing_auth.custom_claims or {}
     except firebase_auth.UserNotFoundError:
-        raise HTTPException(status_code=404, detail="Faculty member not found in Firebase Auth")
+        raise HTTPException(
+            status_code=409,
+            detail="This faculty member's account has not been activated yet. Set their email and password in Login Credentials below to activate it before assigning roles.",
+        )
     if existing_claims.get("isSuperAdmin") or existing_claims.get("role") == "super_admin":
         raise HTTPException(status_code=403, detail="Cannot modify a Super Admin account.")
     if existing_claims.get("department") and effective_dept(existing_claims.get("department")) != effective_dept(dept):
@@ -143,7 +146,10 @@ async def set_faculty_role(faculty_id: str, update: RoleUpdate, admin_user=Depen
     except HTTPException:
         raise
     except firebase_auth.UserNotFoundError:
-        raise HTTPException(status_code=404, detail="Faculty member not found in Firebase Auth")
+        raise HTTPException(
+            status_code=409,
+            detail="This faculty member's account has not been activated yet. Set their email and password in Login Credentials below to activate it before assigning roles.",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to set role: {str(e)}")
 
@@ -173,6 +179,7 @@ async def get_faculty_role(faculty_id: str, admin_user=Depends(admin_only)):
         return {
             "uid": faculty_id,
             "email": user.email,
+            "accountActivated": True,
             "role": role_claim,
             "isAdmin": is_admin,
             "isFaculty": is_faculty,
@@ -182,6 +189,16 @@ async def get_faculty_role(faculty_id: str, admin_user=Depends(admin_only)):
     except HTTPException:
         raise
     except firebase_auth.UserNotFoundError:
-        raise HTTPException(status_code=404, detail="Faculty member not found in Firebase Auth")
+        doc_data = doc_snap.to_dict() or {}
+        return {
+            "uid": faculty_id,
+            "email": doc_data.get("email"),
+            "accountActivated": False,
+            "role": None,
+            "isAdmin": False,
+            "isFaculty": True,
+            "isCoordinator": False,
+            "coordinatorProgram": None,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get role: {str(e)}")

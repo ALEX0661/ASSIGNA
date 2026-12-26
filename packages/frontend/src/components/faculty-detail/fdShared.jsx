@@ -157,6 +157,7 @@ export function useFacultyLoader(id) {
 
   useEffect(() => {
     if (isNew) return
+    setPageLoading(true)
     getFaculty()
       .then(list => {
         const found = list.find(f => f.id === id)

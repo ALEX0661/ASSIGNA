@@ -36,14 +36,21 @@ from app.routers import (
     activity,
 )
 
-app = FastAPI(title="ASSIGNA API", version="1.0.0")
+_DISABLE_DOCS = os.getenv("DISABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
+app = FastAPI(
+    title="ASSIGNA API",
+    version="1.0.0",
+    docs_url=None if _DISABLE_DOCS else "/docs",
+    redoc_url=None if _DISABLE_DOCS else "/redoc",
+    openapi_url=None if _DISABLE_DOCS else "/openapi.json",
+)
 
 _DEFAULT_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:4173",
     "https://gcassigna.web.app",
     "https://gcassigna.firebaseapp.com",
-    "https://assigna.up.railway.app",
+    "https://p01--assigna-api--9fpg4p7zwf2x.code.run",
 ]
 _EXTRA_ORIGINS = [
     o.strip().rstrip("/")

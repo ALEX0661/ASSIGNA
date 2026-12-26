@@ -3,7 +3,7 @@
 Multi-department automated academic scheduling and faculty loading platform built for Gordon College. Powered by Google OR-Tools CP-SAT, FastAPI, Firebase, and React.
 
 - **Frontend:** https://gcassigna.web.app (Firebase Hosting — project `logos-gc`, site `gcassigna`)
-- **Backend API:** https://assigna.up.railway.app (Railway)
+- **Backend API:** https://p01--assigna-api--9fpg4p7zwf2x.code.run (Northflank)
 
 ---
 
@@ -84,7 +84,7 @@ Full-time regular caps are determined by **prep count** (unique course titles, n
 | **Database & Auth** | Firebase Admin SDK `6.5.0`, Cloud Firestore, Firebase Authentication (custom claims + department scoping), disk-snapshot cache fallback, `SecurityAndRateLimitMiddleware` |
 | **Frontend** | React `19.2.4`, Vite `8.0.1` (`vite-plugin-pwa`), React Router `7.14.0`, Zustand `5.0.12`, Recharts `3.8.1`, Axios, React Joyride `3.2.0`, ExcelJS, SheetJS (`xlsx`), jsPDF, JSZip |
 | **Testing** | `pytest` (backend), `Vitest` (frontend) |
-| **Hosting** | Railway (backend), Firebase Hosting (frontend) |
+| **Hosting** | Northflank (backend), Firebase Hosting (frontend) |
 
 ---
 
@@ -200,7 +200,7 @@ Start the dev server:
 pnpm dev
 ```
 
-On `localhost`, `packages/frontend/src/services/api.js` automatically targets `http://localhost:8000`; in production it targets `https://assigna.up.railway.app`.
+On `localhost`, `packages/frontend/src/services/api.js` automatically targets `http://localhost:8000`; in production it targets `VITE_API_URL` (defaulting to `https://p01--assigna-api--9fpg4p7zwf2x.code.run`).
 
 You can also run either service from the repository root with `pnpm dev:backend` or `pnpm dev:frontend`.
 
@@ -253,9 +253,9 @@ pnpm test
 
 ## Deployment
 
-### Backend (Railway)
-- Deploys using `packages/backend/Procfile` (`web: python run.py`) and `packages/backend/runtime.txt` (`python-3.11`).
-- Set `FIREBASE_CREDENTIALS_JSON` in Railway service variables (`run.py` automatically reads `PORT` and enforces `workers=1`).
+### Backend (Northflank)
+- Deploys using `packages/backend/Dockerfile` (`build context: /packages/backend`, `python:3.11-slim`, `run.py` with `workers=1`, port `8000`).
+- Set `FIREBASE_CREDENTIALS_JSON`, `PORT=8000`, and `ORTOOLS_WORKERS=1` in Northflank runtime variables (single instance on `nf-compute-20`).
 
 ### Frontend (Firebase Hosting)
 ```bash

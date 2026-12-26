@@ -2,7 +2,7 @@ import axios from 'axios'
 import { auth } from './firebase'
 import { onAuthStateChanged } from 'firebase/auth'
 
-const PROD_BASE = (import.meta.env.VITE_API_URL || 'https://assigna.up.railway.app').replace(/\/+$/, '')
+const PROD_BASE = (import.meta.env.VITE_API_URL || 'https://p01--assigna-api--9fpg4p7zwf2x.code.run').replace(/\/+$/, '')
 const BASE = window.location.hostname === 'localhost' ? 'http://localhost:8000' : PROD_BASE
 
 async function getToken() {

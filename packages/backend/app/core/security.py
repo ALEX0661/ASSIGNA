@@ -17,12 +17,15 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 # (path_prefix, http_methods, max_requests, window_seconds)
 STRICT_RULES = [
-    ("/schedule/generate",      {"POST"}, 8,  60),
-    ("/coordinator/generate",   {"POST"}, 8,  60),
-    ("/faculty/upload",         {"POST"}, 12, 60),
-    ("/courses/upload",         {"POST"}, 12, 60),
-    ("/faculty/credentials",    {"PUT", "POST"}, 15, 60),
-    ("/faculty/role",           {"POST"}, 20, 60),
+    ("/schedule/generate",              {"GET", "POST"}, 8,  60),
+    ("/coordinator/schedule/generate",  {"POST"},        8,  60),
+    ("/load-plan/suggest",              {"POST"},        8,  60),
+    ("/coordinator/load-plan/suggest",  {"POST"},        8,  60),
+    ("/faculty/upload",                 {"POST"},        12, 60),
+    ("/courses/upload",                 {"POST"},        12, 60),
+    ("/faculty/credentials",            {"PUT", "POST"}, 15, 60),
+    ("/faculty/role",                   {"POST"},        20, 60),
+    ("/super-admin/accounts",           {"POST", "PATCH", "DELETE"}, 20, 60),
 ]
 
 # Generous baseline for all other endpoints (supports multiple users behind campus NAT + polling)

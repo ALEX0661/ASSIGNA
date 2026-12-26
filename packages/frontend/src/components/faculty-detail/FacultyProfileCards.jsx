@@ -176,13 +176,14 @@ export function ProfileCard({ form, isNew, isOverloaded, avInitials, avFg, avBg,
 }
 
 // ─── BasicInfoCard ────────────────────────────────────────────────────────────
-export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, infoSaved, infoError, onSaveInfo, password, setPassword, showPassword, setShowPassword, facultyId }) {
+export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, infoSaved, infoError, onSaveInfo, password, setPassword, showPassword, setShowPassword, facultyId, onAccountStatusLoaded }) {
   // Role management state (only for existing faculty)
   // Roles are independent toggles now — a user can be Admin, Faculty, or both at once.
   // Valid combos: Admin, Faculty, Admin+Faculty, Faculty+Coordinator.
   // Invalid: Coordinator alone, Admin+Coordinator, Admin+Faculty+Coordinator.
   const [roleLoading, setRoleLoading] = useState(!isNew)
   const [roleSaving, setRoleSaving] = useState(false)
+  const [accountActivated, setAccountActivated] = useState(null)
   const [currentIsAdmin, setCurrentIsAdmin] = useState(false)
   const [currentIsFaculty, setCurrentIsFaculty] = useState(true)
   const [isCoordinator, setIsCoordinator] = useState(false)
@@ -223,16 +224,27 @@ export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, i
   // Load role for existing faculty
   useEffect(() => {
     if (isNew || !facultyId) return
+    setRoleLoading(true)
+    setAccountActivated(null)
+    setRoleError('')
+    setRoleSuccess('')
     
     async function loadRole() {
       try {
         const data = await getFacultyRole(facultyId)
+        const activated = data.accountActivated !== false
+        setAccountActivated(activated)
+        onAccountStatusLoaded?.(activated)
         const { isAdmin, isFaculty } = parseRoleData(data)
         setCurrentIsAdmin(isAdmin); setSelectedIsAdmin(isAdmin)
         setCurrentIsFaculty(isFaculty); setSelectedIsFaculty(isFaculty)
         setIsCoordinator(data.isCoordinator || false); setSelectedCoordinator(data.isCoordinator || false)
         setCoordinatorProgram(data.coordinatorProgram || ''); setSelectedProgram(data.coordinatorProgram || '')
       } catch (err) {
+        const notActivated = err?.response?.status === 404 || err?.response?.status === 409
+        const activated = notActivated ? false : null
+        setAccountActivated(activated)
+        onAccountStatusLoaded?.(activated)
         setCurrentIsAdmin(false); setSelectedIsAdmin(false)
         setCurrentIsFaculty(true); setSelectedIsFaculty(true)
         setIsCoordinator(false); setSelectedCoordinator(false)
@@ -368,7 +380,12 @@ export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, i
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
               </div>
               <span style={{ fontSize:13, fontWeight:700, color:T.textMain, flex:1 }}>Role & Permissions</span>
-              {!roleLoading && (currentIsAdmin || currentIsFaculty) && (
+              {!roleLoading && accountActivated === false && (
+                <span style={{ fontSize:10, fontWeight:700, padding:'3px 10px', borderRadius:'99px', background:'rgba(217, 119, 6, 0.12)', color:'#D97706', border:'1px solid rgba(245, 158, 11, 0.3)' }}>
+                  Account Not Activated
+                </span>
+              )}
+              {!roleLoading && accountActivated !== false && (currentIsAdmin || currentIsFaculty) && (
                 <span style={{ fontSize:10, fontWeight:700, padding:'3px 10px', borderRadius:'99px', background: currentIsAdmin ? 'rgba(217, 119, 6, 0.1)' : T.greenSoft, color: currentIsAdmin ? '#F59E0B' : T.textMain, border:`1px solid ${currentIsAdmin?'rgba(245, 158, 11, 0.25)':T.greenBorder}` }}>
                   {formatRoleBadge()}
                 </span>
@@ -379,8 +396,26 @@ export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, i
               <div style={{ padding:'8px 0 4px', color:T.textMuted, fontSize:12 }}>Loading...</div>
             ) : (
               <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
+                {accountActivated === false && (
+                  <div style={{ display:'flex', alignItems:'center', gap:10, flexWrap:'wrap', padding:'11px 14px', borderRadius:'10px', background:'rgba(217, 119, 6, 0.1)', border:'1px solid rgba(245, 158, 11, 0.3)' }}>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#D97706" strokeWidth="2.2" style={{ flexShrink:0 }}>
+                      <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+                    </svg>
+                    <div style={{ flex:'1 1 220px', fontSize:11.5, color:T.textMain, lineHeight:1.45 }}>
+                      <strong>Account not activated yet.</strong> This faculty member doesn't have an active login account yet — set their email and password in <strong>Login Credentials</strong> below to activate it before assigning roles.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => document.getElementById('tour-fac-credentials')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                      style={{ flexShrink:0, padding:'6px 12px', borderRadius:'8px', border:'1px solid rgba(217, 119, 6, 0.45)', background:T.bg, color:'#D97706', fontSize:11.5, fontWeight:600, cursor:'pointer', fontFamily:"'Inter',sans-serif" }}
+                    >
+                      Activate Account ↓
+                    </button>
+                  </div>
+                )}
+
                 {/* Role toggle — Admin and Faculty are independent, not mutually exclusive */}
-                <div>
+                <div style={accountActivated === false ? { opacity: 0.55, pointerEvents: 'none' } : undefined}>
                   <div style={{ fontSize:11, fontWeight:600, color:T.textMuted, letterSpacing:'.3px', marginBottom:7, textTransform:'uppercase' }}>System Role</div>
                   <div style={{ display:'flex', gap:8 }}>
                     {[
@@ -411,7 +446,7 @@ export function BasicInfoCard({ form, setForm, isNew, infoChanged, infoSaving, i
 
                 {/* Coordinator toggle — only for Faculty, never combined with Dean */}
                 {selectedIsFaculty && !selectedIsAdmin && (
-                  <div>
+                  <div style={accountActivated === false ? { opacity: 0.55, pointerEvents: 'none' } : undefined}>
                     <div style={{ fontSize:11, fontWeight:600, color:T.textMuted, letterSpacing:'.3px', marginBottom:7, textTransform:'uppercase' }}>Program Chair Access</div>
                     <label style={{ display:'flex', alignItems:'center', gap:12, padding:'11px 14px', borderRadius:'9px', background: selectedCoordinator ? T.greenSoft : T.bgAlt, border: selectedCoordinator ? `1.5px solid ${T.greenBorder}` : `1.5px solid ${T.border}`, cursor:'pointer', transition:'all 0.18s' }}>
                       <input type="checkbox" checked={selectedCoordinator} onChange={e => setSelectedCoordinator(e.target.checked)} style={{ width:15, height:15, cursor:'pointer', accentColor:T.green }} />
@@ -548,7 +583,18 @@ export function CredentialsCard({ form, credEmail, setCredEmail, credPassword, s
         </FormField>
         <FormField label="New Password" hint={form.email?'Leave blank to keep current':'Auto-generated if blank'}>
           <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
-            <input type={showCredPwd?'text':'password'} value={credPassword} onChange={e => setCredPassword(e.target.value)} autoComplete="new-password" placeholder={form.email?'Leave blank to keep current':'Auto-generated if blank'} style={{ flex:'1 1 140px', padding:'10px 14px', borderRadius:'8px', border:`1px solid ${T.border}`, fontSize:13, fontFamily:"'Inter',sans-serif", minWidth:0, outline:'none', background:T.bg, color:T.textMain }}/>
+            <input
+              type={showCredPwd?'text':'password'}
+              name="assigna-faculty-new-pwd"
+              value={credPassword}
+              onChange={e => setCredPassword(e.target.value)}
+              onFocus={e => e.currentTarget.removeAttribute('readonly')}
+              readOnly={!credPassword}
+              autoComplete="new-password"
+              data-lpignore="true"
+              placeholder={form.email?'Leave blank to keep current':'Auto-generated if blank'}
+              style={{ flex:'1 1 140px', padding:'10px 14px', borderRadius:'8px', border:`1px solid ${T.border}`, fontSize:13, fontFamily:"'Inter',sans-serif", minWidth:0, outline:'none', background:T.bg, color:T.textMain }}
+            />
             <button type="button" onClick={() => setShowCredPwd(v => !v)} style={{ padding:'10px 14px', borderRadius:'8px', border:`1px solid ${T.border}`, background:T.bgAlt, color:T.textMuted, fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'Inter',sans-serif", flexShrink:0, transition:'all 0.2s' }}>{showCredPwd?'Hide':'Show'}</button>
             <button type="button" onClick={generate} style={{ padding:'10px 14px', borderRadius:'8px', border:`1px solid ${T.greenBorder}`, background:T.greenSoft, color:T.greenDeep, fontSize:12, fontWeight:600, cursor:'pointer', fontFamily:"'Inter',sans-serif", flexShrink:0, whiteSpace:'nowrap', transition:'all 0.2s' }}>Generate</button>
           </div>

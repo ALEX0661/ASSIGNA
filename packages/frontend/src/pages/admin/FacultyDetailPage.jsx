@@ -161,6 +161,7 @@ export default function FacultyDetailPage() {
   const [credError,     setCredError]     = useState('')
   const [credSuccess,   setCredSuccess]   = useState('')
   const [credActivated, setCredActivated] = useState(null)
+  const [accountActivated, setAccountActivated] = useState(null)
   const [pwCopied,      setPwCopied]      = useState(false)
 
   const [savedDeloading, setSavedDeloading] = useState(null)
@@ -172,10 +173,20 @@ export default function FacultyDetailPage() {
   const [scheduleAssignments, setScheduleAssignments] = useState(null)
   const [excessSplit,         setExcessSplit]         = useState({ excess: 0, inside: 0, outside: 0 })
 
+  // Reset per-faculty transient state when switching profiles
+  useEffect(() => {
+    setCredPassword('')
+    setCredConfirm('')
+    setCredError('')
+    setCredSuccess('')
+    setAccountActivated(null)
+    setSavedDeloading(null)
+  }, [id])
+
   // Baseline for the deloading card's unsaved-changes check
   useEffect(() => {
     if (!pageLoading) setSavedDeloading(JSON.stringify(cleanDeloading(form.deloading)))
-  }, [pageLoading])
+  }, [pageLoading, id])
 
   // ── Derived ───────────────────────────────────────────────────────────────────
   const { policy: _schedPolicy } = useSchedulingPolicy()
@@ -344,6 +355,23 @@ export default function FacultyDetailPage() {
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--border)" strokeWidth="2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
           <span style={{ fontSize:12.5, color: 'var(--ink)', fontWeight:600 }}>{form.name || 'Edit Faculty'}</span>
           {form.status   && <span style={{ padding:'1px 8px', borderRadius:99, fontSize:10.5, fontWeight:700, background:statusBg, color:statusCl }}>{form.status}</span>}
+          {accountActivated === true && (
+            <span title="This faculty member has an active login account" style={{ display:'inline-flex', alignItems:'center', gap:5, padding:'2px 9px', borderRadius:99, fontSize:10.5, fontWeight:700, background:'var(--meadow-soft)', color:'var(--meadow)', border:'1px solid var(--meadow-border)' }}>
+              <span style={{ width:6, height:6, borderRadius:'50%', background:'var(--meadow)' }} />
+              Account Activated
+            </span>
+          )}
+          {accountActivated === false && (
+            <button
+              type="button"
+              onClick={() => document.getElementById('tour-fac-credentials')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+              title="Login account not activated yet — click to set credentials"
+              style={{ display:'inline-flex', alignItems:'center', gap:5, padding:'2px 9px', borderRadius:99, fontSize:10.5, fontWeight:700, background:'rgba(217, 119, 6, 0.12)', color:'#D97706', border:'1px solid rgba(245, 158, 11, 0.35)', cursor:'pointer', fontFamily:"'Inter',sans-serif" }}
+            >
+              <span style={{ width:6, height:6, borderRadius:'50%', background:'#F59E0B' }} />
+              Not Activated
+            </button>
+          )}
           {form.archived && <span style={{ padding:'1px 8px', borderRadius:99, fontSize:10.5, fontWeight:700, background:'rgba(217, 119, 6, 0.1)', color:'#F59E0B' }}>Archived</span>}
           {isOverloaded  && <span style={{ padding:'1px 8px', borderRadius:99, fontSize:10.5, fontWeight:700, background:'rgba(220, 38, 38, 0.1)', color:'#EF4444' }}>Overloaded</span>}
         </div>
@@ -432,6 +460,7 @@ export default function FacultyDetailPage() {
                   infoChanged={infoChanged} infoSaving={infoSaving} infoSaved={infoSaved} infoError={infoError} onSaveInfo={handleSaveInfo}
                   password={password} setPassword={setPassword} showPassword={showPassword} setShowPassword={setShowPassword}
                   facultyId={id}
+                  onAccountStatusLoaded={setAccountActivated}
                 />
               </div>
 
