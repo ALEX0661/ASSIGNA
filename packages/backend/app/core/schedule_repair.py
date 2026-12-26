@@ -38,7 +38,7 @@ from ortools.sat.python import cp_model
 
 from app.core.departments import is_minor_course
 from app.core.scheduling_policy import course_is_online
-from app.core.unit_balancing import REGULAR_END, REGULAR_START
+from app.core.unit_balancing import get_workload_config
 
 logger = logging.getLogger("schedule_repair")
 
@@ -95,7 +95,8 @@ def _rank_candidates(assigner, code: str, units: float):
     Yields (faculty, room_inside) where room_inside is how many INSIDE-window
     units a full-time faculty can still take (None for part-time: no window rule).
     """
-    from app.core.faculty_assigner import FULLTIME_INSIDE_EXCESS_ALLOWANCE
+    wl = getattr(assigner, "_workload", None) or get_workload_config(department=assigner.department)
+    inside_allow = float(wl["fullTimeInsideExcess"])
     eps = 1e-6
     prep = assigner._prep_key(code)
     ranked = []
@@ -107,7 +108,7 @@ def _rank_candidates(assigner, code: str, units: float):
         if total_now + units > limits["teach_max"] + eps:
             continue                                   # part-time hard cap (full-time has none)
         if limits["excess_outside_only"]:
-            room_inside = limits["teach_regular"] + FULLTIME_INSIDE_EXCESS_ALLOWANCE - inside_now
+            room_inside = limits["teach_regular"] + inside_allow - inside_now
             if room_inside < -eps:
                 continue                               # already past the inside allowance
         else:
@@ -145,10 +146,14 @@ def add_faculty_time_constraints(
     part_time = assigner._is_part_time(f)
     eps = 1e-6
 
+    wl = getattr(assigner, "_workload", None) or get_workload_config(department=assigner.department)
+    reg_start = float(wl["regularStart"])
+    reg_end = float(wl["regularEnd"])
+
     def outside(st: int, dur: int) -> bool:
         start = sh + (st % spd) * inc
         end = start + dur * inc
-        return end <= REGULAR_START + eps or start >= REGULAR_END - eps
+        return end <= reg_start + eps or start >= reg_end - eps
 
     # Deduplicate merged sessions sharing the same start IntVar
     uniq_sessions = []

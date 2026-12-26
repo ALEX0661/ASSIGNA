@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ALL_DAYS, CATEGORY_KEYS, CATEGORY_META, describeCategory, setCat, short, sortDays, validateDraft } from '../admin/policyHelpers'
+import { getLunchWindow, fmtWindowFull } from '../../utils/workloadRules'
 
 /*
  * Lets a coordinator change the dean's placement rules for ONE generation. Nothing here is saved: it only
@@ -190,7 +191,7 @@ export default function PerRunRulesModal({ open, onClose, override, onApply, loa
                 <div style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--muted, #4B7060)', margin: '4px 0 6px' }}>{describeCategory(c)}</div>
 
                 <Check id={`${cat}-lunch`} checked={c.strictLunch} changed={changedIn(cat, 'strictLunch')} onChange={v => patch(cat, { strictLunch: v })}
-                  label="Never overlap the lunch break" sub="Off means classes may use 11:30 AM to 12:30 PM when nothing else fits." />
+                  label="Never overlap the lunch break" sub={`Off means classes may use ${fmtWindowFull(getLunchWindow(policy).start, getLunchWindow(policy).end)} when nothing else fits.`} />
                 {c.mergeBlocks && (
                   <Check id={`${cat}-merge`} checked={c.strictMerge} changed={changedIn(cat, 'strictMerge')} onChange={v => patch(cat, { strictMerge: v })}
                     label="Back-to-back blocks must merge" sub="Off means they are still merged when possible, but it is not required." />

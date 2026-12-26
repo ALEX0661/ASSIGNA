@@ -1,13 +1,16 @@
-export const FULLTIME_ALLOWANCE = 6.0
-export const PARTTIME_CAP = 15.0
-export const PARTTIME_BUFFER = 3.0
-export const PARTTIME_HARD_MAX = PARTTIME_CAP + PARTTIME_BUFFER
+import { DEFAULT_WORKLOAD, getWorkloadRules, fmtWindowCompact } from '../../../../utils/workloadRules'
 
-export function regularCapFor(partTime, prepCount) {
-  if (partTime) return PARTTIME_CAP
-  if (prepCount >= 5) return 18
-  if (prepCount >= 3) return 21
-  return 24
+export const FULLTIME_ALLOWANCE = DEFAULT_WORKLOAD.fullTimeInsideExcess
+export const PARTTIME_CAP = DEFAULT_WORKLOAD.partTimeCap
+export const PARTTIME_BUFFER = DEFAULT_WORKLOAD.partTimeBuffer
+export const PARTTIME_HARD_MAX = DEFAULT_WORKLOAD.partTimeCap + DEFAULT_WORKLOAD.partTimeBuffer
+
+export function regularCapFor(partTime, prepCount, workload) {
+  const wl = workload || getWorkloadRules()
+  if (partTime) return wl.partTimeCap
+  if (prepCount >= 5) return wl.fullTimeTier3Cap
+  if (prepCount >= 3) return wl.fullTimeTier2Cap
+  return wl.fullTimeTier1Cap
 }
 
 export function buildSpecLookup(faculty) {
@@ -42,6 +45,10 @@ export function assignmentReason(facName, sec, specLookup) {
 }
 
 export function computeLocalState(sections, faculty, entries, targetPreps, gridCapacity) {
+  const wl = gridCapacity?.workload || getWorkloadRules()
+  const ptHardMax = Number(wl.partTimeHardMax ?? (wl.partTimeCap + wl.partTimeBuffer))
+  const ftAllow = Number(wl.fullTimeInsideExcess)
+  const winCompact = fmtWindowCompact(wl.regularStart, wl.regularEnd)
   const outCap = Number(gridCapacity?.weekly_outside_hours ?? 30)
   const secById = new Map(sections.map(s => [s.id, s]))
   const facByName = new Map(faculty.map(f => [f.name, f]))
@@ -67,13 +74,13 @@ export function computeLocalState(sections, faculty, entries, targetPreps, gridC
     const prepCount = preps.length
     const deload = Number(f.deload || 0)
     const partTime = Boolean(f.partTime)
-    const regularCap = regularCapFor(partTime, prepCount)
+    const regularCap = regularCapFor(partTime, prepCount, wl)
     const regularRoom = Math.max(0, Math.round((regularCap - deload) * 100) / 100)
     const excess = Math.max(0, Math.round((units - regularRoom) * 100) / 100)
-    const insideAllowance = partTime ? 0 : FULLTIME_ALLOWANCE
+    const insideAllowance = partTime ? 0 : ftAllow
     const outsideRequired = partTime ? 0 : Math.max(0, Math.round((excess - insideAllowance) * 100) / 100)
     const totalWithDeload = Math.round((units + deload) * 100) / 100
-    const partTimeExceeded = partTime && totalWithDeload > PARTTIME_HARD_MAX + 1e-6
+    const partTimeExceeded = partTime && totalWithDeload > ptHardMax + 1e-6
     const overOutsideCapacity = !partTime && outsideRequired > outCap + 1e-6
 
     return {
@@ -99,7 +106,7 @@ export function computeLocalState(sections, faculty, entries, targetPreps, gridC
       outsideRequired,
       outsideCapacity: outCap,
       overOutsideCapacity,
-      partTimeLimit: partTime ? PARTTIME_HARD_MAX : null,
+      partTimeLimit: partTime ? ptHardMax : null,
       partTimeExceeded,
       sections: mySecs.map(s => s.id),
     }
@@ -114,7 +121,7 @@ export function computeLocalState(sections, faculty, entries, targetPreps, gridC
         severity: 'error',
         kind: 'part_time_cap',
         faculty: r.name,
-        message: `${r.name} is part-time with ${r.totalWithDeload}u (incl. ${r.deload}u deload), over the ${PARTTIME_HARD_MAX}u hard limit.`,
+        message: `${r.name} is part-time with ${r.totalWithDeload}u (incl. ${r.deload}u deload), over the ${ptHardMax}u hard limit.`,
       })
     }
     if (r.overOutsideCapacity) {
@@ -122,7 +129,7 @@ export function computeLocalState(sections, faculty, entries, targetPreps, gridC
         severity: 'error',
         kind: 'outside_capacity',
         faculty: r.name,
-        message: `${r.name} needs ${r.outsideRequired}u outside 8–5, exceeding the ${r.outsideCapacity}h weekly outside window.`,
+        message: `${r.name} needs ${r.outsideRequired}u outside ${winCompact}, exceeding the ${r.outsideCapacity}h weekly outside window.`,
       })
     }
     if (r.overTargetPreps) {

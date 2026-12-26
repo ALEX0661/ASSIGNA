@@ -243,7 +243,7 @@ def _hour_heatmap(events: list) -> list:
     return [{"day": d, "hour": h, "count": c} for (d, h), c in sorted(heat.items())]
 
 
-def _faculty_ledger(events: list, external: list, faculty_list: list, courses: list):
+def _faculty_ledger(events: list, external: list, faculty_list: list, courses: list, department: str = "CCS"):
     """One row per instructor teaching this schedule: how loaded they are
     (this program vs. what other approved programs already gave them, against
     their cap) and how well the schedule fits their specialization/preferences."""
@@ -252,8 +252,8 @@ def _faculty_ledger(events: list, external: list, faculty_list: list, courses: l
     mine_d = {f"m{i}": e for i, e in enumerate(events)}
     all_d = dict(mine_d)
     all_d.update({f"x{i}": e for i, e in enumerate(external)})
-    wl_mine = {r["name"]: r for r in evaluate_workload(faculty_list, mine_d)}
-    wl_all = {r["name"]: r for r in evaluate_workload(faculty_list, all_d)}
+    wl_mine = {r["name"]: r for r in evaluate_workload(faculty_list, mine_d, department=department)}
+    wl_all = {r["name"]: r for r in evaluate_workload(faculty_list, all_d, department=department)}
 
     rows = []
     for r in sat["rows"]:
@@ -371,7 +371,7 @@ def _analyze_schedule(events: list, external: list, program: str, semester, sele
     tba_events = [e for e in major if (e.get("faculty") or "TBA") == "TBA"]
 
     conflicts = _coord_conflicts(events, external)
-    fac_rows, sat_summary = _faculty_ledger(events, external, active_faculty, prog_courses)
+    fac_rows, sat_summary = _faculty_ledger(events, external, active_faculty, prog_courses, department=department)
     room_comp = _an._room_compliance_analysis(events, prog_courses, get_rooms(department))
 
     try:

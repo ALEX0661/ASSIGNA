@@ -12,6 +12,12 @@ import {
   autoOptionError,
   deanRuleNotes,
 } from './manualPlacementHelpers'
+import { getLunchWindow, fmtWindowFull } from '../../utils/workloadRules'
+
+const fmtLunchWindow = () => {
+  const lw = getLunchWindow()
+  return fmtWindowFull(lw.start, lw.end)
+}
 
 /* ─────────────────────────── tiny UI pieces ─────────────────────────── */
 
@@ -289,10 +295,10 @@ export function AutoCatEditor({ catKey, count, policyText, value, onChange, days
       )}
 
       <div>
-        <div style={label}>Lunch<RuleNote text={rule?.lunch} /><InfoBadge title="Lunch" intro="The lunch break, 11:30 AM to 12:30 PM." items={[['Rules', 'follows the dean\'s settings.'], ['Strict', 'no class starts, ends or runs through lunch. A class may stay unplaced.'], ['Flexible', 'lunch is only a preference. A class may cross it to fit.']]} /></div>
+        <div style={label}>Lunch<RuleNote text={rule?.lunch} /><InfoBadge title="Lunch" intro={`The lunch break, ${fmtLunchWindow()}.`} items={[['Rules', 'follows the dean\'s settings.'], ['Strict', 'no class starts, ends or runs through lunch. A class may stay unplaced.'], ['Flexible', 'lunch is only a preference. A class may cross it to fit.']]} /></div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
-            <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Lunch (11:30 AM to 12:30 PM)</div>
+            <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Lunch ({fmtLunchWindow()})</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <AutoSeg label="Strict lunch" value={e.strictLunch} onChange={v => set({ strictLunch: v })} options={[{ v: null, l: 'Rules' }, { v: true, l: 'Strict' }, { v: false, l: 'Flexible' }]} />
               <span style={{ fontSize: 11.5, color: 'var(--muted)', fontWeight: 500, flex: 1, minWidth: 160, lineHeight: 1.4 }}>

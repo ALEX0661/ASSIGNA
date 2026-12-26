@@ -14,7 +14,7 @@ from app.core.faculty_assigner import FULLTIME_INSIDE_EXCESS_ALLOWANCE, FacultyA
 from app.core.unit_balancing import REGULAR_END, REGULAR_START
 from app.core.scheduling_policy import (
     DEFAULT_POLICY, get_policy, classify_course_code, compile_category, normalize_policy, audit_schedule_compliance,
-    course_contact_hours, course_is_online,
+    course_contact_hours, course_is_online, policy_lunch_window, policy_workload_rules,
 )
 from app.core.scheduler_helpers import (
     SchedulingPhase,
@@ -350,6 +350,9 @@ class HierarchicalScheduler:
     def _record_faculty_occupancy(self, schedule) -> None:
         if not self.faculty_plan:
             return
+        wl = policy_workload_rules(self.policy)
+        reg_start = float(wl["regularStart"])
+        reg_end = float(wl["regularEnd"])
         eps = 1e-6
         for e in schedule:
             fac = e.get("faculty")
@@ -367,7 +370,7 @@ class HierarchicalScheduler:
                 self._counted_faculty_slots.add(slot_key)
                 start_hr = self.start_t + (st % self.slots_per_day) * self.inc_hr
                 end_hr = start_hr + dur * self.inc_hr
-                is_outside = (end_hr <= REGULAR_START + eps) or (start_hr >= REGULAR_END - eps)
+                is_outside = (end_hr <= reg_start + eps) or (start_hr >= reg_end - eps)
                 if not is_outside:
                     self.faculty_inside_used[fac] += float(e.get("units", dur * self.inc_hr) or 0.0)
 
@@ -719,13 +722,17 @@ class HierarchicalScheduler:
         self.slots_per_day = int((self.end_t - self.start_t) / self.inc_hr)
         self.total_inc = self.slots_per_day * len(self.days)
         
-        # Lunch Break: 11:30 - 12:30
-        start_offset_hrs = 11.5 - self.start_t
-        if start_offset_hrs >= 0:
-            lunch_start_idx = int(start_offset_hrs / self.inc_hr)
-            self.lunch_slots = {lunch_start_idx, lunch_start_idx + 1} 
-        else:
-            self.lunch_slots = set()
+        # Configurable lunch break (default 11:30 AM – 12:30 PM)
+        l_start, l_end = policy_lunch_window(self.policy)
+        self.lunch_start_hr = l_start
+        self.lunch_end_hr = l_end
+        self.lunch_slots = set()
+        cur_h = l_start
+        while cur_h < l_end - 1e-6:
+            idx = int(round((cur_h - self.start_t) / self.inc_hr))
+            if 0 <= idx < self.slots_per_day:
+                self.lunch_slots.add(idx)
+            cur_h += self.inc_hr
 
         # GEC/NSTP strict block-start times, as clock hours rather than raw
         # slot numbers. Converted to offsets HERE (once, when start_t/end_t/
@@ -1442,11 +1449,15 @@ class HierarchicalScheduler:
         
         solver.parameters.max_time_in_seconds = float(timeout)
         
-        # Auto-detect CPU cores. Cap at 4 to prevent cloud providers (like Railway) 
-        # from heavily throttling the container for using too much shared CPU/RAM.
+        # Auto-detect CPU cores (capped at 4), with ORTOOLS_WORKERS env override
+        # for fractional-vCPU containers (e.g. Northflank Sandbox 0.2 vCPU).
         import os
-        available_cores = os.cpu_count() or 2
-        solver.parameters.num_search_workers = min(available_cores, 4)
+        env_workers = os.getenv("ORTOOLS_WORKERS", "").strip()
+        if env_workers.isdigit() and int(env_workers) >= 1:
+            solver.parameters.num_search_workers = min(int(env_workers), 4)
+        else:
+            available_cores = os.cpu_count() or 2
+            solver.parameters.num_search_workers = min(available_cores, 4)
         
         status = solver.Solve(model)
         if two_stage and status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -1556,7 +1567,11 @@ class HierarchicalScheduler:
         if hook is not None:
             hook(model, sessions)
         solver.parameters.max_time_in_seconds = float(timeout)
-        solver.parameters.num_search_workers = max(1, min(os.cpu_count() or 2, 4))
+        env_workers = os.getenv("ORTOOLS_WORKERS", "").strip()
+        if env_workers.isdigit() and int(env_workers) >= 1:
+            solver.parameters.num_search_workers = min(int(env_workers), 4)
+        else:
+            solver.parameters.num_search_workers = max(1, min(os.cpu_count() or 2, 4))
         status = solver.Solve(model)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             return None
@@ -2996,7 +3011,7 @@ def generate_schedule(
                 plan_note = "No saved load plan for this semester; used Schedule first."
                 logger.info("Load-first requested for %s (%s), but no saved plan — falling back to time_first", dept, semester)
             else:
-                plan_assigner = FacultyAssigner(department=department)
+                plan_assigner = FacultyAssigner(department=department, policy=s.policy)
                 plan_assigner.load_faculty()
                 plan_assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
                 s.set_faculty_plan(plan_entries, plan_assigner, strict=strict_load_plan)
@@ -3108,7 +3123,7 @@ def generate_schedule(
             }
             kept_fixed = len(assigner.fixed_assignments)
         else:
-            assigner = FacultyAssigner(department=department)
+            assigner = FacultyAssigner(department=department, policy=s.policy)
             assigner.load_faculty()
             assigner.configure_time(s.start_t, s.slots_per_day, s.inc_hr)
         res = assigner.assign(res)
@@ -3342,7 +3357,7 @@ def generate_coordinator_schedule(
                         progress_state[process_id] = -1
                     return "impossible"
             else:
-                plan_assigner = FacultyAssigner(department=dept)
+                plan_assigner = FacultyAssigner(department=dept, policy=s.policy)
                 plan_assigner.load_faculty()
                 _filter_assigner_pool(
                     plan_assigner, selected_faculty,
@@ -3404,7 +3419,7 @@ def generate_coordinator_schedule(
         # --- Faculty Assignment ---
         s.update_progress(97)
         s.update_phase(7, 7, "Assigning Faculty (CP-SAT)...")
-        assigner = FacultyAssigner(department=dept)
+        assigner = FacultyAssigner(department=dept, policy=s.policy)
         assigner.load_faculty()
         _filter_assigner_pool(
             assigner, selected_faculty,

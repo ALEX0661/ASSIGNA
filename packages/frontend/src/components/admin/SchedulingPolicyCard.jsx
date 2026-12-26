@@ -4,6 +4,7 @@ import {
   ALL_DAYS, CATEGORY_KEYS, CATEGORY_META, MAJORS_TEMPLATES, CLASSIC_GEC_TIMES, NSTP_TIMES,
   short, sortDays, fmtHourSlot, describeCategory, modeBadge, setCat, TIME_OF_DAY,
 } from './policyHelpers'
+import { getLunchWindow } from '../../utils/workloadRules'
 
 // Other files import this from here, so keep the re-export.
 export { fmtHourSlot } from './policyHelpers'
@@ -258,6 +259,8 @@ export default function SchedulingPolicyCard({
 
   const cat = policy?.categories?.[activeCat] || null
   const meta = CATEGORY_META[activeCat]
+  const lunchWin = getLunchWindow(policy)
+  const lunchLabel = `${fmtHourSlot(lunchWin.start)} to ${fmtHourSlot(lunchWin.end)}`
 
   const catIssues = useMemo(() => issues.filter(i => i.cat === activeCat), [issues, activeCat])
   const countsByCat = useMemo(() => {
@@ -936,18 +939,18 @@ export default function SchedulingPolicyCard({
                     id={`pc-strictlunch-${activeCat}`}
                     checked={cat.strictLunch}
                     onChange={v => upd({ strictLunch: v })}
-                    title="Never let a class overlap lunch (11:30 AM to 12:30 PM)"
+                    title={`Never let a class overlap lunch (${lunchLabel})`}
                     badge="Strict"
                     tip={(
-                      <InfoTip title="Lunch break" width={320} example="With this on, a 10:00 to 12:00 class is not allowed, but 9:00 to 11:30 and 12:30 to 2:00 are.">
-                        Lunch is the hour from 11:30 AM to 12:30 PM. A class overlaps it if any part of the class falls inside that hour.
+                      <InfoTip title="Lunch break" width={320} example={`With this on, no class may touch ${lunchLabel}. Adjust the lunch window above in School hours if your college uses a different break.`}>
+                        Lunch is currently set to {lunchLabel}. A class overlaps it if any part of the class falls inside that window.
                       </InfoTip>
                     )}
                   />
                   <div className="pc-rule-sub">
                     <ExplainBox rows={[
                       ['Off', 'Lunch is only a preference. The scheduler avoids it when it can, and may cross it to fit a class. The policy check shows a small note.'],
-                      ['Strict', `No ${meta.title} class can start, end or run through lunch. A long one-day block must finish by 11:30 AM or begin at 12:30 PM.`],
+                      ['Strict', `No ${meta.title} class can start, end or run through lunch. A long one-day block must finish by ${fmtHourSlot(lunchWin.start)} or begin at ${fmtHourSlot(lunchWin.end)}.`],
                     ]} />
                     {cat.strictLunch && (
                       <CautionBox title="Before you keep this on">

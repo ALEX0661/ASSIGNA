@@ -13,10 +13,12 @@ import { exportFacultyLoadToPDF, buildFacultyLoadPDFBlob, mergeAndSortEvents } f
 import { maskFacultyList, maskEvents } from '../../utils/demoMode'
 import { useTour } from '../../hooks/useTour.jsx'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { useSchedulingPolicy } from '../../hooks/useSchedulingPolicy'
 import ReadinessInfoBadge from '../../components/common/ReadinessInfoBadge'
 import { G, Skel, useToast, ToastContainer, Checkbox, TogglePill, normalizeSpec, facultySpecs, specKey, facultyUnits, computeEventUnits, buildFacultyLoadMap, UnitRangeSlider, isAdmin, ActiveFilterChips, ActionModal, FacultyCard, FacultyTable, FilterSectionCard, SectionLabel, FilterPill, TOUR_SEEN_KEY, isOnboardingCompleted, markOnboardingCompleted, Dropdown, BatchScheduleExportModal } from './parts/FacultyListPage.parts'
 
 export default function FacultyListPage() {
+  useSchedulingPolicy()
   const { toasts, toast } = useToast()
   const isMobile = useIsMobile()
 

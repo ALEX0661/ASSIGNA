@@ -1,0 +1,12 @@
+# Never bake local secrets, virtualenvs, or caches into the container image
+.env
+.env.*
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+app/core/.cache/
+tests/
+scripts/
+.git/

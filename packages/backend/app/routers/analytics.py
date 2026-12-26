@@ -5,8 +5,8 @@ from app.core.globals import get_schedule_dict
 from app.core.firebase import get_faculty, get_courses, get_rooms, get_days, get_time
 from app.core.unit_balancing import evaluate_workload
 from app.core.scheduling_policy import (
-    ALL_DAYS, LUNCH_START, LUNCH_END, get_policy, classify_course_code, describe_category,
-    time_window_hours, _fmt_hour,
+    ALL_DAYS, get_policy, classify_course_code, describe_category,
+    policy_lunch_window, policy_workload_rules, time_window_hours, _fmt_hour,
 )
 from app.routers.analytics_helpers import (
     _extract_course_titles,
@@ -159,7 +159,7 @@ def workload(user=Depends(admin_only)):
     dept = user_dept(user)
     sched = get_schedule_dict(dept)
     faculty_list = _get_active_faculty(dept)
-    rows = evaluate_workload(faculty_list, sched)
+    rows = evaluate_workload(faculty_list, sched, department=dept)
 
     # Augment each row with extra interpretation fields
     for row in rows:
@@ -499,7 +499,7 @@ def dashboard_stats(user=Depends(admin_only)):
         schedule_health["tbaSessions"] = total_maj - covered
 
         # Workload health
-        workload_rows = evaluate_workload(active_faculty, sched)
+        workload_rows = evaluate_workload(active_faculty, sched, department=dept)
         overloaded    = [r for r in workload_rows if r.get("overloaded")]
         near_cap      = [r for r in workload_rows if not r.get("overloaded") and r.get("load_pct", 0) >= 85]
         schedule_health["overloadedCount"] = len(overloaded)
@@ -550,6 +550,9 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
 
     dept        = user_dept(user)
     pol         = get_policy(department=dept)
+    l_start, l_end = policy_lunch_window(pol)
+    lunch_slot_count = max(0.0, (l_end - l_start) * 2.0)
+    wl          = policy_workload_rules(pol)
     cats        = pol["categories"]
     max_per_day = int(pol.get("maxSessionsPerDay", 2) or 2)
 
@@ -650,8 +653,8 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
 
     lec_total        = sum(demand_by_cat.values())
     strict_lec_share = (sum(v for k, v in demand_by_cat.items() if cats.get(k, {}).get("strictLunch")) / lec_total) if lec_total else 0
-    usable_lec       = max(1, slots_per_day - 2 * strict_lec_share)
-    usable_lab       = max(1, slots_per_day - (2 if cats["MAJORS"].get("strictLunch") else 0))
+    usable_lec       = max(1, slots_per_day - lunch_slot_count * strict_lec_share)
+    usable_lab       = max(1, slots_per_day - (lunch_slot_count if cats["MAJORS"].get("strictLunch") else 0))
 
     # ── Build checks ──────────────────────────────────────────────────────────
     checks = []
@@ -695,7 +698,7 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
     # 2. Lecture room capacity
     actual_lec_slots = usable_lec * n_days * len(lec_rooms)
     lec_util = round(total_lec_demand / actual_lec_slots * 100, 1) if actual_lec_slots > 0 else 999
-    lunch_note = (f" Lunch (11:30 AM – 12:30 PM) is blocked for the categories with “never overlap lunch” on."
+    lunch_note = (f" Lunch ({_fmt_hour(l_start)} \u2013 {_fmt_hour(l_end)}) is blocked for the categories with \u201cnever overlap lunch\u201d on."
                   if strict_lec_share > 0 else "")
     checks.append({
         "id":     "lecture_capacity",
@@ -741,7 +744,8 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         label = cat.get("label", key)
         durs  = cat_durs.get(key) or [3]
         typ   = max(1, round(sum(durs) / len(durs)))
-        pool  = _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ)
+        pool  = _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ,
+                             lunch_start=l_start, lunch_end=l_end)
         pool_cache[key] = pool
         needed    = cat_needed[key]
         positions = pool["positions"]
@@ -788,18 +792,19 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         label = cat.get("label", key)
         durs  = cat_durs.get(key) or [3]
         typ   = max(1, round(sum(durs) / len(durs)))
-        pool  = pool_cache.get(key) or _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ)
+        pool  = pool_cache.get(key) or _policy_pool(cat, active_days, start_t, end_t, len(lec_rooms), typ,
+                                                    lunch_start=l_start, lunch_end=l_end)
         before, after = len(pool["starts_all"]), len(pool["starts"])
         long_after = None
         has_full = cat.get("mode") == "templates" and any(t["layout"] == "full" for t in cat.get("templates", []))
         if has_full and cat_max_total.get(key):
             long_h = cat_max_total[key] / 2.0
             long_after = len([t for t in pool["starts_all"]
-                              if t + long_h <= LUNCH_START + 1e-9 or t >= LUNCH_END - 1e-9])
+                              if t + long_h <= l_start + 1e-9 or t >= l_end - 1e-9])
         if after == 0:
             status = "fail"
             detail = (f"{label}: “never overlap lunch” is on, but no start time clears "
-                      f"{_fmt_hour(LUNCH_START)} – {_fmt_hour(LUNCH_END)} for a typical {typ / 2:g}-hour class. "
+                      f"{_fmt_hour(l_start)} – {_fmt_hour(l_end)} for a typical {typ / 2:g}-hour class. "
                       f"Add a start time outside lunch or turn the rule off.")
         elif long_after == 0:
             status = "warn"
@@ -813,7 +818,7 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         else:
             status = "pass"
             detail = (f"{label}: “never overlap lunch” is on. {after} of {before} start times clear "
-                      f"{_fmt_hour(LUNCH_START)} – {_fmt_hour(LUNCH_END)} for a typical {typ / 2:g}-hour class.")
+                      f"{_fmt_hour(l_start)} – {_fmt_hour(l_end)} for a typical {typ / 2:g}-hour class.")
         checks.append({
             "id":     f"strict_lunch_{key}",
             "label":  f"Lunch rule — {label}",
@@ -850,7 +855,8 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
 
     # 7. Where Major courses may go, and per-section daily load
     maj_cat  = cats["MAJORS"]
-    maj_pool = _policy_pool(maj_cat, active_days, start_t, end_t, len(lec_rooms), 3)
+    maj_pool = _policy_pool(maj_cat, active_days, start_t, end_t, len(lec_rooms), 3,
+                            lunch_start=l_start, lunch_end=l_end)
     section_days = len(maj_pool["days"])
     if per_section_load and section_days == 0:
         checks.append({
@@ -980,7 +986,7 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         if _is_major(c)
     )
     total_faculty_capacity = sum(
-        24.0 if f.get("status", "full-time") == "full-time" else 15.0
+        float(wl["fullTimeTier1Cap"]) if f.get("status", "full-time") == "full-time" else float(wl["partTimeCap"])
         for f in active_faculty
     )
     cap_util = round(total_unit_demand / total_faculty_capacity * 100, 1) if total_faculty_capacity > 0 else 999
@@ -1024,7 +1030,10 @@ def pre_diagnostic(semester: str = None, user=Depends(admin_only)):
         verdict_detail = "All checked constraints are within comfortable limits. Good to go."
 
     # ── Recommendations ───────────────────────────────────────────────────────
-    recommendations = _build_diagnostic_recommendations(checks, courses, active_faculty, lec_rooms, lab_rooms, semester)
+    recommendations = _build_diagnostic_recommendations(
+        checks, courses, active_faculty, lec_rooms, lab_rooms, semester,
+        lunch_start=l_start, lunch_end=l_end,
+    )
 
     return {
         "verdict":          verdict,

@@ -1,4 +1,5 @@
 import { getEventId } from '../components/schedule-view/svHelpers'
+import { getLunchWindow, fmtWindowFull } from './workloadRules'
 
 export const ALL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 export const CATEGORY_ORDER = ['NSTP', 'GEC', 'PE', 'MAJORS']
@@ -665,16 +666,18 @@ export function auditSchedulePolicy(events = [], policy = null, courses = [], re
       }
 
       const rng = parsePeriodHours(e.period)
-      if (rng && rng[0] < 12.5 && rng[1] > 11.5) {
+      const { start: lunchStart, end: lunchEnd } = getLunchWindow(pol)
+      const lunchLabel = fmtWindowFull(lunchStart, lunchEnd)
+      if (rng && rng[0] < lunchEnd && rng[1] > lunchStart) {
         const strictLunch = Boolean(catCfg.strictLunch)
         pushDeviation([e], {
           type: 'lunch_overlap',
           severity: strictLunch ? 'warn' : 'info',
           strict: strictLunch,
           title: `${code} (${secLabel}) — Overlaps Lunch Window`,
-          reason: `Scheduled ${e.period} on ${e.day}, overlapping the 11:30 AM – 12:30 PM midday break.` +
+          reason: `Scheduled ${e.period} on ${e.day}, overlapping the ${lunchLabel} midday break.` +
             (strictLunch ? ' “Never overlap lunch” is turned on for this group, so this should only happen through a manual placement.' : ''),
-          expected: 'Outside 11:30 AM – 12:30 PM',
+          expected: `Outside ${lunchLabel}`,
           actual: `${String(e.day || '').slice(0, 3)} ${e.period}`,
           courseCode: code,
           section: secLabel,

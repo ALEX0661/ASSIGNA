@@ -1,8 +1,19 @@
 import { useState, useEffect } from 'react'
 import { useTour } from '../../hooks/useTour.jsx'
+import { useSchedulingPolicy } from '../../hooks/useSchedulingPolicy'
+import { coordGetSettings } from '../../services/api'
+import { fmtHourFull, fmtWindowFull, fmtWindowCompact } from '../../utils/workloadRules'
+import ReadinessInfoBadge from '../../components/common/ReadinessInfoBadge'
 
 export default function CoordSettingsPage() {
   const { TourElement, startTour } = useTour('coordSettings', [
+    {
+      target: '#tour-stg-dept-rules',
+      title: 'Department Scheduling Rules',
+      content: 'View the active operating days, school hours, lunch break, unit-to-hour ratios, and faculty workload caps configured by your Dean. These rules apply to your program schedule, Load Plan, and readiness checks.',
+      placement: 'bottom',
+      disableBeacon: true,
+    },
     {
       target: '#tour-stg-theme',
       title: 'Color Theme & Dark Mode',
@@ -13,6 +24,12 @@ export default function CoordSettingsPage() {
 
   const [activeTheme, setActiveTheme] = useState('default')
   const [isDarkMode, setIsDarkMode] = useState(false)
+  const { workload, lunch, policy } = useSchedulingPolicy()
+  const [deptSettings, setDeptSettings] = useState(null)
+
+  useEffect(() => {
+    coordGetSettings().then(d => setDeptSettings(d || null)).catch(() => null)
+  }, [])
 
   const availableThemes = [
     { id: 'default',    name: 'Meadow Green', color: '#15803D' },
@@ -62,18 +79,94 @@ export default function CoordSettingsPage() {
     <div className="page">
       {TourElement}
       <div style={{ padding: 'clamp(14px, 3vw, 22px) clamp(12px, 3vw, 28px) 40px', fontFamily: "'Inter',sans-serif", display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
-        <div>
-          <h1 style={{ fontSize: 24, fontWeight: 800, color: 'var(--ink)', letterSpacing: '-0.5px', fontFamily: "'Sora',sans-serif", margin: '0 0 6px' }}>
-            Settings
-          </h1>
-          <p style={{ fontSize: 13, color: 'var(--muted)', margin: 0, fontWeight: 500 }}>
-            Personalize your workspace experience
-          </p>
-        </div>
-      </div>
-
       <div style={{ maxWidth: 800, display: 'flex', flexDirection: 'column', gap: 20 }}>
+        <div id="tour-stg-dept-rules" className="stg-card" style={{ background: 'var(--surface)', borderRadius: 16, border: '1px solid var(--border)', padding: 'clamp(16px, 3vw, 24px)', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ fontSize: 16, fontWeight: 800, color: 'var(--ink)' }}>Department Scheduling Rules</div>
+                <ReadinessInfoBadge
+                  label="About department scheduling rules"
+                  title="Department Scheduling Rules"
+                  note="Need a rule adjusted? Contact your Dean to update it in Dean Settings."
+                >
+                  College-wide limits set by your Dean. They apply automatically to every Program Chair&apos;s queue solve, Load Plan, Manual Placement, and readiness checks.
+                </ReadinessInfoBadge>
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 2 }}>Active institutional limits applied to your program schedule, Load Plan, and readiness checks.</div>
+            </div>
+            <span style={{ fontSize: 11, fontWeight: 700, padding: '4px 10px', borderRadius: 999, background: 'var(--hover)', border: '1px solid var(--border)', color: 'var(--muted)' }}>
+              Managed by Dean
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+            {[
+              {
+                label: 'Operating days',
+                val: (deptSettings?.days || []).length ? deptSettings.days.map(d => d.slice(0, 3)).join(', ') : '—',
+                infoTitle: 'Operating days',
+                infoBody: 'Days of the week classes can be placed by the solver and Manual Placement. Switched-off days are never used.',
+              },
+              {
+                label: 'School hours',
+                val: deptSettings?.time ? `${fmtHourFull(deptSettings.time.start_time)} – ${fmtHourFull(deptSettings.time.end_time)}` : '—',
+                infoTitle: 'School hours',
+                infoBody: 'Daily opening and closing hours, divided into 30-minute slots. All generated classes and fixed start times must fit within this range.',
+              },
+              {
+                label: 'Lunch break',
+                val: `${fmtWindowFull(lunch.start, lunch.end)} (${lunch.duration}h)`,
+                infoTitle: 'Lunch break',
+                infoBody: 'Midday break avoided by the solver (hard-blocked for course groups with “Never overlap lunch” enabled), shaded in Manual Placement, and deducted from room capacity estimates.',
+              },
+              {
+                label: 'Unit-to-hour ratios',
+                val: `${policy?.lectureHoursPerUnit ?? 1}h lec · ${policy?.labHoursPerUnit ?? 3}h lab`,
+                infoTitle: 'Unit-to-hour ratios',
+                infoBody: `How course units convert into weekly contact hours for the solver, Load Plan, and room demand.`,
+                infoNote: `Example: a 2 lec + 1 lab course schedules as ${Number(((2 * Number(policy?.lectureHoursPerUnit ?? 1)) + Number(policy?.labHoursPerUnit ?? 3)).toFixed(1))}h/week.`,
+              },
+              {
+                label: 'Full-time prep tiers',
+                val: `${workload.fullTimeTier1Cap}u (1–2) · ${workload.fullTimeTier2Cap}u (3–4) · ${workload.fullTimeTier3Cap}u (5+)`,
+                infoTitle: 'Full-time prep tiers',
+                infoBody: 'Regular teaching unit cap for full-time faculty based on distinct course titles (“preps”) taught — fewer preps allow a higher regular cap.',
+                infoNote: 'Administrative deloading is subtracted from the regular cap.',
+              },
+              {
+                label: 'Part-time ceiling',
+                val: `${workload.partTimeCap}u + ${workload.partTimeBuffer}u buffer (${workload.partTimeHardMax}u max)`,
+                infoTitle: 'Part-time ceiling',
+                infoBody: 'Regular cap plus buffer forming a strict hard maximum (including deloading). Part-time instructors cannot exceed this ceiling across all approved programs.',
+              },
+              {
+                label: 'Standard working window',
+                val: `${fmtWindowCompact(workload.regularStart, workload.regularEnd)}`,
+                infoTitle: 'Standard working window',
+                infoBody: 'Regular working hours used to classify full-time excess teaching load as inside vs outside standard hours.',
+                infoNote: `Classes ending by ${fmtHourFull(workload.regularStart)} or starting at/after ${fmtHourFull(workload.regularEnd)} count as outside.`,
+              },
+              {
+                label: 'Inside excess allowance',
+                val: `${workload.fullTimeInsideExcess}u max inside window`,
+                infoTitle: 'Inside excess allowance',
+                infoBody: `Maximum excess units above a full-time instructor’s regular cap that may sit inside ${fmtWindowCompact(workload.regularStart, workload.regularEnd)}.`,
+                infoNote: 'Any excess beyond this must be placed outside the standard window.',
+              },
+            ].map(({ label, val, infoTitle, infoBody, infoNote }) => (
+              <div key={label} style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg)', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>{label}</div>
+                  <ReadinessInfoBadge label={`About ${label}`} title={infoTitle} note={infoNote}>
+                    {infoBody}
+                  </ReadinessInfoBadge>
+                </div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink)', marginTop: 6 }}>{val}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
         <div className="stg-card" style={{ background: 'var(--surface)', borderRadius: 16, border: '1px solid var(--border)', padding: 'clamp(16px, 3vw, 24px)', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
           <div id="tour-stg-theme" className="stg-card-head" style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 20, flexWrap: 'wrap' }}>
             <div className="stg-icon-box" style={{ width: 44, height: 44, borderRadius: 12, background: 'var(--meadow-soft)', border: '1px solid var(--meadow-border)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>

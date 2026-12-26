@@ -1116,8 +1116,8 @@ export default function CourseAssignView({
                 items={[
                   { label: 'Specialization & Priority', text: 'Listed specialists for this course rank first, weighted by their ★1–★5 rating and Priority flag.' },
                   { label: 'Same-course bonus', text: 'Instructors already teaching another section of this course rank higher so they avoid adding a new course prep.' },
-                  { label: 'Prep-tier & load room', text: 'Staying within the target course count and regular unit cap (24u / 21u / 18u minus deload) ranks higher; triggering a cap drop or outside 8–5 hours lowers rank.' },
-                  { label: 'Hard limits', text: 'Part-time faculty exceeding 18u or full-time faculty exceeding weekly outside 8–5 capacity are placed in Not available.' },
+                  { label: 'Prep-tier & load room', text: 'Staying within the target course count and regular unit cap (minus deload) ranks higher; triggering a cap drop or outside-window hours lowers rank.' },
+                  { label: 'Hard limits', text: 'Part-time faculty exceeding their cap + buffer or full-time faculty exceeding weekly outside-window capacity are placed in Not available.' },
                 ]}
                 note="Each row shows the exact reasons and the before → after unit load for the selected section."
               />

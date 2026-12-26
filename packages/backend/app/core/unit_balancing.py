@@ -15,15 +15,33 @@ FULLTIME_TIERS: list[tuple[int, float]] = [
 
 PARTTIME_CAP: float = 15.0
 PARTTIME_BUFFER: float = 3.0          # part-time hard ceiling = 15 + 3 = 18
+FULLTIME_INSIDE_EXCESS_ALLOWANCE: float = 6.0
 
 # Full-time has NO maximum on excess (units above the regular cap). Excess is
 # only allowed outside the regular window, and the assigner keeps it as low as
-# possible by scoring. Part-time is a strict 15 + 3 and ignores the window rule.
+# possible by scoring. Part-time is a strict cap + buffer and ignores the window rule.
 
 # Regular working window. A session counts as "outside" only if it is fully
 # before REGULAR_START or starts at/after REGULAR_END.
 REGULAR_START: float = 8.0
 REGULAR_END: float = 17.0
+
+
+def get_workload_config(
+    policy: dict | None = None,
+    department: str | None = None,
+) -> dict[str, float]:
+    """Return normalized workload caps & working window from policy or department settings."""
+    from app.core.scheduling_policy import DEFAULT_WORKLOAD, get_policy, policy_workload_rules
+
+    if isinstance(policy, dict):
+        return policy_workload_rules(policy)
+    if department:
+        try:
+            return policy_workload_rules(get_policy(department=department))
+        except Exception:
+            pass
+    return dict(DEFAULT_WORKLOAD)
 
 
 # ── Prep helpers ──────────────────────────────────────────────────────────────
@@ -87,41 +105,57 @@ def compute_effective_max_units(
     distinct_course_count: int,
     *,
     parttime_override: bool = False,
+    workload: dict | None = None,
+    department: str | None = None,
 ) -> float:
     """Regular cap (before excess). distinct_course_count = prep count."""
+    wl = workload if isinstance(workload, dict) else get_workload_config(department=department)
     if is_part_time_status(status):
-        return PARTTIME_CAP
+        return float(wl["partTimeCap"])
 
-    for min_courses, cap in FULLTIME_TIERS:
-        if distinct_course_count >= min_courses:
-            return cap
+    if distinct_course_count >= 5:
+        return float(wl["fullTimeTier3Cap"])
+    if distinct_course_count >= 3:
+        return float(wl["fullTimeTier2Cap"])
+    return float(wl["fullTimeTier1Cap"])
 
-    return FULLTIME_TIERS[-1][1]
 
-
-def compute_load_limits(status: str, prep_count: int, deload: float = 0.0) -> dict:
+def compute_load_limits(
+    status: str,
+    prep_count: int,
+    deload: float = 0.0,
+    *,
+    workload: dict | None = None,
+    department: str | None = None,
+) -> dict:
     """
     All the numbers the assigner needs for one faculty.
 
-      regular_cap          cap from prep tier (24 / 21 / 18) or 15 part-time
-      max_total            part-time: strict 18. Full-time: math.inf (no maximum)
+      regular_cap          cap from prep tier (default 24 / 21 / 18) or part-time cap (15)
+      max_total            part-time: strict cap + buffer. Full-time: math.inf (no maximum)
       teach_regular        teaching units allowed INSIDE the regular window
                            = regular_cap - deload
       teach_max            absolute teaching units allowed = max_total - deload
-      excess_outside_only  True for full-time: every unit above the regular
-                           cap must be placed outside the regular window.
+      excess_outside_only  True for full-time: excess units beyond inside allowance
+                           must be placed outside the regular window.
                            Part-time is not affected by the window rule.
     """
+    wl          = workload if isinstance(workload, dict) else get_workload_config(department=department)
     part_time   = is_part_time_status(status)
-    regular_cap = compute_effective_max_units(status, prep_count)
-    max_total   = (PARTTIME_CAP + PARTTIME_BUFFER) if part_time else math.inf
+    pt_buffer   = float(wl["partTimeBuffer"])
+    regular_cap = compute_effective_max_units(status, prep_count, workload=wl)
+    max_total   = (float(wl["partTimeCap"]) + pt_buffer) if part_time else math.inf
 
     return {
-        "regular_cap":         regular_cap,
-        "max_total":           max_total,
-        "teach_regular":       max(0.0, regular_cap - deload),
-        "teach_max":           max(0.0, max_total - deload),
-        "excess_outside_only": not part_time,
+        "regular_cap":             regular_cap,
+        "max_total":               max_total,
+        "teach_regular":           max(0.0, regular_cap - deload),
+        "teach_max":               max(0.0, max_total - deload),
+        "excess_outside_only":     not part_time,
+        "inside_excess_allowance": 0.0 if part_time else float(wl["fullTimeInsideExcess"]),
+        "regular_start":           float(wl["regularStart"]),
+        "regular_end":             float(wl["regularEnd"]),
+        "parttime_buffer":         pt_buffer,
     }
 
 
@@ -182,8 +216,13 @@ def build_faculty_load_map(
 def evaluate_workload(
     faculty_list: list[dict],
     schedule_dict: dict[str, Any],
+    *,
+    department: str | None = None,
+    workload: dict | None = None,
 ) -> list[dict]:
-    load_map = build_faculty_load_map(schedule_dict)
+    dept = department or "CCS"
+    wl = workload if isinstance(workload, dict) else get_workload_config(department=dept)
+    load_map = build_faculty_load_map(schedule_dict, title_map=build_title_map(department=dept))
 
     rows: list[dict] = []
     for f in faculty_list:
@@ -195,7 +234,7 @@ def evaluate_workload(
         preps      = load["course_count"]
         deload     = deload_total(f)
 
-        limits     = compute_load_limits(status, preps, deload)
+        limits     = compute_load_limits(status, preps, deload, workload=wl)
         total      = teaching + deload
         excess     = max(0.0, total - limits["regular_cap"])
         overloaded = total > limits["max_total"]
@@ -215,7 +254,7 @@ def evaluate_workload(
             "has_excess":        excess > 0,
             "overloaded":        overloaded,
             "parttime_exceeded": is_part_time_status(status) and overloaded,
-            "tier_label":        _tier_label(status, preps),
+            "tier_label":        _tier_label(status, preps, workload=wl),
         })
 
     rows.sort(key=lambda r: (-int(r["overloaded"]), -r["total_load"]))
@@ -224,13 +263,14 @@ def evaluate_workload(
 
 # ── Internal ──────────────────────────────────────────────────────────────────
 
-def _tier_label(status: str, prep_count: int) -> str:
+def _tier_label(status: str, prep_count: int, workload: dict | None = None) -> str:
+    wl = workload if isinstance(workload, dict) else get_workload_config()
     if is_part_time_status(status):
-        return "Part-Time (max 15 units + 3 buffer)"
+        return f"Part-Time (max {float(wl['partTimeCap']):g} units + {float(wl['partTimeBuffer']):g} buffer)"
     if prep_count >= 5:
-        return "Full-Time · 5+ preps (regular 18 units)"
+        return f"Full-Time · 5+ preps (regular {float(wl['fullTimeTier3Cap']):g} units)"
     if prep_count >= 3:
-        return "Full-Time · 3–4 preps (regular 21 units)"
+        return f"Full-Time · 3–4 preps (regular {float(wl['fullTimeTier2Cap']):g} units)"
     if prep_count >= 1:
-        return "Full-Time · 1–2 preps (regular 24 units)"
-    return "Full-Time · no assignments yet (regular 24 units)"
+        return f"Full-Time · 1–2 preps (regular {float(wl['fullTimeTier1Cap']):g} units)"
+    return f"Full-Time · no assignments yet (regular {float(wl['fullTimeTier1Cap']):g} units)"

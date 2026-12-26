@@ -48,10 +48,8 @@ from ortools.sat.python import cp_model
 
 from app.core.departments import is_minor_course
 from app.core.unit_balancing import (
-    FULLTIME_TIERS,
-    PARTTIME_BUFFER,
-    PARTTIME_CAP,
     deload_total,
+    get_workload_config,
     is_part_time_status,
 )
 
@@ -160,15 +158,26 @@ def optimize_assignment(
     if not facs or not G:
         return CpsatReport(status="SKIPPED", notes=["no faculty or no groups"])
     if workers is None:
-        workers = max(1, min(os.cpu_count() or 2, 4))      # same cap as the main scheduler
+        env_workers = os.getenv("ORTOOLS_WORKERS", "").strip()
+        if env_workers.isdigit() and int(env_workers) >= 1:
+            workers = min(int(env_workers), 4)
+        else:
+            workers = max(1, min(os.cpu_count() or 2, 4))      # same cap as the main scheduler
 
-    allowance = fa.FULLTIME_INSIDE_EXCESS_ALLOWANCE
+    wl = getattr(A, "_workload", None) or get_workload_config(department=A.department)
+    allowance = float(wl["fullTimeInsideExcess"])
+    pt_cap = float(wl["partTimeCap"])
+    pt_buf = float(wl["partTimeBuffer"])
     allow_q = _q(allowance)
     pre_fac = A._pre_booked_faculty or {}
     pre_load = A._pre_booked_load or {}
     fidx = {f["name"]: i for i, f in enumerate(facs)}
     part_flags = [is_part_time_status(f.get("status")) for f in facs]
-    tiers = sorted(FULLTIME_TIERS)                          # ascending: [(1,24),(3,21),(5,18)]
+    tiers = [
+        (1, float(wl["fullTimeTier1Cap"])),
+        (3, float(wl["fullTimeTier2Cap"])),
+        (5, float(wl["fullTimeTier3Cap"])),
+    ]
 
     # ── Per group data ────────────────────────────────────────────────────────
     info: list[dict] = []
@@ -308,11 +317,11 @@ def optimize_assignment(
         npreps_h = len(pre_preps) + len(new_titles_h)
 
         if part:
-            tr = max(0, _q(PARTTIME_CAP) - deload)
+            tr = max(0, _q(pt_cap) - deload)
             tr_h = tr
             fixed_units = sum(info[gi]["units"] for gi in mine if fixed_fi_map.get(gi) == fi)
-            # hard 15 + 3 (if carried/fixed load already broke it, just allow no more)
-            hard_total = max(_q(PARTTIME_CAP + PARTTIME_BUFFER), base_units + fixed_units + deload)
+            # hard cap + buffer (if carried/fixed load already broke it, just allow no more)
+            hard_total = max(_q(pt_cap + pt_buf), base_units + fixed_units + deload)
             m.Add(teach + deload <= hard_total)
             if teach_h + deload > hard_total:
                 hint_feasible = False

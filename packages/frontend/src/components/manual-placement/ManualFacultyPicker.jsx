@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  FULLTIME_ALLOWANCE,
-  PARTTIME_HARD_MAX,
   regularCapFor,
 } from '../../pages/admin/parts/loadPlan/loadPlanLogic'
+import { getWorkloadRules, fmtWindowCompact } from '../../utils/workloadRules'
 import { fmtHour12, parsePeriodHours } from './manualPlacementHelpers'
 
 const DAY_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
@@ -536,9 +535,11 @@ export default function ManualFacultyPicker({
 
   const activeSlots = useMemo(() => extractActiveSlots(activeCandidate), [activeCandidate])
   const slotSummary = useMemo(() => formatActiveSlotSummary(activeSlots), [activeSlots])
+  const wl = useMemo(() => getWorkloadRules(rd?.policy), [rd?.policy])
+  const winCompact = fmtWindowCompact(wl.regularStart, wl.regularEnd)
   const isSlotOutsideRegular = useMemo(
-    () => activeSlots.length > 0 && activeSlots.every(s => s.end <= 8.0 + 1e-6 || s.start >= 17.0 - 1e-6),
-    [activeSlots],
+    () => activeSlots.length > 0 && activeSlots.every(s => s.end <= wl.regularStart + 1e-6 || s.start >= wl.regularEnd - 1e-6),
+    [activeSlots, wl.regularStart, wl.regularEnd],
   )
 
   const knownEvents = useMemo(
@@ -586,13 +587,13 @@ export default function ManualFacultyPicker({
       const beforePreps = beforePrepsSet.size
       const alreadyTeachesTitle = beforePrepsSet.has(titleKey) || (coursesMap.get(name)?.has(codeKey) || false)
       const afterPreps = alreadyTeachesTitle ? Math.max(1, beforePreps) : beforePreps + 1
-      const beforeCap = regularCapFor(partTime, beforePreps)
-      const afterCap = regularCapFor(partTime, afterPreps)
+      const beforeCap = regularCapFor(partTime, beforePreps, wl)
+      const afterCap = regularCapFor(partTime, afterPreps, wl)
       const afterRegularRoom = Math.max(0, Math.round((afterCap - deload) * 10) / 10)
       const afterExcess = Math.max(0, Math.round((afterUnits - afterRegularRoom) * 10) / 10)
-      const afterOutside = partTime ? 0 : Math.max(0, Math.round((afterExcess - FULLTIME_ALLOWANCE) * 10) / 10)
+      const afterOutside = partTime ? 0 : Math.max(0, Math.round((afterExcess - wl.fullTimeInsideExcess) * 10) / 10)
       const afterTotalWithDeload = Math.round((afterUnits + deload) * 10) / 10
-      const ptExceeded = partTime && afterTotalWithDeload > PARTTIME_HARD_MAX + 1e-6
+      const ptExceeded = partTime && afterTotalWithDeload > wl.partTimeHardMax + 1e-6
       const isLoadPlan = Boolean(loadPlanFaculty && loadPlanFaculty === name)
 
       let score = 0
@@ -611,7 +612,7 @@ export default function ManualFacultyPicker({
 
       const notes = []
       if (overlap) notes.push({ tone: 'bad', text: `Busy: ${overlap.courseCode} (${overlap.dayShort} ${overlap.period})` })
-      if (ptExceeded) notes.push({ tone: 'bad', text: `Exceeds PT ${PARTTIME_HARD_MAX}u limit (${afterTotalWithDeload}u)` })
+      if (ptExceeded) notes.push({ tone: 'bad', text: `Exceeds PT ${wl.partTimeHardMax}u limit (${afterTotalWithDeload}u)` })
       if (!overlap && prefCheck.outsidePref) notes.push({ tone: 'warn', text: prefCheck.reason })
       if (!overlap && !ptExceeded) {
         if (isLoadPlan) notes.push({ tone: 'good', text: 'Saved Load Plan' })
@@ -621,8 +622,8 @@ export default function ManualFacultyPicker({
           notes.push({
             tone: isSlotOutsideRegular ? 'warn' : 'bad',
             text: isSlotOutsideRegular
-              ? `Outside 8–5 slot (${afterOutside}u excess)`
-              : `Needs ${afterOutside}u outside 8–5`,
+              ? `Outside ${winCompact} slot (${afterOutside}u excess)`
+              : `Needs ${afterOutside}u outside ${winCompact}`,
           })
         } else if (afterExcess > 0) {
           notes.push({ tone: 'warn', text: `+${afterExcess}u inside allowance` })

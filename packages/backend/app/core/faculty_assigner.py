@@ -65,6 +65,7 @@ from app.core.unit_balancing import (
     compute_effective_max_units,
     compute_load_limits,
     deload_total,
+    get_workload_config,
     prep_key,
     REGULAR_START,
     REGULAR_END,
@@ -119,10 +120,12 @@ SLOT_INCREMENT  = 0.5
 class FacultyAssigner:
     # ── Initialisation ────────────────────────────────────────────────────────
 
-    def __init__(self, department: str = DEFAULT_DEPARTMENT) -> None:
+    def __init__(self, department: str = DEFAULT_DEPARTMENT, policy: dict | None = None) -> None:
         # Only faculty of this department are ever auto-assigned. Faculty from
         # other departments (added by the Dean) are manual-assign only.
         self.department = norm_dept(department)
+        self._policy_override = policy
+        self._workload = get_workload_config(policy=policy, department=self.department)
         self.faculty_list: list[dict] = []
         self.tba_report: list[dict] = []
         self._pre_booked_load: dict[str, dict] = {}   # load already carried by approved schedules
@@ -483,12 +486,17 @@ class FacultyAssigner:
                 return True
         return False
 
+    def _refresh_workload_rules(self) -> dict[str, float]:
+        self._workload = get_workload_config(policy=self._policy_override, department=self.department)
+        return self._workload
+
     def _current_max(self, faculty: dict) -> float:
         """Regular cap from the faculty's CURRENT prep count."""
         name = faculty["name"]
         return compute_effective_max_units(
             faculty.get("status", "full-time"),
             len(self._faculty_preps[name]),
+            workload=self._workload,
         )
 
     # ── Load rules (preps, deloading, excess outside the regular window) ──────
@@ -500,11 +508,13 @@ class FacultyAssigner:
     def _split_units(self, events: list[dict]) -> tuple[float, float]:
         """
         (inside_units, outside_units) over UNIQUE slots.
-        A session is 'outside' only if it ends by REGULAR_START or starts at
-        or after REGULAR_END. Sessions touching the window count as inside.
+        A session is 'outside' only if it ends by regularStart or starts at
+        or after regularEnd. Sessions touching the window count as inside.
         Unknown times count as inside (strict).
         """
         eps = 1e-6
+        reg_start = float(self._workload["regularStart"])
+        reg_end = float(self._workload["regularEnd"])
         seen: set[tuple] = set()
         inside = outside = 0.0
         for ev in events:
@@ -518,7 +528,7 @@ class FacultyAssigner:
                 continue
             start = self._start_hour + (s % self._slots_per_day) * self._slot_inc
             end   = start + d * self._slot_inc
-            if end <= REGULAR_START + eps or start >= REGULAR_END - eps:
+            if end <= reg_start + eps or start >= reg_end - eps:
                 outside += units
             else:
                 inside += units
@@ -529,7 +539,10 @@ class FacultyAssigner:
         name  = faculty["name"]
         preps = set(self._faculty_preps[name]) | {self._prep_key(course_code)}
         limits = compute_load_limits(
-            faculty.get("status", "full-time"), len(preps), deload_total(faculty)
+            faculty.get("status", "full-time"),
+            len(preps),
+            deload_total(faculty),
+            workload=self._workload,
         )
         add_in, add_out = self._split_units(events)
         inside = self._inside_units.get(name, 0.0) + add_in
@@ -540,11 +553,11 @@ class FacultyAssigner:
         """
         HARD load rule.
           1. teaching + deloading never exceeds the absolute max
-             (full-time: regular cap + max excess, part-time: 15 + 3).
+             (full-time: no max, part-time: cap + buffer).
           2. Full-time: units INSIDE the regular window never exceed the
-             regular cap minus deloading PLUS the inside allowance
-             (FULLTIME_INSIDE_EXCESS_ALLOWANCE), so every excess unit beyond
-             the allowance is forced into sessions outside the window.
+             regular cap minus deloading PLUS the inside allowance,
+             so every excess unit beyond the allowance is forced into sessions
+             outside the window.
              This looks at the faculty's whole set of classes, so an early
              outside-window class never blocks a later inside one.
         The cap is evaluated with the projected prep count, so a course that
@@ -555,7 +568,7 @@ class FacultyAssigner:
         if total > limits["teach_max"] + eps:
             return False
         if limits["excess_outside_only"] and inside > (
-            limits["teach_regular"] + FULLTIME_INSIDE_EXCESS_ALLOWANCE + eps
+            limits["teach_regular"] + float(self._workload["fullTimeInsideExcess"]) + eps
         ):
             return False
         return True
@@ -1076,9 +1089,10 @@ class FacultyAssigner:
                 if any(self._overlaps(self._faculty_slots[f["name"]], s, s + d) for (s, d) in slots):
                     continue
                 limits, inside, _total = self._load_state(f, code, g)
+                allow_in = float(self._workload["fullTimeInsideExcess"])
                 over_inside = max(
                     0.0,
-                    inside - (limits["teach_regular"] + FULLTIME_INSIDE_EXCESS_ALLOWANCE),
+                    inside - (limits["teach_regular"] + allow_in),
                 )
                 key = (over_inside, -self._score(f, code, g))
                 if best is None or key < best[0]:
@@ -1087,10 +1101,13 @@ class FacultyAssigner:
                 remaining.append(g)
                 continue
             self._apply_assignment(best[1], code, g)
+            allow_in = float(self._workload["fullTimeInsideExcess"])
+            reg_s = float(self._workload["regularStart"])
+            reg_e = float(self._workload["regularEnd"])
             for ev in g:
                 ev["loadWarning"] = (
-                    f"Full-time excess placed inside 8 to 5 (+{best[2]:g} units beyond the "
-                    f"{FULLTIME_INSIDE_EXCESS_ALLOWANCE:g}-unit allowance); "
+                    f"Full-time excess placed inside {reg_s:g} to {reg_e:g} (+{best[2]:g} units beyond the "
+                    f"{allow_in:g}-unit allowance); "
                     "no outside slot or other faculty available"
                 )
             logger.warning(
@@ -1112,6 +1129,7 @@ class FacultyAssigner:
             faculty.get("status", "full-time"),
             len(self._faculty_preps[name]),
             deload_total(faculty),
+            workload=self._workload,
         )
         excess = max(0.0, self._assigned_units.get(name, 0.0) - limits["teach_regular"])
         inside_over = 0.0
@@ -1215,7 +1233,7 @@ class FacultyAssigner:
             if f is None:
                 continue
             _, inside_over = self._load_penalty(f)
-            if inside_over <= FULLTIME_INSIDE_EXCESS_ALLOWANCE + 1e-6:
+            if inside_over <= float(self._workload["fullTimeInsideExcess"]) + 1e-6:
                 for ev in g:
                     ev.pop("loadWarning", None)
 
@@ -1280,7 +1298,9 @@ class FacultyAssigner:
         for name, f in by_name.items():
             if not self._is_part_time(f):
                 continue
-            limit = compute_load_limits(f.get("status", "part-time"), 0, deload_total(f))["teach_max"]
+            limit = compute_load_limits(
+                f.get("status", "part-time"), 0, deload_total(f), workload=self._workload
+            )["teach_max"]
             mine = sorted(
                 (g for g in groups if g[0].get("faculty") == name),
                 key=lambda g: (
@@ -1339,6 +1359,7 @@ class FacultyAssigner:
         The same list, mutated in-place, with 'faculty', 'facultyAutoAssigned',
         and 'assignmentScore' fields added to every event.
         """
+        self._refresh_workload_rules()
         if not self.faculty_list:
             logger.warning("FacultyAssigner.assign() called before load_faculty(); loading now.")
             self.load_faculty()
@@ -1650,7 +1671,7 @@ class FacultyAssigner:
             used    = self._assigned_units.get(name, 0.0)
             preps   = len(self._faculty_preps.get(name, {}))
             deload  = deload_total(f)
-            limits  = compute_load_limits(status, preps, deload)
+            limits  = compute_load_limits(status, preps, deload, workload=self._workload)
             total   = used + deload
             excess  = max(0.0, total - limits["regular_cap"])
             inside_over = (
@@ -1671,7 +1692,7 @@ class FacultyAssigner:
                 "excess_units":   round(excess, 2),
                 "inside_excess_units": round(inside_over, 2),
                 "overloaded":     total > limits["max_total"]
-                                  or inside_over > FULLTIME_INSIDE_EXCESS_ALLOWANCE + 1e-6,
+                                  or inside_over > float(self._workload["fullTimeInsideExcess"]) + 1e-6,
             })
         rows.sort(key=lambda r: (-r["assigned_units"], r["name"]))
         return rows

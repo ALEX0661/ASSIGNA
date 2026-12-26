@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import logging
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,12 +38,19 @@ from app.routers import (
 
 app = FastAPI(title="ASSIGNA API", version="1.0.0")
 
-ALLOWED_ORIGINS = [
+_DEFAULT_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:4173",
     "https://gcassigna.web.app",
+    "https://gcassigna.firebaseapp.com",
     "https://assigna.up.railway.app",
 ]
+_EXTRA_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.getenv("CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
+ALLOWED_ORIGINS = list(dict.fromkeys(_DEFAULT_ORIGINS + _EXTRA_ORIGINS))
 
 app.add_middleware(SecurityAndRateLimitMiddleware)
 app.add_middleware(

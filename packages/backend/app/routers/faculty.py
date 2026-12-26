@@ -336,7 +336,7 @@ def add_faculty(data: dict, user=Depends(any_authenticated)):
         uid = db.collection("faculty").document().id
 
     status      = data.get("status", "full-time")
-    initial_max = compute_effective_max_units(status, 0)
+    initial_max = compute_effective_max_units(status, 0, department=dept)
 
     faculty_data = {k: v for k, v in data.items() if k != "initial_password"}
     faculty_data["max_units"] = initial_max
@@ -415,7 +415,7 @@ def update_faculty(faculty_id: str, data: FacultyUpdate, user=Depends(any_authen
         new_status = update_data["status"]
         load_map     = build_faculty_load_map(get_schedule_dict(dept))
         course_count = load_map.get(existing.get("name", ""), {}).get("course_count", 0)
-        update_data["max_units"] = compute_effective_max_units(new_status, course_count)
+        update_data["max_units"] = compute_effective_max_units(new_status, course_count, department=dept)
 
     doc_ref.update(update_data)
     audit_faculty_changes(user, dept, faculty_id, existing_doc_data, update_data)
@@ -561,7 +561,7 @@ def _recalculate_units(faculty_name: str, faculty_id: str, department: str = DEF
     except Exception:
         status = "full-time"
 
-    effective_max = compute_effective_max_units(status, course_count)
+    effective_max = compute_effective_max_units(status, course_count, department=department)
 
     try:
         db.collection("faculty").document(faculty_id).update({
@@ -804,7 +804,7 @@ def commit_faculty_upload(data: dict, user=Depends(any_authenticated)):
 
         if is_new:
             update_data["units"] = 0.0
-            update_data["initial_max_units"] = compute_effective_max_units(status, 0)
+            update_data["initial_max_units"] = compute_effective_max_units(status, 0, department=dept)
             update_data["max_units_override"] = 0.0
 
         # Merge basic info fields only if they are provided in the import

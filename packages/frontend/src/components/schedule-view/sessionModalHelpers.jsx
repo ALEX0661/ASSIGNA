@@ -1,6 +1,7 @@
 import { parsePeriodRange } from './svHelpers'
 import { ModalOverlay, ModalHeader, ConflictTable, TV } from './svPrimitives'
-import { getEffectiveMaxUnits, sumDeload, FULLTIME_INSIDE_EXCESS_ALLOWANCE, PARTTIME_BUFFER } from '../faculty-detail/fdShared'
+import { getEffectiveMaxUnits, sumDeload } from '../faculty-detail/fdShared'
+import { getWorkloadRules, fmtWindowCompact } from '../../utils/workloadRules'
 import { DEFAULT_MINOR_PREFIXES, normalizeMinorPrefixes } from '../../utils/departments'
 
 /* ── Inject styles once (or update on HMR) ─────────────────────────────────── */
@@ -430,11 +431,13 @@ export const SM_WARN_BORDER  = 'rgba(234, 88, 12, 0.4)'
    A class is "outside" only if it ends by 8 AM or starts at/after 5 PM;
    touching the window counts as inside (same as the auto-assigner).
    Preps = unique course TITLES (CS101 + ITE101 'Programming 1' = 1 prep). ───── */
-const SM_REGULAR_START = 8 * 60
-const SM_REGULAR_END   = 17 * 60
 const smRound = n => Math.round(n * 100) / 100
 const smPrep  = ev => String(ev.title || ev.courseCode || '').trim().toLowerCase().replace(/\s+/g, ' ')
-const smIsOutside = (start, end) => start != null && end != null && (end <= SM_REGULAR_START || start >= SM_REGULAR_END)
+const smIsOutside = (start, end) => {
+  if (start == null || end == null) return false
+  const wl = getWorkloadRules()
+  return end <= wl.regularStart * 60 || start >= wl.regularEnd * 60
+}
 
 // Units (merge-aware), inside/outside split and preps for a set of events.
 // rangeFor lets the caller override a session's time (e.g. the proposed slot).
@@ -462,6 +465,7 @@ export function smLoadEntries(events, rangeFor = ev => parsePeriodRange(ev.perio
 
 // Projected load for one faculty member: existing entries + the sessions being added.
 export function smProjectLoad(facObj, ex, add) {
+  const wl           = getWorkloadRules()
   const partTime     = facObj.status === 'part-time'
   const preps        = new Set([...ex.preps, ...add.preps])
   const deload       = sumDeload(facObj.deloading)
@@ -473,12 +477,12 @@ export function smProjectLoad(facObj, ex, add) {
   const excess       = smRound(Math.max(0, total - teachRegular))
   let insideExcess = 0, outsideExcess = excess, over = 0, wouldExceed = false
   if (partTime) {
-    over        = smRound(Math.max(0, total - (teachRegular + PARTTIME_BUFFER)))
+    over        = smRound(Math.max(0, total - (teachRegular + wl.partTimeBuffer)))
     wouldExceed = over > 0
   } else {
     insideExcess  = smRound(Math.min(excess, Math.max(0, inside - teachRegular)))
     outsideExcess = smRound(excess - insideExcess)
-    over          = smRound(Math.max(0, insideExcess - FULLTIME_INSIDE_EXCESS_ALLOWANCE))
+    over          = smRound(Math.max(0, insideExcess - wl.fullTimeInsideExcess))
     wouldExceed   = over > 0
   }
   return {
@@ -495,13 +499,15 @@ export function smProjectLoad(facObj, ex, add) {
 
 export function smLoadMessages(info) {
   if (!info) return []
+  const wl = getWorkloadRules()
+  const winLabel = fmtWindowCompact(wl.regularStart, wl.regularEnd)
   const out = []
   if (info.partTime) {
-    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the part-time maximum (${info.maxUnits + PARTTIME_BUFFER} units incl. deloading)` })
-    else if (info.hasExcess) out.push({ level:'warn', text:`Uses ${info.excess} of the ${PARTTIME_BUFFER}-unit part-time buffer` })
+    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the part-time maximum (${info.maxUnits + wl.partTimeBuffer} units incl. deloading)` })
+    else if (info.hasExcess) out.push({ level:'warn', text:`Uses ${info.excess} of the ${wl.partTimeBuffer}-unit part-time buffer` })
   } else if (info.hasExcess) {
-    out.push({ level:'warn', text:`Excess +${info.excess}: ${info.outsideExcess} outside 8 AM–5 PM · ${info.insideExcess} inside (max ${FULLTIME_INSIDE_EXCESS_ALLOWANCE})` })
-    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the ${FULLTIME_INSIDE_EXCESS_ALLOWANCE}-unit inside-8–5 allowance — extra excess must be outside 8 AM–5 PM` })
+    out.push({ level:'warn', text:`Excess +${info.excess}: ${info.outsideExcess} outside ${winLabel} · ${info.insideExcess} inside (max ${wl.fullTimeInsideExcess})` })
+    if (info.wouldExceed) out.push({ level:'danger', text:`${info.over} unit${info.over === 1 ? '' : 's'} over the ${wl.fullTimeInsideExcess}-unit inside-window allowance — extra excess must be outside ${winLabel}` })
   }
   if (info.capDrop) out.push({ level:'warn', text:`New prep lowers the regular cap ${info.capDrop.from} → ${info.capDrop.to} units` })
   return out

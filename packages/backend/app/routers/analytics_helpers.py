@@ -778,7 +778,7 @@ def _build_suggestions(
         n_days = len(settings_days) or 6
         start_t = int(settings_time.get("start_time", 7))
         end_t = int(settings_time.get("end_time", 21))
-        slots_per_day = max(1, (end_t - start_t) * 2 - 2) # minus 2 for lunch
+        slots_per_day = max(1, (end_t - start_t) * 2 - 2) # minus ~1h for lunch
         sessions_per_room_day = slots_per_day / 6 # 6 slots = 3 hours per lab session
         
         approx_lab_cap = room_stats["lab"] * (sessions_per_room_day * n_days)
@@ -898,7 +898,8 @@ def _build_suggestions(
 
 
 def _policy_pool(cat: dict, active_days: list, start_t: float, end_t: float,
-                 n_rooms: int, dur_slots: int) -> dict:
+                 n_rooms: int, dur_slots: int,
+                 lunch_start: float = LUNCH_START, lunch_end: float = LUNCH_END) -> dict:
     """How many (day, start time, room) positions a policy category can use."""
     dur_h = max(1, dur_slots) / 2.0
     if cat.get("mode") == "templates":
@@ -920,7 +921,7 @@ def _policy_pool(cat: dict, active_days: list, start_t: float, end_t: float,
 
     after = base
     if cat.get("strictLunch"):
-        after = [t for t in base if t + dur_h <= LUNCH_START + 1e-9 or t >= LUNCH_END - 1e-9]
+        after = [t for t in base if t + dur_h <= lunch_start + 1e-9 or t >= lunch_end - 1e-9]
 
     if fixed:
         per_day = len(after)
@@ -937,7 +938,7 @@ def _policy_pool(cat: dict, active_days: list, start_t: float, end_t: float,
     elif not base:
         why = "no start time fits inside the operating hours and its time-of-day rule"
     elif not after:
-        why = (f"every start time runs into the {_fmt_hour(LUNCH_START)} \u2013 {_fmt_hour(LUNCH_END)} "
+        why = (f"every start time runs into the {_fmt_hour(lunch_start)} \u2013 {_fmt_hour(lunch_end)} "
                f"lunch break and \u201cnever overlap lunch\u201d is on")
     return {
         "days": days, "starts_all": base, "starts": after, "per_day": per_day,
@@ -945,7 +946,8 @@ def _policy_pool(cat: dict, active_days: list, start_t: float, end_t: float,
     }
 
 
-def _build_diagnostic_recommendations(checks, courses, faculty, lec_rooms, lab_rooms, semester):
+def _build_diagnostic_recommendations(checks, courses, faculty, lec_rooms, lab_rooms, semester,
+                                      lunch_start: float = LUNCH_START, lunch_end: float = LUNCH_END):
     recs = []
     check_map = {c["id"]: c for c in checks}
 
@@ -1011,7 +1013,8 @@ def _build_diagnostic_recommendations(checks, courses, faculty, lec_rooms, lab_r
                 "priority": 3 if chk["status"] == "fail" else 5,
                 "type": "blocker" if chk["status"] == "fail" else "warning",
                 "title": f"{chk['label']}: lunch rule is too strict for the current start times",
-                "body": "Add start times that finish before 11:30 AM or begin at 12:30 PM, or turn off \u201cnever overlap lunch\u201d for this group in Settings.",
+                "body": (f"Add start times that finish before {_fmt_hour(lunch_start)} or begin at {_fmt_hour(lunch_end)}, "
+                         f"or turn off \u201cnever overlap lunch\u201d for this group in Settings."),
             })
         if cid.startswith("strict_merge_") and chk.get("status") == "warn":
             recs.append({

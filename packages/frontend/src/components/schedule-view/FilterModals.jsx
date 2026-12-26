@@ -1,12 +1,10 @@
 import { useState, useMemo } from 'react'
 import { ModalOverlay, ModalHeader, ModalFooter, Chip, TV, ConflictTable } from './svPrimitives'
+import { computeEffectiveMaxUnits } from '../../utils/workloadRules'
 
-// ── Shared: unit cap logic (mirrors backend + SessionModal) ───────────────────
+// ── Shared: unit cap logic (synced with Settings via workloadRules) ──────────
 function getEffectiveMaxUnits(status, courseCount) {
-  if (status === 'part-time') return 15
-  if (courseCount >= 5) return 18
-  if (courseCount >= 3) return 21
-  return 24
+  return computeEffectiveMaxUnits(status, courseCount)
 }
 
 // ── Shared: search input ──────────────────────────────────────────────────────

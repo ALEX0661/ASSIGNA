@@ -1063,9 +1063,9 @@ export default function LoadPlanModal({ open, semester, onClose, onSaved, toast,
             label="Load plan rules"
             items={[
               { label: 'One section at a time', text: 'Select a course and click Assign on the best-fit instructor — the active section advances automatically so you can distribute sections quickly.' },
-              { label: 'Full-Time prep tiers', text: '1–2 courses = 24u cap, 3–4 courses = 21u cap, 5+ courses = 18u cap (minus deloading).' },
-              { label: 'Outside 8–5 rule', text: 'Up to 6 excess units may stay inside 8 AM–5 PM; excess beyond 6u requires outside 8–5 slots.' },
-              { label: 'Part-Time cap', text: '15u regular load + 3u buffer (18u hard maximum).' },
+              { label: 'Full-Time prep tiers', text: 'Regular caps scale with unique course preparations (configured in Settings, default 24u / 21u / 18u minus deloading).' },
+              { label: 'Outside-window rule', text: 'Excess units above the inside allowance (configured in Settings, default 6u) require slots outside standard working hours.' },
+              { label: 'Part-Time cap', text: 'Regular cap + buffer ceiling (configured in Settings, default 15u + 3u = 18u max).' },
             ]}
             note="You can also click Auto-Fill to pre-assign open sections, then adjust individual sections."
           />

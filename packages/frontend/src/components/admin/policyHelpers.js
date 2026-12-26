@@ -3,12 +3,14 @@
  * rules, so the page, the policy card and the save button always agree.
  * The same rules are enforced again on the server (scheduling_policy.py). */
 
+import { getLunchWindow, getWorkloadRules, DEFAULT_LUNCH, DEFAULT_WORKLOAD } from '../../utils/workloadRules'
+
 export const ALL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 export const CATEGORY_KEYS = ['GEC', 'MAJORS', 'NSTP', 'PE']
 export const MIN_WINDOW_HOURS = 4
 export const NOON = 12 // morning = class STARTS before 12:00 PM, afternoon = starts at/after it
-export const LUNCH_START = 11.5 // the midday break the solver and the audit both use (11:30 AM - 12:30 PM)
-export const LUNCH_END = 12.5
+export const LUNCH_START = DEFAULT_LUNCH.start // default midday break (11:30 AM - 12:30 PM)
+export const LUNCH_END = DEFAULT_LUNCH.end
 
 export const TIME_OF_DAY = [
   { id: 'any', label: 'Any time', desc: 'No preference.' },
@@ -160,6 +162,72 @@ export function validateDraft({ policy, days, startHour, endHour }) {
   const timeOk = endHour > startHour
   const dayOk = days.length > 0
 
+  /* Configurable lunch break */
+  const rawLs = Number(policy.lunchStart ?? DEFAULT_LUNCH.start)
+  const rawLe = Number(policy.lunchEnd ?? DEFAULT_LUNCH.end)
+  const lunchValid = Number.isFinite(rawLs) && Number.isFinite(rawLe) && rawLe > rawLs && (rawLe - rawLs) >= 0.5 && (rawLe - rawLs) <= 3.0
+  if (!Number.isFinite(rawLs) || !Number.isFinite(rawLe) || rawLe <= rawLs) {
+    push({ id: 'lunch-order', level: 'error', scope: 'lunch',
+      message: 'Lunch break must end after it starts.' })
+  } else if (rawLe - rawLs < 0.5 - 1e-6) {
+    push({ id: 'lunch-short', level: 'error', scope: 'lunch',
+      message: 'Lunch break must be at least 30 minutes long.' })
+  } else if (rawLe - rawLs > 3.0 + 1e-6) {
+    push({ id: 'lunch-long', level: 'error', scope: 'lunch',
+      message: 'Lunch break cannot exceed 3 hours.' })
+  } else if (timeOk && (rawLs < startHour - 1e-6 || rawLe > endHour + 1e-6)) {
+    push({ id: 'lunch-outside', level: 'warn', scope: 'lunch',
+      message: `Lunch break (${fmtHourSlot(rawLs)} to ${fmtHourSlot(rawLe)}) falls outside school hours (${fmtHourSlot(startHour)} to ${fmtHourSlot(endHour)}).` })
+  }
+  const { start: effLunchStart, end: effLunchEnd } = lunchValid ? { start: rawLs, end: rawLe } : getLunchWindow(policy)
+
+  /* Faculty workload caps & standard working hours */
+  const rawWl = policy.workload && typeof policy.workload === 'object' ? policy.workload : {}
+  const t1 = Number(rawWl.fullTimeTier1Cap ?? DEFAULT_WORKLOAD.fullTimeTier1Cap)
+  const t2 = Number(rawWl.fullTimeTier2Cap ?? DEFAULT_WORKLOAD.fullTimeTier2Cap)
+  const t3 = Number(rawWl.fullTimeTier3Cap ?? DEFAULT_WORKLOAD.fullTimeTier3Cap)
+  const ptCap = Number(rawWl.partTimeCap ?? DEFAULT_WORKLOAD.partTimeCap)
+  const ptBuf = Number(rawWl.partTimeBuffer ?? DEFAULT_WORKLOAD.partTimeBuffer)
+  const inAllow = Number(rawWl.fullTimeInsideExcess ?? DEFAULT_WORKLOAD.fullTimeInsideExcess)
+  const regS = Number(rawWl.regularStart ?? DEFAULT_WORKLOAD.regularStart)
+  const regE = Number(rawWl.regularEnd ?? DEFAULT_WORKLOAD.regularEnd)
+
+  if (!Number.isFinite(t1) || t1 < 3 || t1 > 48) {
+    push({ id: 'wl-t1', level: 'error', scope: 'workload', message: 'Full-time cap (1\u20132 preps) must be between 3 and 48 units.' })
+  }
+  if (!Number.isFinite(t2) || t2 < 3 || t2 > 48) {
+    push({ id: 'wl-t2', level: 'error', scope: 'workload', message: 'Full-time cap (3\u20134 preps) must be between 3 and 48 units.' })
+  }
+  if (!Number.isFinite(t3) || t3 < 3 || t3 > 48) {
+    push({ id: 'wl-t3', level: 'error', scope: 'workload', message: 'Full-time cap (5+ preps) must be between 3 and 48 units.' })
+  }
+  if (Number.isFinite(t1) && Number.isFinite(t2) && t1 < t2) {
+    push({ id: 'wl-tier-12', level: 'error', scope: 'workload',
+      message: '1\u20132 preps cap must be greater than or equal to the 3\u20134 preps cap.' })
+  }
+  if (Number.isFinite(t2) && Number.isFinite(t3) && t2 < t3) {
+    push({ id: 'wl-tier-23', level: 'error', scope: 'workload',
+      message: '3\u20134 preps cap must be greater than or equal to the 5+ preps cap.' })
+  }
+  if (!Number.isFinite(ptCap) || ptCap < 1 || ptCap > 36) {
+    push({ id: 'wl-pt', level: 'error', scope: 'workload', message: 'Part-time regular cap must be between 1 and 36 units.' })
+  }
+  if (!Number.isFinite(ptBuf) || ptBuf < 0 || ptBuf > 12) {
+    push({ id: 'wl-pt-buf', level: 'error', scope: 'workload', message: 'Part-time buffer must be between 0 and 12 units.' })
+  }
+  if (!Number.isFinite(inAllow) || inAllow < 0 || inAllow > 24) {
+    push({ id: 'wl-allow', level: 'error', scope: 'workload', message: 'Full-time inside excess allowance must be between 0 and 24 units.' })
+  }
+  if (!Number.isFinite(regS) || !Number.isFinite(regE) || regE <= regS) {
+    push({ id: 'wl-win-order', level: 'error', scope: 'workload', message: 'Standard working hours must end after they start.' })
+  } else if (regE - regS < 2.0 - 1e-6) {
+    push({ id: 'wl-win-short', level: 'error', scope: 'workload', message: 'Standard working window must be at least 2 hours long.' })
+  } else if (timeOk && regS <= startHour + 1e-6 && regE >= endHour - 1e-6) {
+    push({ id: 'wl-win-cover', level: 'warn', scope: 'workload',
+      message: `Standard working hours (${fmtHourSlot(regS)} to ${fmtHourSlot(regE)}) cover all school hours.`,
+      hint: 'There will be 0 hours outside the window for full-time excess load.' })
+  }
+
   for (const key of CATEGORY_KEYS) {
     const c = policy.categories?.[key]
     if (!c) continue
@@ -268,10 +336,10 @@ export function validateDraft({ policy, days, startHour, endHour }) {
         fix: d => ({ policy: setCat(d.policy, key, { strictMerge: false }) }) })
     }
     if (c.strictLunch) {
-      if (starts.length && !starts.some(t => t + 1 <= LUNCH_START || t >= LUNCH_END)) {
+      if (starts.length && !starts.some(t => t + 1 <= effLunchStart + 1e-6 || t >= effLunchEnd - 1e-6)) {
         add({ id: `${key}-lunch-dead`, level: 'error',
           message: `\u201cNever overlap lunch\u201d is on, but every start time (${starts.map(fmtHourSlot).join(', ')}) runs into lunch.`,
-          hint: `Lunch is ${fmtHourSlot(LUNCH_START)} to ${fmtHourSlot(LUNCH_END)}. No class could be placed.`,
+          hint: `Lunch is ${fmtHourSlot(effLunchStart)} to ${fmtHourSlot(effLunchEnd)}. No class could be placed.`,
           fixLabel: 'Turn off the lunch rule',
           fix: d => ({ policy: setCat(d.policy, key, { strictLunch: false }) }) })
       } else if (timeOk && endHour - startHour < 6) {

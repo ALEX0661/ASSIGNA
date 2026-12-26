@@ -142,7 +142,7 @@ def compute_room_usage_report(dept: str, semester: str | None = None) -> dict:
     When `semester` is omitted or 'All', peak single-semester load is reported
     so non-concurrent semesters (e.g. 1st and 2nd) are never summed together.
     """
-    from app.core.scheduling_policy import get_policy, course_is_online, course_contact_hours
+    from app.core.scheduling_policy import get_policy, course_is_online, course_contact_hours, policy_lunch_window
 
     rooms = get_cached_rooms(dept) or {"lecture": [], "lab": []}
     courses = get_cached_courses(dept) or []
@@ -161,8 +161,9 @@ def compute_room_usage_report(dept: str, semester: str | None = None) -> dict:
     except (TypeError, ValueError):
         start_t, end_t = 7.0, 21.0
     raw_daily = max(1.0, end_t - start_t)
-    has_lunch = start_t <= 11.5 and end_t >= 12.5
-    daily_hours = max(1.0, raw_daily - (1.0 if has_lunch else 0.0))
+    l_start, l_end = policy_lunch_window(policy)
+    lunch_overlap = max(0.0, min(end_t, l_end) - max(start_t, l_start))
+    daily_hours = max(1.0, raw_daily - lunch_overlap)
     capacity_hours = round(daily_hours * num_days, 1)
 
     selected_by_room: dict[str, set[str]] = {}
@@ -508,11 +509,47 @@ def save_scheduling_policy(data: dict, user=Depends(admin_only)):
     if errors:
         _bad_request(*errors)
 
-    from app.core.scheduling_policy import get_policy
+    from app.core.scheduling_policy import get_policy, policy_lunch_window, policy_workload_rules
     old_pol = get_policy(refresh=False, department=dept) or {}
     saved = save_policy(pol, department=dept)
     pol_changes = []
+    old_ls, old_le = policy_lunch_window(old_pol)
+    new_ls, new_le = policy_lunch_window(saved)
+    if old_ls != new_ls or old_le != new_le:
+        pol_changes.append({
+            "field": "lunchWindow",
+            "label": "Lunch break",
+            "from": f"{_fmt_hour(old_ls)} \u2013 {_fmt_hour(old_le)}",
+            "to": f"{_fmt_hour(new_ls)} \u2013 {_fmt_hour(new_le)}",
+        })
+    old_wl = policy_workload_rules(old_pol)
+    new_wl = policy_workload_rules(saved)
+    _wl_labels = (
+        ("fullTimeTier1Cap", "Full-time cap (1–2 preps)"),
+        ("fullTimeTier2Cap", "Full-time cap (3–4 preps)"),
+        ("fullTimeTier3Cap", "Full-time cap (5+ preps)"),
+        ("partTimeCap", "Part-time regular cap"),
+        ("partTimeBuffer", "Part-time buffer"),
+        ("fullTimeInsideExcess", "Full-time inside excess"),
+    )
+    for fk, lbl in _wl_labels:
+        if old_wl.get(fk) != new_wl.get(fk):
+            pol_changes.append({
+                "field": f"workload.{fk}",
+                "label": lbl,
+                "from": f"{old_wl.get(fk):g}u",
+                "to": f"{new_wl.get(fk):g}u",
+            })
+    if old_wl.get("regularStart") != new_wl.get("regularStart") or old_wl.get("regularEnd") != new_wl.get("regularEnd"):
+        pol_changes.append({
+            "field": "workload.regularWindow",
+            "label": "Standard working hours",
+            "from": f"{_fmt_hour(old_wl['regularStart'])} \u2013 {_fmt_hour(old_wl['regularEnd'])}",
+            "to": f"{_fmt_hour(new_wl['regularStart'])} \u2013 {_fmt_hour(new_wl['regularEnd'])}",
+        })
     for k in sorted(set(old_pol.keys()) | set((saved or {}).keys())):
+        if k in ("lunchStart", "lunchEnd", "workload"):
+            continue
         if old_pol.get(k) != (saved or {}).get(k):
             label = k.replace("_", " ").capitalize()
             old_v = old_pol.get(k)

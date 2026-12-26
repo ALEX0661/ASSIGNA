@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable'
 import gcLogo  from '../assets/GClogo.png'
 import cssLogo from '../assets/CSSlogo.png'
 import { getCachedDepartment } from '../hooks/useDepartment'
+import { getWorkloadRules, computeEffectiveMaxUnits, fmtWindowCompact } from './workloadRules'
 
 function formatStatus(status) {
   if (!status) return 'N/A'
@@ -312,8 +313,6 @@ function loadImage(src) {
    • Excess = teaching units above that cap. Full-time only. Which classes carry
      it: fully outside 8 AM-5 PM first (latest first), then crossing, then inside.
    • Merged sections (same day/room/time/course) count their units once.        */
-const REGULAR_START = 8 * 60
-const REGULAR_END   = 17 * 60
 const FULL_DAY = { M: 'Monday', T: 'Tuesday', W: 'Wednesday', Th: 'Thursday', F: 'Friday', Sat: 'Saturday', Sun: 'Sunday' }
 const DAY_ORDER = ['M', 'T', 'W', 'Th', 'F', 'Sat', 'Sun']
 
@@ -322,10 +321,7 @@ const fmtUnits = n => String(round2(n))
 const fmtHours = n => (Math.round(n * 10) / 10).toFixed(1)
 
 function capForPreps(status, preps) {
-  if (status === 'part-time') return 15
-  if (preps >= 5) return 18
-  if (preps >= 3) return 21
-  return 24
+  return computeEffectiveMaxUnits(status, preps)
 }
 const sumDeloadUnits = items => (items || []).reduce((n, d) => n + Math.max(0, Number(d?.units) || 0), 0)
 
@@ -336,11 +332,14 @@ function rangeOf(ev) {
   return end > start ? { start, end } : null
 }
 
-// 0 = fully outside 8-5, 1 = crosses 8 AM / 5 PM, 2 = fully inside (or unknown)
+// 0 = fully outside regular window, 1 = crosses boundary, 2 = fully inside (or unknown)
 function windowRank(range) {
   if (!range) return 2
-  if (range.end <= REGULAR_START || range.start >= REGULAR_END) return 0
-  if (range.start < REGULAR_START || range.end > REGULAR_END) return 1
+  const wl = getWorkloadRules()
+  const regStart = wl.regularStart * 60
+  const regEnd = wl.regularEnd * 60
+  if (range.end <= regStart || range.start >= regEnd) return 0
+  if (range.start < regStart || range.end > regEnd) return 1
   return 2
 }
 
@@ -648,9 +647,11 @@ export async function buildFacultyLoadPDFBlob(events, faculty, scheduleMeta = {}
     doc.setFont('helvetica', 'bold').text(value, m + 62, sy)
     sy += 5
     if (label === 'Excess Teaching Load' && model.excess.units > 0) {
-      // Where the excess sits relative to the regular 8 AM-5 PM window
+      // Where the excess sits relative to the regular working window
+      const _wl = getWorkloadRules()
+      const _winLbl = fmtWindowCompact(_wl.regularStart, _wl.regularEnd)
       doc.setFont('helvetica', 'normal').setFontSize(7.5)
-        .text(`${fmtUnits(model.excess.outside)} units outside 8 AM-5 PM, ${fmtUnits(model.excess.inside)} units inside`, m + 62, sy - 1.2)
+        .text(`${fmtUnits(model.excess.outside)} units outside ${_winLbl}, ${fmtUnits(model.excess.inside)} units inside`, m + 62, sy - 1.2)
       sy += 3
     }
   })

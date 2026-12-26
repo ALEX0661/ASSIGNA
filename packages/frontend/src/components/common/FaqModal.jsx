@@ -13,7 +13,7 @@ const FAQ_BY_ROLE = {
     {
       category: 'Load Planning',
       q: 'How does ASSIGNA calculate faculty unit caps, preparations, and deloading?',
-      a: 'Full-time regular caps scale with unique course preparations (1–2 courses = 24u, 3–4 courses = 21u, 5+ courses = 18u) minus any administrative deloading. Up to 6 excess units may be placed inside 8 AM–5 PM; additional excess must be placed outside 8 AM–5 PM. Part-time faculty have a 15u regular load + 3u buffer (18u hard ceiling).',
+      a: 'Full-time regular caps scale with unique course preparations (defaults: 1–2 courses = 24u, 3–4 = 21u, 5+ = 18u) minus any administrative deloading. Up to 6 excess units may be placed inside 8 AM–5 PM by default; additional excess must go outside that window. Part-time faculty default to 15u regular + 3u buffer (18u ceiling). Deans can customize these limits in Settings.',
       path: 'Faculty → Profile → Deloading & Status',
     },
     {
@@ -131,7 +131,7 @@ const FAQ_BY_ROLE = {
     {
       category: 'Workload Rules',
       q: 'How is my teaching load and regular unit cap calculated?',
-      a: 'Full-time regular caps depend on your distinct course preparations (24u for 1–2 courses, 21u for 3–4, 18u for 5+) minus any administrative deloading. Part-time instructors have a 15u regular load with a 3u buffer (18u max).',
+      a: 'Full-time regular caps depend on your distinct course preparations (defaults: 24u for 1–2 courses, 21u for 3–4, 18u for 5+) minus any administrative deloading. Part-time instructors default to a 15u regular load with a 3u buffer (18u max). Your Dean may adjust these limits in Settings.',
       path: 'My Schedule → Load Summary',
     },
     {

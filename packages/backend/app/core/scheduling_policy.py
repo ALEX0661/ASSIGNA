@@ -38,14 +38,28 @@ TIME_STRENGTH = ("prefer", "only")
 # (soft, the old behaviour), only = nowhere else, any = no preference.
 EDGE_RULES = ("prefer", "only", "any")
 NOON = 12.0   # morning = class STARTS before this, afternoon = starts at/after it
-LUNCH_START, LUNCH_END = 11.5, 12.5   # the midday break the solver and the audit both use
+LUNCH_START, LUNCH_END = 11.5, 12.5   # default midday break (11:30 AM – 12:30 PM)
 TEMPLATE_LAYOUTS = ("mirrored", "full")
+
+DEFAULT_WORKLOAD = {
+    "fullTimeTier1Cap": 24.0,     # 1–2 preps
+    "fullTimeTier2Cap": 21.0,     # 3–4 preps
+    "fullTimeTier3Cap": 18.0,     # 5+ preps
+    "partTimeCap": 15.0,          # regular cap
+    "partTimeBuffer": 3.0,        # hard ceiling = partTimeCap + partTimeBuffer
+    "fullTimeInsideExcess": 6.0,  # excess units allowed inside regular working window
+    "regularStart": 8.0,          # standard working window start (8:00 AM)
+    "regularEnd": 17.0,           # standard working window end (5:00 PM)
+}
 
 DEFAULT_POLICY = {
     "version": 1,
     "maxSessionsPerDay": 2,
     "lectureHoursPerUnit": 1.0,
     "labHoursPerUnit": 3.0,
+    "lunchStart": LUNCH_START,
+    "lunchEnd": LUNCH_END,
+    "workload": dict(DEFAULT_WORKLOAD),
     "categories": {
         "NSTP": {
             "label": "NSTP",
@@ -197,6 +211,53 @@ def normalize_policy(raw: Optional[dict]) -> dict:
             except (TypeError, ValueError):
                 pass
 
+    # Configurable lunch break window (snapped to 30-minute grid, 0.5h..3.0h duration)
+    try:
+        l_start_raw = raw.get("lunchStart", pol["lunchStart"])
+        l_end_raw = raw.get("lunchEnd", pol["lunchEnd"])
+        l_start = round(float(l_start_raw) * 2.0) / 2.0
+        l_end = round(float(l_end_raw) * 2.0) / 2.0
+        if 0.0 <= l_start < l_end <= 24.0 and 0.5 <= (l_end - l_start) <= 3.0:
+            pol["lunchStart"] = l_start
+            pol["lunchEnd"] = l_end
+    except (TypeError, ValueError):
+        pass
+
+    # Configurable faculty workload caps & standard working window
+    wl_in = raw.get("workload")
+    if isinstance(wl_in, dict):
+        wl = pol["workload"]
+        _wl_bounds = (
+            ("fullTimeTier1Cap", 3.0, 48.0),
+            ("fullTimeTier2Cap", 3.0, 48.0),
+            ("fullTimeTier3Cap", 3.0, 48.0),
+            ("partTimeCap", 1.0, 36.0),
+            ("partTimeBuffer", 0.0, 12.0),
+            ("fullTimeInsideExcess", 0.0, 24.0),
+        )
+        for field, lo, hi in _wl_bounds:
+            if field in wl_in and wl_in[field] is not None:
+                try:
+                    val = round(float(wl_in[field]) * 2.0) / 2.0
+                    if lo <= val <= hi:
+                        wl[field] = val
+                except (TypeError, ValueError):
+                    pass
+        # Enforce monotonic tier ordering: 1-2 preps >= 3-4 preps >= 5+ preps
+        if wl["fullTimeTier2Cap"] > wl["fullTimeTier1Cap"]:
+            wl["fullTimeTier2Cap"] = wl["fullTimeTier1Cap"]
+        if wl["fullTimeTier3Cap"] > wl["fullTimeTier2Cap"]:
+            wl["fullTimeTier3Cap"] = wl["fullTimeTier2Cap"]
+
+        try:
+            r_start = round(float(wl_in.get("regularStart", wl["regularStart"])) * 2.0) / 2.0
+            r_end = round(float(wl_in.get("regularEnd", wl["regularEnd"])) * 2.0) / 2.0
+            if 0.0 <= r_start < r_end <= 24.0 and (r_end - r_start) >= 2.0:
+                wl["regularStart"] = r_start
+                wl["regularEnd"] = r_end
+        except (TypeError, ValueError):
+            pass
+
     cats_in = raw.get("categories") or {}
     for key in CATEGORY_ORDER:
         src = cats_in.get(key)
@@ -309,6 +370,107 @@ def check_raw_policy(raw) -> list[str]:
             except (TypeError, ValueError):
                 errors.append(f"{label} must be a number.")
 
+    # Lunch break validation
+    if "lunchStart" in raw or "lunchEnd" in raw:
+        ls_ok = le_ok = False
+        ls = float(raw.get("lunchStart", LUNCH_START)) if raw.get("lunchStart") is not None else LUNCH_START
+        le = float(raw.get("lunchEnd", LUNCH_END)) if raw.get("lunchEnd") is not None else LUNCH_END
+        for fld, nice in (("lunchStart", "Lunch start"), ("lunchEnd", "Lunch end")):
+            if fld not in raw:
+                if fld == "lunchStart":
+                    ls_ok = True
+                else:
+                    le_ok = True
+                continue
+            try:
+                val = float(raw[fld])
+                if not 0.0 <= val <= 24.0:
+                    errors.append(f"{nice} must be between 12:00 AM and 12:00 AM (midnight).")
+                elif abs(val * 2.0 - round(val * 2.0)) > 1e-6:
+                    errors.append(f"{nice} ({_fmt_hour(val)}) must be on the 30-minute grid.")
+                else:
+                    if fld == "lunchStart":
+                        ls = val
+                        ls_ok = True
+                    else:
+                        le = val
+                        le_ok = True
+            except (TypeError, ValueError):
+                errors.append(f"{nice} must be a number.")
+        if ls_ok and le_ok:
+            if le <= ls:
+                errors.append("Lunch break must end after it starts.")
+            elif (le - ls) < 0.5 - 1e-6:
+                errors.append("Lunch break must be at least 30 minutes long.")
+            elif (le - ls) > 3.0 + 1e-6:
+                errors.append("Lunch break cannot exceed 3 hours.")
+
+    # Faculty workload caps & standard working hours validation
+    if "workload" in raw:
+        wl_raw = raw.get("workload")
+        if not isinstance(wl_raw, dict):
+            errors.append("Workload settings were not sent in the expected format.")
+        else:
+            parsed_caps: dict[str, float] = {}
+            for field, label, lo, hi in (
+                ("fullTimeTier1Cap", "Full-time cap (1–2 preps)", 3.0, 48.0),
+                ("fullTimeTier2Cap", "Full-time cap (3–4 preps)", 3.0, 48.0),
+                ("fullTimeTier3Cap", "Full-time cap (5+ preps)", 3.0, 48.0),
+                ("partTimeCap", "Part-time regular cap", 1.0, 36.0),
+                ("partTimeBuffer", "Part-time buffer", 0.0, 12.0),
+                ("fullTimeInsideExcess", "Full-time excess inside window", 0.0, 24.0),
+            ):
+                if field not in wl_raw or wl_raw[field] is None:
+                    parsed_caps[field] = DEFAULT_WORKLOAD[field]
+                    continue
+                try:
+                    val = float(wl_raw[field])
+                    if not lo <= val <= hi:
+                        errors.append(f"{label} must be between {lo:g} and {hi:g} units.")
+                    elif abs(val * 2.0 - round(val * 2.0)) > 1e-6:
+                        errors.append(f"{label} must be in 0.5-unit increments.")
+                    else:
+                        parsed_caps[field] = val
+                except (TypeError, ValueError):
+                    errors.append(f"{label} must be a number.")
+
+            if all(k in parsed_caps for k in ("fullTimeTier1Cap", "fullTimeTier2Cap", "fullTimeTier3Cap")):
+                if parsed_caps["fullTimeTier1Cap"] < parsed_caps["fullTimeTier2Cap"]:
+                    errors.append("Full-time cap for 1–2 preps must be greater than or equal to the 3–4 preps cap.")
+                if parsed_caps["fullTimeTier2Cap"] < parsed_caps["fullTimeTier3Cap"]:
+                    errors.append("Full-time cap for 3–4 preps must be greater than or equal to the 5+ preps cap.")
+
+            rs_ok = re_ok = False
+            rs = DEFAULT_WORKLOAD["regularStart"]
+            re_ = DEFAULT_WORKLOAD["regularEnd"]
+            for fld, nice in (("regularStart", "Standard hours start"), ("regularEnd", "Standard hours end")):
+                if fld not in wl_raw or wl_raw[fld] is None:
+                    if fld == "regularStart":
+                        rs_ok = True
+                    else:
+                        re_ok = True
+                    continue
+                try:
+                    val = float(wl_raw[fld])
+                    if not 0.0 <= val <= 24.0:
+                        errors.append(f"{nice} must be between 12:00 AM and 12:00 AM (midnight).")
+                    elif abs(val * 2.0 - round(val * 2.0)) > 1e-6:
+                        errors.append(f"{nice} ({_fmt_hour(val)}) must be on the 30-minute grid.")
+                    else:
+                        if fld == "regularStart":
+                            rs = val
+                            rs_ok = True
+                        else:
+                            re_ = val
+                            re_ok = True
+                except (TypeError, ValueError):
+                    errors.append(f"{nice} must be a number.")
+            if rs_ok and re_ok:
+                if re_ <= rs:
+                    errors.append("Standard working hours must end after they start.")
+                elif (re_ - rs) < 2.0 - 1e-6:
+                    errors.append("Standard working window must be at least 2 hours long.")
+
     cats = raw.get("categories") or {}
     if not isinstance(cats, dict):
         return errors + ["Categories were not sent in the expected format."]
@@ -415,7 +577,21 @@ def validate_policy(
     warnings: list[str] = []
     active = list(active_days) if active_days is not None else None
     have_window = start_hour is not None and end_hour is not None
+    l_start, l_end = policy_lunch_window(pol)
+    wl = policy_workload_rules(pol)
     token_owner: dict[tuple[str, str], str] = {}
+
+    if have_window:
+        if l_start < start_hour - 1e-6 or l_end > end_hour + 1e-6:
+            warnings.append(
+                f"Lunch break ({_fmt_hour(l_start)} \u2013 {_fmt_hour(l_end)}) falls outside operating hours "
+                f"({_fmt_hour(start_hour)} \u2013 {_fmt_hour(end_hour)})."
+            )
+        if wl["regularStart"] <= start_hour + 1e-6 and wl["regularEnd"] >= end_hour - 1e-6:
+            warnings.append(
+                f"Standard working hours ({_fmt_hour(wl['regularStart'])} \u2013 {_fmt_hour(wl['regularEnd'])}) "
+                f"cover all operating hours, leaving 0 hours outside the window for full-time excess."
+            )
 
     for key in CATEGORY_ORDER:
         c = pol["categories"][key]
@@ -491,13 +667,13 @@ def validate_policy(
                 f"{label}: \u201cblocks must merge\u201d is ticked, but combining blocks is off, so it has no effect.")
         if c.get("strictLunch"):
             if starts:
-                # even a 1-hour class has to finish by 11:30 or begin at 12:30
-                clear = [t for t in starts if t + 1.0 <= LUNCH_START or t >= LUNCH_END]
+                # even a 1-hour class has to finish by lunch start or begin at lunch end
+                clear = [t for t in starts if t + 1.0 <= l_start + 1e-6 or t >= l_end - 1e-6]
                 if not clear:
                     errors.append(
                         f"{label}: \u201cnever overlap lunch\u201d is on, but every fixed start time "
                         f"({', '.join(_fmt_hour(t) for t in starts)}) runs into the "
-                        f"{_fmt_hour(LUNCH_START)} \u2013 {_fmt_hour(LUNCH_END)} lunch break. "
+                        f"{_fmt_hour(l_start)} \u2013 {_fmt_hour(l_end)} lunch break. "
                         f"Add a start time that clears lunch, or turn the lunch rule off.")
             if have_window and (end_hour - start_hour) < 6:
                 warnings.append(
@@ -749,6 +925,56 @@ def policy_unit_ratios(policy: Optional[dict] = None) -> tuple[float, float]:
     except (TypeError, ValueError):
         lab = 3.0
     return lec, lab
+
+
+def policy_lunch_window(policy: Optional[dict] = None) -> tuple[float, float]:
+    """Return validated (lunchStart, lunchEnd) clock hours snapped to 0.5h grid."""
+    if not isinstance(policy, dict):
+        return LUNCH_START, LUNCH_END
+    try:
+        ls = round(float(policy.get("lunchStart", LUNCH_START)) * 2.0) / 2.0
+        le = round(float(policy.get("lunchEnd", LUNCH_END)) * 2.0) / 2.0
+        if 0.0 <= ls < le <= 24.0 and 0.5 <= (le - ls) <= 3.0:
+            return ls, le
+    except (TypeError, ValueError):
+        pass
+    return LUNCH_START, LUNCH_END
+
+
+def policy_workload_rules(policy: Optional[dict] = None) -> dict[str, float]:
+    """Return normalized workload caps and standard working window from a policy dict."""
+    out = dict(DEFAULT_WORKLOAD)
+    wl = policy.get("workload") if isinstance(policy, dict) else None
+    if not isinstance(wl, dict):
+        return out
+    for field, lo, hi in (
+        ("fullTimeTier1Cap", 3.0, 48.0),
+        ("fullTimeTier2Cap", 3.0, 48.0),
+        ("fullTimeTier3Cap", 3.0, 48.0),
+        ("partTimeCap", 1.0, 36.0),
+        ("partTimeBuffer", 0.0, 12.0),
+        ("fullTimeInsideExcess", 0.0, 24.0),
+    ):
+        if field in wl and wl[field] is not None:
+            try:
+                v = round(float(wl[field]) * 2.0) / 2.0
+                if lo <= v <= hi:
+                    out[field] = v
+            except (TypeError, ValueError):
+                pass
+    if out["fullTimeTier2Cap"] > out["fullTimeTier1Cap"]:
+        out["fullTimeTier2Cap"] = out["fullTimeTier1Cap"]
+    if out["fullTimeTier3Cap"] > out["fullTimeTier2Cap"]:
+        out["fullTimeTier3Cap"] = out["fullTimeTier2Cap"]
+    try:
+        rs = round(float(wl.get("regularStart", out["regularStart"])) * 2.0) / 2.0
+        re_ = round(float(wl.get("regularEnd", out["regularEnd"])) * 2.0) / 2.0
+        if 0.0 <= rs < re_ <= 24.0 and (re_ - rs) >= 2.0:
+            out["regularStart"] = rs
+            out["regularEnd"] = re_
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def is_legacy_practicum(course: dict) -> bool:

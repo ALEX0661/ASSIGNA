@@ -1,16 +1,21 @@
-import { ALL_DAYS, SectionSaveBtn, FULLTIME_INSIDE_EXCESS_ALLOWANCE } from './fdShared'
+import { ALL_DAYS, SectionSaveBtn } from './fdShared'
 import { T, CardHeader } from './FacultyProfileCards'
 import ReadinessInfoBadge from '../common/ReadinessInfoBadge'
+import { useSchedulingPolicy } from '../../hooks/useSchedulingPolicy'
+import { fmtWindowCompact, fmtWindowFull } from '../../utils/workloadRules'
 
-// ─── UnitLoadCard (Cleaned Up Auto Caps) ──────────────────────────────────────
-const CLEAN_CAP_RULES = [
-  { label: 'Part-Time Faculty',     cap: 'Max 15 units + 3 buffer' },
-  { label: 'Full-Time (5+ preps)',cap: 'Regular 18 units' },
-  { label: 'Full-Time (3-4 preps)',cap: 'Regular 21 units' },
-  { label: 'Full-Time (0-2 preps)',cap: 'Regular 24 units' },
-];
-
+// ─── UnitLoadCard (Synced Auto Caps) ──────────────────────────────────────────
 export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct, tierLabel, scheduleUnits, barBg, teachingUnits = displayUnits, deloadUnits = 0, excessUnits = 0, excessInsideUnits = 0, excessOutsideUnits = 0, maxTotal = effectiveCap, prepCount = null }) {
+  const { workload } = useSchedulingPolicy()
+  const insideAllow = workload.fullTimeInsideExcess
+  const winLabel = fmtWindowCompact(workload.regularStart, workload.regularEnd)
+  const winFull = fmtWindowFull(workload.regularStart, workload.regularEnd)
+  const capRules = [
+    { label: 'Part-Time Faculty',     cap: `Max ${workload.partTimeCap} units + ${workload.partTimeBuffer} buffer` },
+    { label: 'Full-Time (5+ preps)',  cap: `Regular ${workload.fullTimeTier3Cap} units` },
+    { label: 'Full-Time (3-4 preps)', cap: `Regular ${workload.fullTimeTier2Cap} units` },
+    { label: 'Full-Time (0-2 preps)', cap: `Regular ${workload.fullTimeTier1Cap} units` },
+  ]
   return (
     <div style={{ flex:1, background:T.bg, borderRadius:'16px', border:`1px solid ${T.border}`, overflow:'hidden', boxShadow:'0 4px 20px rgba(0,0,0,0.08)', fontFamily:"'Inter',sans-serif" }}>
       <CardHeader
@@ -21,9 +26,9 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
             label="About unit load caps"
             title="Unit load caps"
             items={[
-              { key: 'regular', label: 'Regular cap', text: 'Scales by distinct course preparations: 24u (0–2), 21u (3–4), or 18u (5+) for Full-Time; 15u + 3u buffer for Part-Time.' },
+              { key: 'regular', label: 'Regular cap', text: `Scales by distinct course preparations: ${workload.fullTimeTier1Cap}u (0–2), ${workload.fullTimeTier2Cap}u (3–4), or ${workload.fullTimeTier3Cap}u (5+) for Full-Time; ${workload.partTimeCap}u + ${workload.partTimeBuffer}u buffer for Part-Time.` },
               { key: 'deload', label: 'Deloading', text: 'Administrative, research, or designation units count toward the regular cap.' },
-              { key: 'excess', label: 'Excess rule', text: `Full-Time faculty may hold up to ${FULLTIME_INSIDE_EXCESS_ALLOWANCE} excess units inside 8 AM–5 PM; additional excess must be outside 8 AM–5 PM.` },
+              { key: 'excess', label: 'Excess rule', text: `Full-Time faculty may hold up to ${insideAllow} excess units inside ${winLabel}; additional excess must be outside ${winLabel}.` },
             ]}
           />
         )}
@@ -71,13 +76,13 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
                   <span>Excess</span><strong>{excessUnits}</strong>
                 </div>
                 <div style={{ display:'flex', justifyContent:'space-between', color:'#B45309', paddingLeft:12, fontSize:11.5 }}>
-                  <span>Outside 8 AM to 5 PM</span><strong>{excessOutsideUnits}</strong>
+                  <span>Outside {winFull}</span><strong>{excessOutsideUnits}</strong>
                 </div>
-                <div style={{ display:'flex', justifyContent:'space-between', paddingLeft:12, fontSize:11.5, color: excessInsideUnits > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? T.danger : '#B45309' }}>
-                  <span>Inside 8 AM to 5 PM (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</span>
+                <div style={{ display:'flex', justifyContent:'space-between', paddingLeft:12, fontSize:11.5, color: excessInsideUnits > insideAllow ? T.danger : '#B45309' }}>
+                  <span>Inside {winFull} (max {insideAllow})</span>
                   <strong>
                     {excessInsideUnits}
-                    {excessInsideUnits > FULLTIME_INSIDE_EXCESS_ALLOWANCE && ` · ${Math.round((excessInsideUnits - FULLTIME_INSIDE_EXCESS_ALLOWANCE) * 100) / 100} over`}
+                    {excessInsideUnits > insideAllow && ` · ${Math.round((excessInsideUnits - insideAllow) * 100) / 100} over`}
                   </strong>
                 </div>
               </>
@@ -95,7 +100,7 @@ export function UnitLoadCard({ displayUnits, effectiveCap, isOverloaded, loadPct
             Auto Cap Limits
           </div>
           <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
-            {CLEAN_CAP_RULES.map(r => (
+            {capRules.map(r => (
               <div key={r.label} style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
                 <span style={{ fontSize:12, color:T.textMid, fontWeight: 500 }}>{r.label}</span>
                 <span style={{ fontSize:12, fontWeight:600, color:T.green }}>{r.cap}</span>

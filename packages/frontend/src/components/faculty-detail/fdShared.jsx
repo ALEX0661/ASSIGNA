@@ -85,33 +85,31 @@ export function fmtHour(h) {
   return `${disp}:${mm} ${ampm}`
 }
 
-export function getEffectiveMaxUnits(status, count) {
-  if (status === 'part-time') return 15
-  if (count >= 5) return 18
-  if (count >= 3) return 21
-  return 24
+import {
+  DEFAULT_WORKLOAD,
+  computeEffectiveMaxUnits,
+  computeMaxTotal,
+  formatTierLabel,
+  getWorkloadRules,
+} from '../../utils/workloadRules'
+
+export { getWorkloadRules }
+
+export function getEffectiveMaxUnits(status, count, policy) {
+  return computeEffectiveMaxUnits(status, count, policy)
 }
 
-export function getTierLabel(status, count) {
-  if (status === 'part-time') return 'Part-Time · 15 units + 3 buffer'
-  if (count >= 5) return 'Full-Time · 5+ preps · regular 18 units'
-  if (count >= 3) return 'Full-Time · 3-4 preps · regular 21 units'
-  if (count >= 1) return 'Full-Time · 1-2 preps · regular 24 units'
-  return 'Full-Time · no assignments yet · regular 24 units'
+export function getTierLabel(status, count, policy) {
+  return formatTierLabel(status, count, policy)
 }
 
-// Must match unit_balancing.py (PARTTIME_BUFFER)
-export const PARTTIME_BUFFER = 3
+// Default constants kept for backward compatibility (live rules come from getWorkloadRules())
+export const PARTTIME_BUFFER = DEFAULT_WORKLOAD.partTimeBuffer
+export const FULLTIME_INSIDE_EXCESS_ALLOWANCE = DEFAULT_WORKLOAD.fullTimeInsideExcess
 
-// Full-time: how many EXCESS units (above the regular cap) may sit INSIDE 8 AM-5 PM.
-// Anything beyond this must be outside the window. Must match
-// FULLTIME_INSIDE_EXCESS_ALLOWANCE in faculty_assigner.py.
-export const FULLTIME_INSIDE_EXCESS_ALLOWANCE = 6
-
-/** Absolute ceiling. Part-time: strict 15 + 3. Full-time: no maximum. */
-export function getMaxTotal(status, preps) {
-  if (status === 'part-time') return 15 + PARTTIME_BUFFER
-  return Infinity
+/** Absolute ceiling. Part-time: strict cap + buffer. Full-time: no maximum. */
+export function getMaxTotal(status, _preps, policy) {
+  return computeMaxTotal(status, policy)
 }
 
 export function sumDeload(items) {

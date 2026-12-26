@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuth } from './hooks/useAuth'
 import { useSolverPolling } from './hooks/useSolverPolling'
 import { useSolverFavicon } from './hooks/useSolverFavicon'
+import { useSchedulingPolicy } from './hooks/useSchedulingPolicy'
 
 import LoginPage          from './pages/LoginPage'
 import AdminLayout        from './components/admin/AdminLayout'
@@ -92,6 +93,7 @@ function RequireCoordinator({ children }) {
 export default function App() {
   useSolverPolling()
   useSolverFavicon()
+  useSchedulingPolicy()
 
   return (
     <>

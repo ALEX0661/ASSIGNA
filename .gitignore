@@ -16,7 +16,17 @@ dist/
 firebase.json
 .firebaserc
 venv/
-# Ignore temporary scripts in root
+.venv/
+.pytest_cache/
+.firebase/
+.vscode/
+.kiro/
+.DS_Store
+Thumbs.db
+# Ignore temporary scripts, promo media, and manuscripts
 /*.py
+*.docx
 ASSIGNA - Manuscript.docx
 firebase-debug.log*
+scripts/demo-video/
+scripts/assigna-promo/

@@ -18,6 +18,7 @@ import ActivityHistoryModal from '../../components/common/ActivityHistoryModal'
 import { compressAvatarImage } from '../../utils/compressImage'
 import { useAuth } from '../../hooks/useAuth'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { useSchedulingPolicy } from '../../hooks/useSchedulingPolicy'
 
 const TOUR_SEEN_KEY = 'adminFacultyDetail_tourSeen'
 function isOnboardingCompleted() {
@@ -177,15 +178,16 @@ export default function FacultyDetailPage() {
   }, [pageLoading])
 
   // ── Derived ───────────────────────────────────────────────────────────────────
+  const { policy: _schedPolicy } = useSchedulingPolicy()
   const uniqueSpecs   = useMemo(() => dedupeSpecs(form.specializations), [form.specializations])
   const specCount     = uniqueSpecs.length
   const assignedCount = scheduleAssignments ?? 0
-  const effectiveCap  = getEffectiveMaxUnits(form.status, assignedCount)
-  const tierLabel     = getTierLabel(form.status, assignedCount)
+  const effectiveCap  = getEffectiveMaxUnits(form.status, assignedCount, _schedPolicy)
+  const tierLabel     = getTierLabel(form.status, assignedCount, _schedPolicy)
   const teachingUnits = scheduleUnits ?? (form.units || 0)
   const deloadUnits   = sumDeload(form.deloading)
   const displayUnits  = teachingUnits + deloadUnits            // teaching + deloading
-  const maxTotal      = getMaxTotal(form.status, assignedCount) // regular cap + allowed excess
+  const maxTotal      = getMaxTotal(form.status, assignedCount, _schedPolicy) // regular cap + allowed excess
   const excessUnits   = Math.max(0, displayUnits - effectiveCap)
   const isOverloaded  = displayUnits > maxTotal
   const loadPct       = Math.min(100, (displayUnits / effectiveCap) * 100)

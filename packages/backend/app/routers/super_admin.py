@@ -293,7 +293,7 @@ def _sync_faculty_profile(
             "archived": False,
             "accountDisabled": disabled,
             "units": 0.0,
-            "max_units": float(compute_effective_max_units(emp_status, 0)),
+            "max_units": float(compute_effective_max_units(emp_status, 0, department=dept)),
             "specializations": [],
             "preferredDays": [],
             "preferredTimeStart": 7.0,

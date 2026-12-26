@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { useIsMobile } from '../../hooks/useIsMobile'
 import { getLoadPlan } from '../../services/api'
 import { buildSpecLookup, surnameOf } from '../../pages/admin/parts/loadPlan/loadPlanLogic'
+import { getLunchWindow, fmtWindowFull } from '../../utils/workloadRules'
 import ManualSavepoints from './ManualSavepoints'
 import ManualFacultyPicker from './ManualFacultyPicker'
 import ReadinessInfoBadge from '../common/ReadinessInfoBadge'
@@ -2184,15 +2185,19 @@ export default function ManualPlacementModal({
                           />
                         ))}
 
-                        {11.5 >= startHr && 12.5 <= endHr && (
-                          <div
-                            title="Lunch break (11:30 AM – 12:30 PM)"
-                            style={{
-                              position: 'absolute', top: (11.5 - startHr) * HOUR_PX, height: HOUR_PX, left: 0, right: 0,
-                              background: 'repeating-linear-gradient(135deg, rgba(245,158,11,.10), rgba(245,158,11,.10) 5px, transparent 5px, transparent 10px)',
-                            }}
-                          />
-                        )}
+                        {(() => {
+                          const lw = getLunchWindow(rd?.policy)
+                          if (!(lw.start >= startHr && lw.end <= endHr)) return null
+                          return (
+                            <div
+                              title={`Lunch break (${fmtWindowFull(lw.start, lw.end)})`}
+                              style={{
+                                position: 'absolute', top: (lw.start - startHr) * HOUR_PX, height: Math.max(12, lw.duration * HOUR_PX), left: 0, right: 0,
+                                background: 'repeating-linear-gradient(135deg, rgba(245,158,11,.10), rgba(245,158,11,.10) 5px, transparent 5px, transparent 10px)',
+                              }}
+                            />
+                          )
+                        })()}
 
                         {dayExisting.map((ev, i) => {
                           const { start, end } = parsePeriodHours(ev.period)

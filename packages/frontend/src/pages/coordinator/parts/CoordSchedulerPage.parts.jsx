@@ -28,7 +28,8 @@ import * as planSync from '../../../utils/manualPlansSync'
 import TimeGrid from '../../../components/schedule-view/TimeGrid'
 import { buildConflictMap, isOnlineRoom, joinAdjacentHalves } from '../../../components/schedule-view/svHelpers'
 import roomsIcon from '../../../assets/ROOMS.png'
-import { ALL_DAYS, CATEGORY_KEYS, CATEGORY_META, LUNCH_START, LUNCH_END, describeCategory, fmtHourSlot, timeWindow } from '../../../components/admin/policyHelpers'
+import { ALL_DAYS, CATEGORY_KEYS, CATEGORY_META, describeCategory, fmtHourSlot, timeWindow } from '../../../components/admin/policyHelpers'
+import { getLunchWindow, setActiveSchedulingPolicy } from '../../../utils/workloadRules'
 import ReadinessInfoBadge from '../../../components/common/ReadinessInfoBadge'
 import { summarizeReadinessCheck, summarizeRecommendation } from '../../../utils/readinessSummary'
 
@@ -1119,7 +1120,7 @@ export function classifyCode(code, policy) {
   return 'MAJORS';
 }
 
-export function policyPool(cat, activeDays, startT, endT, nRooms, durSlots) {
+export function policyPool(cat, activeDays, startT, endT, nRooms, durSlots, lunchStart = 11.5, lunchEnd = 12.5) {
   const durH = Math.max(1, durSlots) / 2;
   let days;
   if (cat.mode === 'templates') {
@@ -1136,7 +1137,7 @@ export function policyPool(cat, activeDays, startT, endT, nRooms, durSlots) {
   const win = timeWindow(cat, startT, endT);
   if (win && cat.timeStrength === 'only') base = base.filter(t => win[0] <= t && t < win[1]);
   let after = base;
-  if (cat.strictLunch) after = base.filter(t => t + durH <= LUNCH_START + 1e-9 || t >= LUNCH_END - 1e-9);
+  if (cat.strictLunch) after = base.filter(t => t + durH <= lunchStart + 1e-9 || t >= lunchEnd - 1e-9);
   let perDay = 0;
   if (fixed) {
     perDay = after.length;
@@ -1149,7 +1150,7 @@ export function policyPool(cat, activeDays, startT, endT, nRooms, durSlots) {
   let why = null;
   if (!days.length) why = 'none of its allowed days or day templates are active this term';
   else if (!base.length) why = 'no start time fits inside the operating hours and its time-of-day rule';
-  else if (!after.length) why = `every start time runs into the ${fmtHourSlot(LUNCH_START)} to ${fmtHourSlot(LUNCH_END)} lunch break and \u201cnever overlap lunch\u201d is on`;
+  else if (!after.length) why = `every start time runs into the ${fmtHourSlot(lunchStart)} to ${fmtHourSlot(lunchEnd)} lunch break and \u201cnever overlap lunch\u201d is on`;
   return { days, startsAll: base, starts: after, perDay, positions: days.length * perDay * Math.max(nRooms, 1), why };
 }
 
@@ -1181,6 +1182,8 @@ export function CoordinatorCheckPanel({ semester, masterEvents }) {
       const commitsByFac = commitsRes?.byFaculty || {};
       const committedProgs = Array.isArray(commitsRes?.approvedPrograms) ? commitsRes.approvedPrograms : [];
       const policy = policyRes?.policy || policyRes || settings?.policy || null;
+      if (policy) setActiveSchedulingPolicy(policy);
+      const lunchWin = getLunchWindow(policy);
       const policyCats = policy?.categories || null;
       const roomHoursBooked = summarizeRoomHours(masterEvents);
 
@@ -1279,8 +1282,8 @@ export function CoordinatorCheckPanel({ semester, masterEvents }) {
       const effectiveLabRoomNames = selectedLab.length > 0 ? selectedLab : systemLabRoomNames;
       const effectiveLecRooms = effectiveLecRoomNames.length;
       const effectiveLabRooms = effectiveLabRoomNames.length;
-      const usableLecHours = Math.max(1, hoursPerDay - strictLecShare);                                  // 1h of lunch x share of strict demand
-      const usableLabHours = Math.max(1, hoursPerDay - (policyCats?.MAJORS?.strictLunch ? 1 : 0));
+      const usableLecHours = Math.max(1, hoursPerDay - lunchWin.duration * strictLecShare);
+      const usableLabHours = Math.max(1, hoursPerDay - (policyCats?.MAJORS?.strictLunch ? lunchWin.duration : 0));
       const lecCapacityHours = effectiveLecRooms * activeDays * usableLecHours;
       const labCapacityHours = effectiveLabRooms * activeDays * usableLabHours;
       const lecFallback = selectedLec.length === 0 && systemLecRooms > 0;
@@ -1537,7 +1540,7 @@ export function CoordinatorCheckPanel({ semester, masterEvents }) {
       // ── Policy checks (ported from the admin readiness) ──
       if (policyCats) {
         const nLecRooms = Math.max(effectiveLecRooms, 1);
-        const lunchTxt = `${fmtHourSlot(LUNCH_START)} to ${fmtHourSlot(LUNCH_END)}`;
+        const lunchTxt = `${fmtHourSlot(lunchWin.start)} to ${fmtHourSlot(lunchWin.end)}`;
         const poolCache = {};
         const poolPct = {};
         const poolIds = { NSTP: 'nstp_slots', GEC: 'gec_slots', PE: 'pe_placement' };
@@ -1551,7 +1554,7 @@ export function CoordinatorCheckPanel({ semester, masterEvents }) {
           const label = cat.label || CATEGORY_META[key]?.title || key;
           const durs = st.durs.length ? st.durs : [3];
           const typ = Math.max(1, Math.round(durs.reduce((a, b) => a + b, 0) / durs.length));
-          const pool = policyPool(cat, settings?.days?.length ? settings.days : ALL_DAYS.slice(0, 6), startT, endT, nLecRooms, typ);
+          const pool = policyPool(cat, settings?.days?.length ? settings.days : ALL_DAYS.slice(0, 6), startT, endT, nLecRooms, typ, lunchWin.start, lunchWin.end);
           poolCache[key] = pool;
           const needed = st.needed;
           const positions = pool.positions;
@@ -1587,14 +1590,14 @@ export function CoordinatorCheckPanel({ semester, masterEvents }) {
           const label = cat.label || CATEGORY_META[key]?.title || key;
           const durs = st.durs.length ? st.durs : [3];
           const typ = Math.max(1, Math.round(durs.reduce((a, b) => a + b, 0) / durs.length));
-          const pool = poolCache[key] || policyPool(cat, settings?.days?.length ? settings.days : ALL_DAYS.slice(0, 6), startT, endT, nLecRooms, typ);
+          const pool = poolCache[key] || policyPool(cat, settings?.days?.length ? settings.days : ALL_DAYS.slice(0, 6), startT, endT, nLecRooms, typ, lunchWin.start, lunchWin.end);
           const before = pool.startsAll.length;
           const after = pool.starts.length;
           const hasFull = cat.mode === 'templates' && (cat.templates || []).some(t => t.layout === 'full');
           let longAfter = null;
           if (hasFull && st.maxTotal) {
             const longH = st.maxTotal / 2;
-            longAfter = pool.startsAll.filter(t => t + longH <= LUNCH_START + 1e-9 || t >= LUNCH_END - 1e-9).length;
+            longAfter = pool.startsAll.filter(t => t + longH <= lunchWin.start + 1e-9 || t >= lunchWin.end - 1e-9).length;
           }
           let status, detail;
           if (after === 0) {

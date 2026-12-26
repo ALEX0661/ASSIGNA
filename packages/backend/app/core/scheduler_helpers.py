@@ -481,8 +481,11 @@ def events_to_pre_booked_load(events, department: str = "CCS"):
     Merged classes (same faculty, day, room, period, code) count once.
     """
     from app.core.unit_balancing import (
-        prep_key, build_title_map, REGULAR_START, REGULAR_END,
+        prep_key, build_title_map, get_workload_config,
     )
+    wl = get_workload_config(department=department)
+    reg_start = float(wl["regularStart"])
+    reg_end = float(wl["regularEnd"])
     title_map = build_title_map(department=department)
     out = {}
     seen = set()
@@ -515,7 +518,7 @@ def events_to_pre_booked_load(events, department: str = "CCS"):
         parts = str(period).split(' - ')
         if len(parts) == 2:
             start_h, end_h = _parse_time_str(parts[0]), _parse_time_str(parts[1])
-            if end_h <= REGULAR_START + eps or start_h >= REGULAR_END - eps:
+            if end_h <= reg_start + eps or start_h >= reg_end - eps:
                 inside = False
 
         entry["units"] += units

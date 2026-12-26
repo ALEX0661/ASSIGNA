@@ -49,13 +49,9 @@ from app.core.firebase import db, get_courses, get_days, get_time, load_all_cach
 from app.core.scheduler_helpers import SchedulingPhase
 from app.core.scheduling_policy import DEFAULT_POLICY, classify_course_code, compile_category, get_policy
 from app.core.unit_balancing import (
-    FULLTIME_TIERS,
-    PARTTIME_BUFFER,
-    PARTTIME_CAP,
-    REGULAR_END,
-    REGULAR_START,
     compute_load_limits,
     deload_total,
+    get_workload_config,
     is_part_time_status,
 )
 
@@ -161,18 +157,21 @@ def delete_plan(department: str, semester: str | None, *, program: str | None = 
 
 
 def outside_window_capacity(department: str) -> dict[str, float]:
-    """Weekly hours in the department schedule grid outside [REGULAR_START, REGULAR_END)."""
+    """Weekly hours in the department schedule grid outside [regularStart, regularEnd)."""
     dept = effective_dept(department)
     time_cfg = get_time(dept) or {}
     days = get_days(dept) or []
+    wl = get_workload_config(department=dept)
+    reg_start = float(wl["regularStart"])
+    reg_end = float(wl["regularEnd"])
     try:
         start_t = float(time_cfg.get("start_time", 7.0))
         end_t = float(time_cfg.get("end_time", 21.0))
     except (TypeError, ValueError):
         start_t, end_t = 7.0, 21.0
 
-    early = max(0.0, min(end_t, REGULAR_START) - start_t)
-    late = max(0.0, end_t - max(start_t, REGULAR_END))
+    early = max(0.0, min(end_t, reg_start) - start_t)
+    late = max(0.0, end_t - max(start_t, reg_end))
     per_day = round(early + late, 2)
     n_days = len(days)
     total_outside = round(per_day * n_days, 2)
@@ -181,9 +180,12 @@ def outside_window_capacity(department: str) -> dict[str, float]:
         "days_count": n_days,
         "start_time": start_t,
         "end_time": end_t,
+        "regular_start": reg_start,
+        "regular_end": reg_end,
         "daily_outside_hours": per_day,
         "weekly_outside_hours": total_outside,
         "weekly_grid_hours": total_grid,
+        "workload": wl,
     }
 
 
@@ -359,6 +361,7 @@ def faculty_summary(
         _assigner._course_title_map = _assigner._build_title_map()
 
     cap_info = outside_window_capacity(dept)
+    wl = cap_info["workload"]
     out_cap = cap_info["weekly_outside_hours"]
     clean_entries = normalize_plan_entries(entries)
     sec_by_id = {s["id"]: s for s in sections}
@@ -387,13 +390,13 @@ def faculty_summary(
         preps = sorted(set(prior_preps) | {s["prep"] for s in my_secs})
         prep_count = len(preps)
 
-        limits = compute_load_limits(status, prep_count, deload)
+        limits = compute_load_limits(status, prep_count, deload, workload=wl)
         regular_cap = limits["regular_cap"]
         regular_room = round(limits["teach_regular"], 2)
         excess = round(max(0.0, units - regular_room), 2)
-        inside_allowance = 0.0 if part_time else FULLTIME_INSIDE_EXCESS_ALLOWANCE
+        inside_allowance = 0.0 if part_time else float(wl["fullTimeInsideExcess"])
         outside_required = 0.0 if part_time else round(max(0.0, excess - inside_allowance), 2)
-        pt_hard_max = round(PARTTIME_CAP + PARTTIME_BUFFER, 2) if part_time else None
+        pt_hard_max = round(float(wl["partTimeCap"]) + float(wl["partTimeBuffer"]), 2) if part_time else None
         total_with_deload = round(units + deload, 2)
         over_outside_cap = (not part_time) and (outside_required > out_cap + 1e-6)
         pt_exceeded = part_time and (total_with_deload > pt_hard_max + 1e-6)
@@ -473,13 +476,15 @@ def validate_plan(
                 ),
             })
         if row["overOutsideCapacity"]:
+            rs_lbl = f"{cap_info['regular_start']:g}"
+            re_lbl = f"{cap_info['regular_end']:g}"
             issues.append({
                 "severity": "error",
                 "kind": "outside_capacity",
                 "faculty": name,
                 "message": (
-                    f"{name} requires {row['outsideRequired']:g} units outside 8–5, which exceeds "
-                    f"the {row['outsideCapacity']:g} weekly outside-8–5 hours available."
+                    f"{name} requires {row['outsideRequired']:g} units outside {rs_lbl}–{re_lbl}, which exceeds "
+                    f"the {row['outsideCapacity']:g} weekly outside-window hours available."
                 ),
             })
         if row["overTargetPreps"]:
@@ -603,18 +608,28 @@ def suggest_plan(
         }
 
     if workers is None:
-        workers = max(1, min(os.cpu_count() or 2, 4))
+        env_workers = os.getenv("ORTOOLS_WORKERS", "").strip()
+        if env_workers.isdigit() and int(env_workers) >= 1:
+            workers = min(int(env_workers), 4)
+        else:
+            workers = max(1, min(os.cpu_count() or 2, 4))
 
     target = max(1, min(6, int(target_preps or TARGET_PREPS_DEFAULT)))
     cap_info = outside_window_capacity(dept)
+    wl = cap_info["workload"]
     out_cap_q = _q(cap_info["weekly_outside_hours"])
     grid_max_q = _q(cap_info["weekly_grid_hours"])
-    allow_q = _q(FULLTIME_INSIDE_EXCESS_ALLOWANCE)
-    pt_hard_q = _q(PARTTIME_CAP + PARTTIME_BUFFER)
+    allow_q = _q(float(wl["fullTimeInsideExcess"]))
+    pt_cap = float(wl["partTimeCap"])
+    pt_hard_q = _q(pt_cap + float(wl["partTimeBuffer"]))
 
     fidx = {f["name"]: i for i, f in enumerate(facs)}
     part_flags = [is_part_time_status(f.get("status")) for f in facs]
-    tiers = sorted(FULLTIME_TIERS)  # [(1, 24.0), (3, 21.0), (5, 18.0)]
+    tiers = [
+        (1, float(wl["fullTimeTier1Cap"])),
+        (3, float(wl["fullTimeTier2Cap"])),
+        (5, float(wl["fullTimeTier3Cap"])),
+    ]
 
     # Identify locked sections
     locked_fi: dict[int, int] = {}
@@ -754,7 +769,7 @@ def suggest_plan(
         obj_terms.append(W_OVER_TARGET_PREPS * over_target)
 
         if part:
-            tr = max(0, _q(PARTTIME_CAP) - deload_q)
+            tr = max(0, _q(pt_cap) - deload_q)
             hard_pt = max(pt_hard_q, locked_here + deload_q)
             m.Add(teach + deload_q <= hard_pt)
         else:

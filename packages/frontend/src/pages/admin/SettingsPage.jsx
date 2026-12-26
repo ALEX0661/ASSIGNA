@@ -2,6 +2,8 @@ import { useEffect, useState, useMemo, useCallback } from 'react'
 import { getDays, saveDays, getTime, saveTime, getSchedulingPolicy, saveSchedulingPolicy } from '../../services/api'
 import { useUnsavedChangesGuard } from '../../hooks/useUnsavedChangesGuard'
 import { useTour } from '../../hooks/useTour.jsx'
+import { emitSchedulingPolicyUpdated } from '../../hooks/useSchedulingPolicy'
+import { DEFAULT_LUNCH, DEFAULT_WORKLOAD, getLunchWindow, getWorkloadRules, fmtWindowFull } from '../../utils/workloadRules'
 import UnsavedChangesModal from '../../components/common/UnsavedChangesModal'
 import SchedulingPolicyCard from '../../components/admin/SchedulingPolicyCard'
 import DepartmentSettingsCard from '../../components/admin/DepartmentSettingsCard'
@@ -263,9 +265,19 @@ export default function SettingsPage() {
       content: 'Set when the day opens and closes. Everything in between is split into 30-minute slots the scheduler can use.',
     },
     {
+      target: '#tour-stg-lunch',
+      title: 'Lunch break',
+      content: 'Configure your department’s midday break (for example 11:30 AM–12:30 PM or 12:00 PM–1:00 PM). Used by the scheduler, manual placement, room usage, and policy checks.',
+    },
+    {
       target: '#tour-stg-unit-hours',
       title: 'Unit-to-hour conversion',
       content: 'Adjust how many weekly contact hours each lecture unit or lab unit counts for (default: 1h lecture, 3h lab). Used by the solver, Load Plan, and Readiness checks.',
+    },
+    {
+      target: '#tour-stg-workload',
+      title: 'Faculty workload caps & working hours',
+      content: 'Set full-time prep tiers, part-time ceiling and buffer, inside-window excess allowance, and standard working hours. Changes sync across Dean, Program Chair, Faculty, Load Plan, and PDF exports.',
     },
     {
       target: '#tour-stg-policy',
@@ -344,9 +356,32 @@ export default function SettingsPage() {
   const notes = issues.filter(i => i.level === 'warn')
   const daysIssues = issues.filter(i => i.scope === 'days')
   const timeIssues = issues.filter(i => i.scope === 'time')
+  const lunchIssues = issues.filter(i => i.scope === 'lunch')
+  const workloadIssues = issues.filter(i => i.scope === 'workload')
   const policyIssues = issues.filter(i => i.scope === 'policy')
 
-  const dirtyLabels = [daysChanged && 'days', timeChanged && 'hours', policyChanged && 'placement rules'].filter(Boolean)
+  const lunchChanged = useMemo(() => {
+    if (!policy || !originalPolicy) return false
+    return (policy.lunchStart ?? DEFAULT_LUNCH.start) !== (originalPolicy.lunchStart ?? DEFAULT_LUNCH.start)
+      || (policy.lunchEnd ?? DEFAULT_LUNCH.end) !== (originalPolicy.lunchEnd ?? DEFAULT_LUNCH.end)
+  }, [policy, originalPolicy])
+  const workloadChanged = useMemo(() => {
+    if (!policy || !originalPolicy) return false
+    return JSON.stringify(getWorkloadRules(policy)) !== JSON.stringify(getWorkloadRules(originalPolicy))
+  }, [policy, originalPolicy])
+  const rulesOnlyChanged = policyChanged && JSON.stringify(policy?.categories) !== JSON.stringify(originalPolicy?.categories)
+  const unitHoursChanged = policyChanged && (
+    (policy?.lectureHoursPerUnit ?? 1) !== (originalPolicy?.lectureHoursPerUnit ?? 1)
+    || (policy?.labHoursPerUnit ?? 3) !== (originalPolicy?.labHoursPerUnit ?? 3)
+  )
+  const dirtyLabels = [
+    daysChanged && 'days',
+    timeChanged && 'hours',
+    lunchChanged && 'lunch break',
+    unitHoursChanged && 'unit hours',
+    workloadChanged && 'workload caps',
+    rulesOnlyChanged && 'placement rules',
+  ].filter(Boolean)
 
   function discardAll() {
     setDays([...originalDays])
@@ -414,7 +449,8 @@ export default function SettingsPage() {
         const final = res?.policy || policy
         setPolicy(final)
         setOriginalPolicy(JSON.parse(JSON.stringify(final)))
-        saved.push('placement rules')
+        emitSchedulingPolicyUpdated(final)
+        saved.push('department rules')
       }
     } catch (err) {
       const lines = errorLines(err)
@@ -460,7 +496,7 @@ export default function SettingsPage() {
               <ul style={{ margin: '10px 0 0', paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5, color: G.ink }}>
                 {[...blocking, ...notes].map(i => (
                   <li key={i.id}>
-                    <strong style={{ color: i.level === 'error' ? RED : AMBER }}>{i.scope === 'policy' ? `${CATEGORY_META[i.cat]?.title || i.cat}: ` : i.scope === 'days' ? 'Days: ' : 'Hours: '}</strong>
+                    <strong style={{ color: i.level === 'error' ? RED : AMBER }}>{i.scope === 'policy' ? `${CATEGORY_META[i.cat]?.title || i.cat}: ` : i.scope === 'days' ? 'Days: ' : i.scope === 'lunch' ? 'Lunch: ' : i.scope === 'workload' ? 'Workload: ' : 'Hours: '}</strong>
                     {i.message}
                     {i.fix && <button type="button" className="pc-link" style={{ marginLeft: 8 }} onClick={() => applyFix(i)}>{i.fixLabel || 'Fix it'}</button>}
                   </li>
@@ -556,6 +592,90 @@ export default function SettingsPage() {
 
             <div style={{ height: 1, background: G.borderLight }} />
 
+            {/* Lunch break */}
+            <div id="tour-stg-lunch">
+              <SubHead
+                title="Lunch break"
+                tip={(
+                  <InfoTip title="Lunch break" example="Use 11:30 AM – 12:30 PM or 12:00 PM – 1:00 PM depending on your college schedule.">
+                    Defines the midday break used by the solver (when “Never overlap lunch” is enabled), Manual Placement shading, policy audit, and room capacity estimates.
+                  </InfoTip>
+                )}
+                right={!loading && policy && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {[[11.5, 12.5, '11:30 AM – 12:30 PM'], [12.0, 13.0, '12:00 PM – 1:00 PM']].map(([ls, le, lbl]) => {
+                      const active = (policy.lunchStart ?? DEFAULT_LUNCH.start) === ls && (policy.lunchEnd ?? DEFAULT_LUNCH.end) === le
+                      return (
+                        <button
+                          key={lbl}
+                          type="button"
+                          onClick={() => {
+                            setServerErrors(s => ({ ...s, policy: [] }))
+                            setPolicy(p => p ? { ...p, lunchStart: ls, lunchEnd: le } : p)
+                          }}
+                          style={{
+                            padding: '5px 10px', borderRadius: 8, fontSize: 11.5, fontWeight: 700, cursor: 'pointer', fontFamily: 'inherit',
+                            border: `1px solid ${active ? G.meadow : G.border}`,
+                            background: active ? G.meadowSoft : G.surface,
+                            color: active ? 'var(--meadow-text)' : G.muted,
+                          }}
+                        >
+                          {lbl}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', gap: 16 }}>
+                <div>
+                  <label htmlFor="stg-lunch-start" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>Lunch starts</label>
+                  {loading || !policy ? <Skel h={38} r={10} /> : (
+                    <select
+                      id="stg-lunch-start"
+                      className={`cp-sel${lunchIssues.some(i => i.level === 'error') ? ' bad' : ''}`}
+                      value={Number(policy.lunchStart ?? DEFAULT_LUNCH.start)}
+                      onChange={e => {
+                        const v = parseFloat(e.target.value)
+                        setServerErrors(s => ({ ...s, policy: [] }))
+                        setPolicy(p => p ? { ...p, lunchStart: v } : p)
+                      }}
+                    >
+                      {Array.from({ length: 48 }, (_, i) => i * 0.5).map(h => <option key={h} value={h}>{fmt12(h)}</option>)}
+                    </select>
+                  )}
+                </div>
+                <div>
+                  <label htmlFor="stg-lunch-end" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>Lunch ends</label>
+                  {loading || !policy ? <Skel h={38} r={10} /> : (
+                    <select
+                      id="stg-lunch-end"
+                      className={`cp-sel${lunchIssues.some(i => i.level === 'error') ? ' bad' : ''}`}
+                      value={Number(policy.lunchEnd ?? DEFAULT_LUNCH.end)}
+                      onChange={e => {
+                        const v = parseFloat(e.target.value)
+                        setServerErrors(s => ({ ...s, policy: [] }))
+                        setPolicy(p => p ? { ...p, lunchEnd: v } : p)
+                      }}
+                    >
+                      {Array.from({ length: 48 }, (_, i) => (i + 1) * 0.5).map(h => <option key={h} value={h}>{fmt12(h)}</option>)}
+                    </select>
+                  )}
+                </div>
+              </div>
+              {!loading && policy && !lunchIssues.some(i => i.level === 'error') && (() => {
+                const lw = getLunchWindow(policy)
+                return (
+                  <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 10, background: G.bg, border: `1px solid ${G.borderLight}`, fontSize: 12, color: G.muted }}>
+                    Midday break: <strong style={{ color: G.ink }}>{fmtWindowFull(lw.start, lw.end)}</strong> ({lw.duration} {lw.duration === 1 ? 'hour' : 'hours'}).
+                  </div>
+                )
+              })()}
+              {!loading && <Notes items={lunchIssues} />}
+            </div>
+
+            <div style={{ height: 1, background: G.borderLight }} />
+
             <div id="tour-stg-unit-hours">
               <SubHead
                 title="Unit-to-hour conversion"
@@ -622,7 +742,214 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        {/* ═════════ Card 2: Placement rules ═════════ */}
+        {/* ═════════ Card 2: Faculty Workload Caps & Working Hours ═════════ */}
+        {(() => {
+          const wl = getWorkloadRules(policy)
+          const rawWl = policy?.workload || DEFAULT_WORKLOAD
+          const isDefaultWl = JSON.stringify(wl) === JSON.stringify({ ...DEFAULT_WORKLOAD, partTimeHardMax: DEFAULT_WORKLOAD.partTimeCap + DEFAULT_WORKLOAD.partTimeBuffer })
+          const setWl = (field, value) => {
+            setServerErrors(s => ({ ...s, policy: [] }))
+            setPolicy(p => p ? { ...p, workload: { ...DEFAULT_WORKLOAD, ...(p.workload || {}), [field]: value } } : p)
+          }
+          const earlyH = Math.max(0, Math.min(endHour, wl.regularStart) - startHour)
+          const lateH = Math.max(0, endHour - Math.max(startHour, wl.regularEnd))
+          const dailyOutside = Math.round((earlyH + lateH) * 100) / 100
+          const weeklyOutside = Math.round(dailyOutside * days.length * 100) / 100
+          const wlBad = workloadIssues.some(i => i.level === 'error')
+          const inputStyle = {
+            width: '100%', boxSizing: 'border-box', padding: '9px 12px', borderRadius: 10,
+            border: `1px solid ${G.border}`, background: 'var(--surface)', color: G.ink,
+            fontFamily: "'Inter', sans-serif", fontSize: 13, fontWeight: 700, outline: 'none',
+          }
+          return (
+            <div id="tour-stg-workload" className="stg-card">
+              <div className="stg-card-head">
+                <div className="stg-icon-box" style={{ background: G.meadowSoft, border: `1px solid ${G.meadowBorder}`, color: 'var(--meadow-text)' }}>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                </div>
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <div style={{ fontSize: 16, fontWeight: 800, color: G.ink }}>Faculty workload caps & working hours</div>
+                  <div style={{ fontSize: 12.5, color: G.muted, marginTop: 2 }}>Institutional unit limits and standard window synced across Dean, Program Chair, Faculty, Load Plan, and exports.</div>
+                </div>
+                {!loading && policy && !isDefaultWl && (
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    style={{ padding: '6px 12px', fontSize: 12 }}
+                    onClick={() => {
+                      setServerErrors(s => ({ ...s, policy: [] }))
+                      setPolicy(p => p ? { ...p, workload: { ...DEFAULT_WORKLOAD } } : p)
+                    }}
+                  >
+                    Reset defaults
+                  </button>
+                )}
+              </div>
+
+              <div className="stg-card-body" style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+                {/* Full-time prep tiers */}
+                <div>
+                  <SubHead
+                    title="Full-time regular caps (by prep count)"
+                    tip={(
+                      <InfoTip title="Prep tiers" example="Default: 24u (1–2 unique titles), 21u (3–4), 18u (5+). Must decrease or stay equal as preps increase.">
+                        One prep equals one unique course title (not course code). Administrative deloading is subtracted from the regular cap.
+                      </InfoTip>
+                    )}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))', gap: 14 }}>
+                    {[
+                      ['fullTimeTier1Cap', '1–2 preps (units)'],
+                      ['fullTimeTier2Cap', '3–4 preps (units)'],
+                      ['fullTimeTier3Cap', '5+ preps (units)'],
+                    ].map(([field, label]) => (
+                      <div key={field}>
+                        <label htmlFor={`stg-wl-${field}`} style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>{label}</label>
+                        {loading || !policy ? <Skel h={38} r={10} /> : (
+                          <input
+                            id={`stg-wl-${field}`}
+                            type="number"
+                            min={3}
+                            max={48}
+                            step={0.5}
+                            style={inputStyle}
+                            value={rawWl[field] ?? DEFAULT_WORKLOAD[field]}
+                            onChange={e => setWl(field, e.target.value === '' ? '' : parseFloat(e.target.value))}
+                          />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ height: 1, background: G.borderLight }} />
+
+                {/* Part-time ceiling & inside excess allowance */}
+                <div>
+                  <SubHead
+                    title="Part-time ceiling & excess allowance"
+                    tip={(
+                      <InfoTip title="Part-time & excess rules" example="Part-time default: 15u + 3u buffer = 18u hard ceiling. Full-time excess beyond 6u must sit outside standard hours.">
+                        Part-time faculty cannot exceed their regular cap plus buffer (deloading included). Full-time faculty have no hard max, but excess past the inside allowance must go outside standard working hours.
+                      </InfoTip>
+                    )}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))', gap: 14 }}>
+                    <div>
+                      <label htmlFor="stg-wl-ptCap" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>Part-time regular cap</label>
+                      {loading || !policy ? <Skel h={38} r={10} /> : (
+                        <input
+                          id="stg-wl-ptCap"
+                          type="number"
+                          min={1}
+                          max={36}
+                          step={0.5}
+                          style={inputStyle}
+                          value={rawWl.partTimeCap ?? DEFAULT_WORKLOAD.partTimeCap}
+                          onChange={e => setWl('partTimeCap', e.target.value === '' ? '' : parseFloat(e.target.value))}
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label htmlFor="stg-wl-ptBuf" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>
+                        Part-time buffer
+                      </label>
+                      {loading || !policy ? <Skel h={38} r={10} /> : (
+                        <>
+                          <input
+                            id="stg-wl-ptBuf"
+                            type="number"
+                            min={0}
+                            max={12}
+                            step={0.5}
+                            style={inputStyle}
+                            value={rawWl.partTimeBuffer ?? DEFAULT_WORKLOAD.partTimeBuffer}
+                            onChange={e => setWl('partTimeBuffer', e.target.value === '' ? '' : parseFloat(e.target.value))}
+                          />
+                          <div style={{ fontSize: 11.5, color: G.muted, marginTop: 5 }}>
+                            Hard ceiling: <strong style={{ color: G.ink }}>{wl.partTimeHardMax}u</strong>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                    <div>
+                      <label htmlFor="stg-wl-inAllow" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>
+                        Full-time excess inside window
+                      </label>
+                      {loading || !policy ? <Skel h={38} r={10} /> : (
+                        <input
+                          id="stg-wl-inAllow"
+                          type="number"
+                          min={0}
+                          max={24}
+                          step={0.5}
+                          style={inputStyle}
+                          value={rawWl.fullTimeInsideExcess ?? DEFAULT_WORKLOAD.fullTimeInsideExcess}
+                          onChange={e => setWl('fullTimeInsideExcess', e.target.value === '' ? '' : parseFloat(e.target.value))}
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ height: 1, background: G.borderLight }} />
+
+                {/* Standard working window */}
+                <div>
+                  <SubHead
+                    title="Standard working hours"
+                    tip={(
+                      <InfoTip title="Standard working window" example="Default: 8:00 AM to 5:00 PM. Classes ending by 8:00 AM or starting at/after 5:00 PM count as outside.">
+                        Used to classify full-time excess teaching load as inside vs outside regular hours across the solver, Load Plan, Manual Placement, Faculty Profile, and PDF load sheet.
+                      </InfoTip>
+                    )}
+                  />
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', gap: 16 }}>
+                    <div>
+                      <label htmlFor="stg-wl-regStart" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>Starts at</label>
+                      {loading || !policy ? <Skel h={38} r={10} /> : (
+                        <select
+                          id="stg-wl-regStart"
+                          className={`cp-sel${wlBad ? ' bad' : ''}`}
+                          value={Number(rawWl.regularStart ?? DEFAULT_WORKLOAD.regularStart)}
+                          onChange={e => setWl('regularStart', parseFloat(e.target.value))}
+                        >
+                          {Array.from({ length: 48 }, (_, i) => i * 0.5).map(h => <option key={h} value={h}>{fmt12(h)}</option>)}
+                        </select>
+                      )}
+                    </div>
+                    <div>
+                      <label htmlFor="stg-wl-regEnd" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: G.ink, marginBottom: 6 }}>Ends at</label>
+                      {loading || !policy ? <Skel h={38} r={10} /> : (
+                        <select
+                          id="stg-wl-regEnd"
+                          className={`cp-sel${wlBad ? ' bad' : ''}`}
+                          value={Number(rawWl.regularEnd ?? DEFAULT_WORKLOAD.regularEnd)}
+                          onChange={e => setWl('regularEnd', parseFloat(e.target.value))}
+                        >
+                          {Array.from({ length: 48 }, (_, i) => (i + 1) * 0.5).map(h => <option key={h} value={h}>{fmt12(h)}</option>)}
+                        </select>
+                      )}
+                    </div>
+                  </div>
+                  {!loading && policy && !wlBad && (
+                    <div style={{ marginTop: 12, padding: '10px 14px', borderRadius: 10, background: G.bg, border: `1px solid ${G.borderLight}`, fontSize: 12, color: G.muted, lineHeight: 1.45 }}>
+                      Outside-window capacity:{' '}
+                      <strong style={{ color: G.ink }}>{dailyOutside}h/day</strong> ({earlyH}h before {fmt12(wl.regularStart)}, {lateH}h after {fmt12(wl.regularEnd)})
+                      {' '}&middot; <strong style={{ color: G.ink }}>{weeklyOutside}h/week</strong> across {days.length} active {days.length === 1 ? 'day' : 'days'}.
+                    </div>
+                  )}
+                </div>
+
+                {!loading && <Notes items={workloadIssues} />}
+              </div>
+            </div>
+          )
+        })()}
+
+        {/* ═════════ Card 3: Placement rules ═════════ */}
         <SchedulingPolicyCard
           policy={policy}
           defaultPolicy={defaultPolicy}

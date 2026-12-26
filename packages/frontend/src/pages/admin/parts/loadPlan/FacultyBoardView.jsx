@@ -136,7 +136,7 @@ export default function FacultyBoardView({
           <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: '#64748b', marginRight: 4 }} />Deload</span>
           <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: 'var(--meadow)', marginRight: 4 }} />Regular</span>
           <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: '#f59e0b', marginRight: 4 }} />Inside allow.</span>
-          <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: '#dc2626', marginRight: 4 }} />Outside 8–5</span>
+          <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: '#dc2626', marginRight: 4 }} />Outside window</span>
         </div>
       </div>
 

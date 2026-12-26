@@ -5,14 +5,14 @@ import { exportScheduleToExcel } from '../../utils/exportScheduleToExcel'
 import { exportScheduleToICS } from '../../utils/exportScheduleToICS'
 import { exportFacultyLoadToPDF, mergeAndSortEvents } from '../../utils/exportFacultyLoadToPDF'
 import FacultyEventsTable from './FacultyEventsTable'
-import { getEffectiveMaxUnits, sumDeload, FULLTIME_INSIDE_EXCESS_ALLOWANCE } from './fdShared'
+import { getEffectiveMaxUnits, sumDeload } from './fdShared'
+import { useSchedulingPolicy } from '../../hooks/useSchedulingPolicy'
+import { getWorkloadRules, fmtWindowCompact, fmtWindowFull } from '../../utils/workloadRules'
 
 /* ── Regular load vs excess (full-time) ─────────────────────────────────────────
    Excess = teaching units above the regular cap (cap minus deloading), whatever
    time they are at. Which classes carry it doesn't matter for the totals, so we
-   pick classes outside 8 AM-5 PM first (latest first), then the rest. ───────── */
-const REGULAR_START = 8 * 60   // 8:00 AM
-const REGULAR_END   = 17 * 60  // 5:00 PM
+   pick classes outside the standard working window first (latest first). ────── */
 const round2 = n => Math.round(n * 100) / 100
 
 function getEventMinutes(ev) {
@@ -35,12 +35,15 @@ function getEventMinutes(ev) {
   return { start: to24(parseInt(m[1]), parseInt(m[2]), ap1), end }
 }
 
-// 0 = fully outside 8-5, 1 = crosses 8 AM / 5 PM, 2 = fully inside (or unknown)
-function windowRank(ev) {
+// 0 = fully outside regular window, 1 = crosses boundary, 2 = fully inside (or unknown)
+function windowRank(ev, regStartMin, regEndMin) {
   const t = getEventMinutes(ev)
   if (!t) return 2
-  if (t.end <= REGULAR_START || t.start >= REGULAR_END) return 0
-  if (t.start < REGULAR_START || t.end > REGULAR_END) return 1
+  const wl = regStartMin == null || regEndMin == null ? getWorkloadRules() : null
+  const rs = regStartMin ?? wl.regularStart * 60
+  const re = regEndMin ?? wl.regularEnd * 60
+  if (t.end <= rs || t.start >= re) return 0
+  if (t.start < rs || t.end > re) return 1
   return 2
 }
 
@@ -55,6 +58,12 @@ function eventKey(ev) {
 }
 
 export default function ScheduleSection({ facultyName, faculty, initialSchedule, onUnitsLoaded, onAssignmentsLoaded, onExcessSplitLoaded }) {
+  const { workload }     = useSchedulingPolicy()
+  const insideAllow      = workload.fullTimeInsideExcess
+  const regStartMin      = workload.regularStart * 60
+  const regEndMin        = workload.regularEnd * 60
+  const winCompact       = fmtWindowCompact(workload.regularStart, workload.regularEnd)
+  const winFull          = fmtWindowFull(workload.regularStart, workload.regularEnd)
   const storeEvents      = useScheduleStore(s => s.events)
   const scheduleName     = useScheduleStore(s => s.scheduleName)
   const storeAcademicYear = useScheduleStore(s => s.academicYear)
@@ -185,7 +194,7 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
     const take = new Array(loadRows.length).fill(0)
     const order = loadRows.map((_, i) => i).filter(i => loadRows[i].counted && loadRows[i].units > 0)
     order.sort((a, b) => {
-      const ra = windowRank(loadRows[a].ev), rb = windowRank(loadRows[b].ev)
+      const ra = windowRank(loadRows[a].ev, regStartMin, regEndMin), rb = windowRank(loadRows[b].ev, regStartMin, regEndMin)
       if (ra !== rb) return ra - rb
       return (getEventMinutes(loadRows[b].ev)?.start ?? -1) - (getEventMinutes(loadRows[a].ev)?.start ?? -1)
     })
@@ -197,10 +206,10 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
     }
     const frac = new Map(), fracByKey = new Map()
     const regularEvents = [], excessEvents = []
-    const excessOutsideEvents = [], excessInsideEvents = []   // excess classes, by where they sit vs 8-5
+    const excessOutsideEvents = [], excessInsideEvents = []
     let eOutCount = 0, eInCount = 0
     let rUnits = 0, eUnits = 0, rCount = 0, eCount = 0
-    let eOutside = 0, eInside = 0   // excess units fully outside 8-5 vs. inside/crossing 8-5
+    let eOutside = 0, eInside = 0
     loadRows.forEach((r, i) => {
       let f = r.counted ? (r.units > 0 ? take[i] / r.units : 0) : (fracByKey.get(r.key) ?? 0)
       if (f < 1e-9) f = 0; if (f > 1 - 1e-9) f = 1
@@ -209,12 +218,12 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
       if (f < 1) regularEvents.push(r.ev)
       if (f > 0) {
         excessEvents.push(r.ev)
-        const out = windowRank(r.ev) === 0
+        const out = windowRank(r.ev, regStartMin, regEndMin) === 0
         ;(out ? excessOutsideEvents : excessInsideEvents).push(r.ev)
         if (r.counted) { if (out) eOutCount++; else eInCount++ }
       }
       eUnits += r.units * f; rUnits += r.units * (1 - f)
-      if (f > 0) { if (windowRank(r.ev) === 0) eOutside += r.units * f; else eInside += r.units * f }
+      if (f > 0) { if (windowRank(r.ev, regStartMin, regEndMin) === 0) eOutside += r.units * f; else eInside += r.units * f }
       if (r.counted) { if (f > 0) eCount++; if (f < 1) rCount++ }
     })
     return {
@@ -225,7 +234,7 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
       excessOutside: round2(eOutside),
       excessInside:  round2(eInside),
     }
-  }, [loadRows, excessTarget])
+  }, [loadRows, excessTarget, regStartMin, regEndMin])
 
   // Toggle only applies to full-time faculty that actually have excess
   const showSplit = canSplitLoad && excessTarget > 0 && separateExcess
@@ -346,7 +355,7 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
                 <>
                   <span style={{ width:3, height:3, borderRadius:'50%', background:'var(--meadow-border)', display:'inline-block' }}/>
                   <span style={{ fontSize:11, fontWeight:700, color:'#B45309' }}>
-                    {excessTarget} excess · {split.excessOutside} outside 8-5 · <span style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : '#B45309' }}>{split.excessInside} inside</span>
+                    {excessTarget} excess · {split.excessOutside} outside {winCompact} · <span style={{ color: split.excessInside > insideAllow ? '#DC2626' : '#B45309' }}>{split.excessInside} inside</span>
                   </span>
                 </>
               )}
@@ -476,7 +485,7 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
           <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--muted)', fontWeight: 500 }}>
             Regular cap {teachRegular} units
             {excessTarget > 0
-              ? <> · Excess {excessTarget}: <strong>{split.excessOutside}</strong> outside 8 AM – 5 PM + <strong style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : 'inherit' }}>{split.excessInside}</strong> inside (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</>
+              ? <> · Excess {excessTarget}: <strong>{split.excessOutside}</strong> outside {winFull} + <strong style={{ color: split.excessInside > insideAllow ? '#DC2626' : 'inherit' }}>{split.excessInside}</strong> inside (max {insideAllow})</>
               : ' · no excess'}
           </span>
         </div>
@@ -516,13 +525,13 @@ export default function ScheduleSection({ facultyName, faculty, initialSchedule,
             <div style={{ padding: '10px 20px', fontSize: 12, fontWeight: 700, color: '#B45309', background: 'rgba(245, 158, 11, 0.12)', borderTop: '1px solid var(--border)', borderBottom: '1px solid var(--border)', display: 'flex', flexWrap: 'wrap', gap: '4px 10px' }}>
               <span>Excess · {split.excessStats.count} {split.excessStats.count === 1 ? 'class' : 'classes'} · {split.excessStats.units} units</span>
               <span style={{ fontWeight: 500 }}>
-                {split.excessOutside} outside 8 AM – 5 PM · <span style={{ color: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE ? '#DC2626' : 'inherit' }}>{split.excessInside} inside (max {FULLTIME_INSIDE_EXCESS_ALLOWANCE})</span>
+                {split.excessOutside} outside {winFull} · <span style={{ color: split.excessInside > insideAllow ? '#DC2626' : 'inherit' }}>{split.excessInside} inside (max {insideAllow})</span>
               </span>
             </div>
-            {/* Excess groups: inside 8-5 first, then outside */}
+            {/* Excess groups: inside regular window first, then outside */}
             {[
-              { key: 'inside',  label: 'Inside 8 AM – 5 PM',  events: split.excessInsideEvents,  count: split.excessInsideCount,  units: split.excessInside,  note: `max ${FULLTIME_INSIDE_EXCESS_ALLOWANCE}`, over: split.excessInside > FULLTIME_INSIDE_EXCESS_ALLOWANCE },
-              { key: 'outside', label: 'Outside 8 AM – 5 PM', events: split.excessOutsideEvents, count: split.excessOutsideCount, units: split.excessOutside },
+              { key: 'inside',  label: `Inside ${winFull}`,  events: split.excessInsideEvents,  count: split.excessInsideCount,  units: split.excessInside,  note: `max ${insideAllow}`, over: split.excessInside > insideAllow },
+              { key: 'outside', label: `Outside ${winFull}`, events: split.excessOutsideEvents, count: split.excessOutsideCount, units: split.excessOutside },
             ].filter(g => g.events.length > 0).map((g, i) => (
               <div key={g.key}>
                 <div style={{ padding: '7px 20px', fontSize: 11.5, fontWeight: 600, color: g.over ? '#DC2626' : 'var(--muted)', borderTop: i > 0 ? '2px solid var(--border)' : 'none', borderBottom: '1px solid var(--border)', background: 'var(--surface)' }}>

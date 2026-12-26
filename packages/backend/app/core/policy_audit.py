@@ -5,12 +5,11 @@ from typing import Optional
 
 from app.core.scheduling_policy import (
     ALL_DAYS,
-    LUNCH_START,
-    LUNCH_END,
     get_policy,
     normalize_policy,
     classify_course_code,
     describe_category,
+    policy_lunch_window,
     time_window_hours,
 )
 
@@ -138,6 +137,8 @@ def audit_schedule_compliance(
     each event with `policyNotes`.
     """
     pol = normalize_policy(policy or get_policy(department=department))
+    lunch_start, lunch_end = policy_lunch_window(pol)
+    lunch_label = f"{_fmt_hour(lunch_start)} \u2013 {_fmt_hour(lunch_end)}"
     cats = pol.get("categories", {})
     max_per_day = int(pol.get("maxSessionsPerDay", 2))
 
@@ -458,18 +459,18 @@ def audit_schedule_compliance(
 
             rng = _parse_period_hours(e.get("period", ""))
             if rng:
-                # Lunch break window: 11:30 AM (11.5) to 12:30 PM (12.5)
-                if rng[0] < LUNCH_END and rng[1] > LUNCH_START:
+                # Configurable lunch break window (default 11:30 AM – 12:30 PM)
+                if rng[0] < lunch_end and rng[1] > lunch_start:
                     strict_lunch = bool(cat_cfg.get("strictLunch"))
                     add_item([i_ev], {
                         "type": "lunch_overlap",
                         "severity": "warn" if strict_lunch else "info",
                         "strict": strict_lunch,
                         "title": f"{code} ({sec_label}) — Overlaps Lunch Window",
-                        "reason": (f"Scheduled {e.get('period')} on {e.get('day')}, crossing the 11:30 AM – 12:30 PM midday break."
+                        "reason": (f"Scheduled {e.get('period')} on {e.get('day')}, crossing the {lunch_label} midday break."
                                    + (f" {cat_label} has \u201cnever overlap lunch\u201d turned on, so this should only happen through a manual placement."
                                       if strict_lunch else "")),
-                        "expected": "Avoid 11:30 AM – 12:30 PM lunch window",
+                        "expected": f"Avoid {lunch_label} lunch window",
                         "actual": f"{e.get('day', '')[:3]} {e.get('period', '')}",
                         "courseCode": code,
                         "section": sec_label,
